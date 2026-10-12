@@ -11,10 +11,10 @@
 #include "blink/elf.h"
 #include "blink/fds.h"
 #include "blink/jit.h"
-#include "blink/linux.h"
 #include "blink/likely.h"
-#include "blink/stats.h"
+#include "blink/linux.h"
 #include "blink/log.h"
+#include "blink/stats.h"
 #include "blink/thread.h"
 #include "blink/tsan.h"
 #include "blink/tunables.h"
@@ -505,7 +505,7 @@ struct Machine {                         //
     u64 hits, misses, evictions, samples, miss_ns, t2_hits, t2_bailouts;
   } tlbstats;
 #endif
-  struct MachineTlb tlb[BLINK_TLB_SIZE];             //
+  struct MachineTlb tlb[BLINK_TLB_SIZE];  //
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //
   i64 robust_list;                       //

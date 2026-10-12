@@ -991,7 +991,7 @@ static int CoverageGate(const struct FbxIrBlock *ir,
 #define M_OFF_TLB   ((u32)offsetof(struct Machine, tlb))
 #define M_OFF_INVALIDATED ((u32)offsetof(struct Machine, invalidated))
 /* struct MachineTlb { i64 page; u64 entry; } — 16 bytes, page at +0,
- * entry at +8.  (Static-asserted at the top of EmitGuestVaToHostOffset*.) */
+ * entry at +8.  (Static-asserted below.) */
 #define M_TLB_STRIDE      16u
 #define M_TLB_OFF_PAGE     0u
 #define M_TLB_OFF_ENTRY    8u
@@ -2381,39 +2381,6 @@ static int EmitBranchCondSelfLoop(struct FbxWasmBuffer *body,
 /* 8-byte default).                                                          */
 /* ────────────────────────────────────────────────────────────────────────── */
 
-/* firebox#735 — inline software-MMU translation: guest VA → host linear
- * offset, with a TLB-miss / fault BAILOUT.
- *
- * CONSUMES the guest VA (i64) currently on top of the wasm stack; LEAVES an
- * i32 wasm-linear-memory offset on the stack (the host pointer the access
- * should use).  When the inline fast path can't safely resolve the VA it
- * stores `m->ip = bailout_pc` (from ctx slot `bailout_pc_slot`) and `return
- * 1` (exit=1 → Tier 1 resumes at that PC, firebox#735 threadedcode.c).
- *
- * This mirrors blink's own resolution path for the CPL-3 user case
- * (LookupAddress → LookupAddress2 → FindPageTableEntry's TLB-hit branch →
- * GetPageAddress's PAGE_HOST branch).  It DERIVES from blink's code, it does
- * not re-implement the fault path: anything the fast path doesn't cover bails
- * to Tier 1's authoritative walk.  Conditions that BAIL OUT:
- *   - TLB miss (m->tlb[(va>>12)&31].page != (va & ~4095))
- *   - entry lacks PAGE_V|PAGE_U (+ PAGE_RW for writes)  → not present /
- *     protection fault / kernel-only page
- *   - entry is not PAGE_HOST (file-backed `s->real`-region page — rarer; the
- *     host-offset there is `s->real + (entry & PAGE_TA)`, deferred)
- *   - m->metal != 0 (CPL may be != 3; the baked `need` assumes CPL-3 user)
- *   - page-crossing access ((va & 4095) + width > 4096)
- * The Tier-1 walk on bailout FILLS the TLB (FindPageTableEntry), so the very
- * next dispatch of this funcref hits the inline fast path.
- *
- * SOUNDNESS / NO-COMMIT-BEFORE: callers MUST emit this translation BEFORE any
- * state mutation of the memory op (RSP adjust, value store), so a bailout
- * re-runs the whole x86 instruction on Tier 1 with nothing double-committed.
- *
- * `need_rw`: 1 → require PAGE_RW (a write); 0 → read-only.
- * `width`:   access width in bytes (page-cross check).
- * `mmu_va` / `mmu_entry`: i64 scratch locals (see MmuVaLocal/MmuEntryLocal).
- * `bailout_pc_slot`: ctx PC slot holding the failing op's guest PC.
- */
 #ifdef FBX_TLB_STATS
 /* Diagnostic emitted accesses do not call back to the interpreter. Bailouts
    include permission/cross-page refusals; authoritative misses count in C. */
@@ -2434,6 +2401,39 @@ static void EmitTlbCounter(struct FbxWasmBuffer *body, u32 offset) {
 }
 #endif
 
+/* firebox#735 — inline software-MMU translation: guest VA → host linear
+ * offset, with a TLB-miss / fault BAILOUT.
+ *
+ * CONSUMES the guest VA (i64) currently on top of the wasm stack; LEAVES an
+ * i32 wasm-linear-memory offset on the stack (the host pointer the access
+ * should use).  When the inline fast path can't safely resolve the VA it
+ * stores `m->ip = bailout_pc` (from ctx slot `bailout_pc_slot`) and `return
+ * 1` (exit=1 → Tier 1 resumes at that PC, firebox#735 threadedcode.c).
+ *
+ * This mirrors blink's own resolution path for the CPL-3 user case
+ * (LookupAddress → LookupAddress2 → FindPageTableEntry's TLB-hit branch →
+ * GetPageAddress's PAGE_HOST branch).  It DERIVES from blink's code, it does
+ * not re-implement the fault path: anything the fast path doesn't cover bails
+ * to Tier 1's authoritative walk.  Conditions that BAIL OUT:
+ *   - TLB miss (cached tag does not match (va & ~4095))
+ *   - entry lacks PAGE_V|PAGE_U (+ PAGE_RW for writes)  → not present /
+ *     protection fault / kernel-only page
+ *   - entry is not PAGE_HOST (file-backed `s->real`-region page — rarer; the
+ *     host-offset there is `s->real + (entry & PAGE_TA)`, deferred)
+ *   - m->metal != 0 (CPL may be != 3; the baked `need` assumes CPL-3 user)
+ *   - page-crossing access ((va & 4095) + width > 4096)
+ * The Tier-1 walk on bailout FILLS the TLB (FindPageTableEntry), so the very
+ * next dispatch of this funcref hits the inline fast path.
+ *
+ * SOUNDNESS / NO-COMMIT-BEFORE: callers MUST emit this translation BEFORE any
+ * state mutation of the memory op (RSP adjust, value store), so a bailout
+ * re-runs the whole x86 instruction on Tier 1 with nothing double-committed.
+ *
+ * `need_rw`: 1 → require PAGE_RW (a write); 0 → read-only.
+ * `width`:   access width in bytes (page-cross check).
+ * `mmu_va` / `mmu_entry`: i64 scratch locals (see MmuVaLocal/MmuEntryLocal).
+ * `bailout_pc_slot`: ctx PC slot holding the failing op's guest PC.
+ */
 static void EmitGuestVaToHostOffsetOrBailout(struct FbxWasmBuffer *body,
                                              int need_rw, u8 width,
                                              u32 mmu_va, u32 mmu_entry,
@@ -2464,8 +2464,7 @@ static void EmitGuestVaToHostOffsetOrBailout(struct FbxWasmBuffer *body,
   fbx_wasm_buffer_u8(body, WASM_OP_RETURN);
   fbx_wasm_buffer_u8(body, WASM_OP_END);
 
-  /* mmu_entry = m->tlb[(va>>12)&31].entry.  Compute the i32 slot byte
-   * address = m_ptr + M_OFF_TLB + ((va>>12)&31)*16, then i64.load +8. */
+  /* Load the indexed TLB entry at m_ptr + M_OFF_TLB + key*stride +8. */
   fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
   fbx_wasm_buffer_uleb(body, EMIT_LOCAL_M_PTR);          /* i32 m_ptr */
   fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
@@ -2475,7 +2474,7 @@ static void EmitGuestVaToHostOffsetOrBailout(struct FbxWasmBuffer *body,
   fbx_wasm_buffer_u8(body, WASM_OP_I64_SHR_U);           /* va>>12 (i64) */
   fbx_wasm_buffer_u8(body, WASM_OP_I64_CONST);
   fbx_wasm_buffer_sleb(body, (i64)M_TLB_KEY_MASK);
-  fbx_wasm_buffer_u8(body, WASM_OP_I64_AND);             /* &31 (i64) */
+  fbx_wasm_buffer_u8(body, WASM_OP_I64_AND);             /* & key mask (i64) */
   fbx_wasm_buffer_u8(body, WASM_OP_I32_WRAP_I64);        /* → i32 key */
   fbx_wasm_buffer_u8(body, WASM_OP_I32_CONST);
   fbx_wasm_buffer_sleb(body, (i64)M_TLB_STRIDE);
@@ -2606,7 +2605,6 @@ static void EmitGuestVaToHostOffsetOrBailout(struct FbxWasmBuffer *body,
 #ifdef FBX_TLB_STATS
   EmitTlbCounter(body, offsetof(struct Machine, tlbstats.t2_hits));
 #endif
-
 
   /* host_offset = (i32)(entry & PAGE_TA) + (i32)(va & 4095). */
   fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
