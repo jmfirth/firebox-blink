@@ -243,6 +243,9 @@ TryAgain:
       return 0;
     }
   }
+#ifdef FBX_TLB_STATS
+  if (m->tlb[tlbkey].entry & PAGE_V) ++m->tlbstats.evictions;
+#endif
   m->tlb[tlbkey].page = page;
   m->tlb[tlbkey].entry = entry;
   return entry;
@@ -270,7 +273,6 @@ u64 FindPageTableEntry(struct Machine *m, u64 page) {
   STATISTIC(++tlb_misses);
 #ifdef FBX_TLB_STATS
   ++m->tlbstats.misses;
-  if (m->tlb[tlbkey].entry & PAGE_V) ++m->tlbstats.evictions;
   if ((m->tlbstats.misses & 1023) == 1) {
     struct timespec start, end;
     int saved_errno = errno;
