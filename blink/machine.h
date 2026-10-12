@@ -382,10 +382,11 @@ struct JitPath {
   struct JitBlock *jb;
 };
 
-/* Experimental capacity override; the measured production choice follows below.
-   Power-of-two indexing is shared by the interpreter and the Tier-2 emitter. */
+/* 128 entries capture most measured jq/sort conflict reduction at 2 KiB per
+   Machine. 1024 entries (16 KiB) gave no consistent extra throughput win.
+   The override permits controlled capacity experiments with both access paths. */
 #ifndef BLINK_TLB_SIZE
-#define BLINK_TLB_SIZE 32
+#define BLINK_TLB_SIZE 128
 #endif
 #if BLINK_TLB_SIZE < 1 || (BLINK_TLB_SIZE & (BLINK_TLB_SIZE - 1))
 #error BLINK_TLB_SIZE must be a positive power of two
