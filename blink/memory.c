@@ -258,8 +258,10 @@ u64 FindPageTableEntrySlow(struct Machine *m, u64 page) {
   u64 entry;
   long tlbkey;
   if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
+    /* Consume this publication BEFORE clearing slots. A concurrent mutation
+       during ResetTlb must leave its new publication set for the next access. */
+    atomic_exchange_explicit(&m->invalidated, false, memory_order_acquire);
     ResetTlb(m);
-    atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
   }
   tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);
   STATISTIC(++tlb_misses);

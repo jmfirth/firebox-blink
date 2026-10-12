@@ -16,6 +16,8 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include <sys/mman.h>
+
 #include "blink/assert.h"
 #include "blink/endian.h"
 #include "blink/machine.h"
@@ -169,3 +171,55 @@ TEST(tlb, executableWritesInvalidateTcWithoutNativeJit) {
                                               PAGE_U | PAGE_RW));
   EXPECT_TRUE(atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire));
 }
+
+#ifndef DISABLE_THREADS
+static _Atomic(struct Machine *) g_reset_machine;
+static _Atomic(void *) g_reset_page;
+static _Atomic(size_t) g_reset_pagesize;
+static volatile sig_atomic_t g_reset_faults;
+
+static void PublishInvalidationDuringReset(int sig, siginfo_t *info, void *ctx) {
+  struct Machine *target = atomic_load_explicit(&g_reset_machine, memory_order_relaxed);
+  void *page = atomic_load_explicit(&g_reset_page, memory_order_relaxed);
+  size_t size = atomic_load_explicit(&g_reset_pagesize, memory_order_relaxed);
+  if ((sig != SIGSEGV && sig != SIGBUS) ||
+      (uintptr_t)info->si_addr < (uintptr_t)page ||
+      (uintptr_t)info->si_addr >= (uintptr_t)page + size) _Exit(90);
+  if (mprotect(page, size, PROT_READ | PROT_WRITE)) _Exit(91);
+  atomic_store_explicit(&target->invalidated, true, memory_order_release);
+  ++g_reset_faults;
+}
+
+TEST(tlb, publicationDuringResetIsNotLost) {
+  void *allocation;
+  size_t pagesize = sysconf(_SC_PAGESIZE);
+  size_t offset = offsetof(struct Machine, tlb);
+  struct sigaction action = {0}, old, old_bus;
+  struct Machine *target;
+  ASSERT_EQ(0, posix_memalign(&allocation, pagesize, 2 * pagesize + sizeof(*target)));
+  memset(allocation, 0, 2 * pagesize + sizeof(*target));
+  /* Put invalidated before the boundary and the TLB on the protected page.
+     The first reset store faults, deterministically publishing DURING reset. */
+  target = (void *)((u8 *)allocation + pagesize -
+                    (offset / _Alignof(struct Machine)) * _Alignof(struct Machine));
+  void *page = (u8 *)allocation + pagesize;
+  atomic_store_explicit(&g_reset_machine, target, memory_order_relaxed);
+  atomic_store_explicit(&g_reset_page, page, memory_order_relaxed);
+  atomic_store_explicit(&g_reset_pagesize, pagesize, memory_order_relaxed);
+  g_reset_faults = 0;
+  action.sa_sigaction = PublishInvalidationDuringReset;
+  action.sa_flags = SA_SIGINFO;
+  sigemptyset(&action.sa_mask);
+  ASSERT_EQ(0, sigaction(SIGSEGV, &action, &old));
+  ASSERT_EQ(0, sigaction(SIGBUS, &action, &old_bus));
+  atomic_store_explicit(&target->invalidated, true, memory_order_release);
+  ASSERT_EQ(0, mprotect(page, pagesize, PROT_READ));
+  u64 result = FindPageTableEntry(target, 0x800000000000ull);
+  ASSERT_EQ(0, sigaction(SIGSEGV, &old, 0));
+  ASSERT_EQ(0, sigaction(SIGBUS, &old_bus, 0));
+  EXPECT_EQ(0, result);
+  EXPECT_EQ(1, g_reset_faults);
+  EXPECT_TRUE(atomic_load_explicit(&target->invalidated, memory_order_acquire));
+  free(allocation);
+}
+#endif
