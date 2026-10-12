@@ -130,6 +130,7 @@ TEST(tlb, diagnosticsPreserveFaultErrnoAndCountHits) {
   EXPECT_EQ(EFAULT, errno);
   EXPECT_EQ(1, m->tlbstats.misses);
   EXPECT_EQ(1, m->tlbstats.samples);
+  EXPECT_EQ(0, m->tlbstats.evictions);
   EXPECT_EQ(entry, m->tlb[key].entry);
 }
 #endif
