@@ -133,3 +133,24 @@ TEST(tlb, diagnosticsPreserveFaultErrnoAndCountHits) {
   EXPECT_EQ(entry, m->tlb[key].entry);
 }
 #endif
+
+TEST(tlb, invalidationClearsEverySlotBeforeAnAccess) {
+  unsigned i;
+  const unsigned slots = sizeof(m->tlb) / sizeof(*m->tlb);
+  for (i = 0; i < slots; ++i) {
+    m->tlb[i].page = (u64)i << 12;
+    m->tlb[i].entry = PAGE_V | PAGE_HOST | PAGE_U;
+  }
+  m->opcache->codevirt = 0x400000;
+  m->opcache->codehost = (void *)1;
+  atomic_store_explicit(&m->invalidated, true, memory_order_release);
+  EXPECT_EQ(0, FindPageTableEntry(m, 0x800000000000ull));
+  EXPECT_EQ(EFAULT, errno);
+  EXPECT_FALSE(atomic_load_explicit(&m->invalidated, memory_order_acquire));
+  for (i = 0; i < slots; ++i) {
+    EXPECT_EQ(0, m->tlb[i].page);
+    EXPECT_EQ(0, m->tlb[i].entry);
+  }
+  EXPECT_EQ(0, m->opcache->codevirt);
+  EXPECT_EQ(0, (uintptr_t)m->opcache->codehost);
+}
