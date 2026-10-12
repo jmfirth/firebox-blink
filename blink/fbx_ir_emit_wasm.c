@@ -977,7 +977,7 @@ static int CoverageGate(const struct FbxIrBlock *ir,
  * offset — it is translated through the page tables to a host pointer (which,
  * on wasm32, IS a linear-memory offset).  The §13.5 memory-operand emit
  * (EmitGuestVaToHostOffsetOrBailout) inlines blink's TLB FAST PATH
- * (FindPageTableEntry's `m->tlb[(page>>12)&31]` hit branch + GetPageAddress's
+ * (FindPageTableEntry's indexed TLB hit branch + GetPageAddress's
  * PAGE_HOST branch + LookupAddress2's `host + (virt & 4095)`), reading the
  * page tables OUT OF the shared guest memory the T2 module imports.  Any case
  * the inline path does NOT cover (TLB miss, non-PAGE_HOST entry, protection
@@ -989,12 +989,18 @@ static int CoverageGate(const struct FbxIrBlock *ir,
  * `class_lesson_test_fixture_replicated_the_bug_it_was_meant_to_catch`. */
 #define M_OFF_METAL ((u32)offsetof(struct Machine, metal))
 #define M_OFF_TLB   ((u32)offsetof(struct Machine, tlb))
+#define M_OFF_INVALIDATED ((u32)offsetof(struct Machine, invalidated))
 /* struct MachineTlb { i64 page; u64 entry; } — 16 bytes, page at +0,
  * entry at +8.  (Static-asserted at the top of EmitGuestVaToHostOffset*.) */
 #define M_TLB_STRIDE      16u
 #define M_TLB_OFF_PAGE     0u
 #define M_TLB_OFF_ENTRY    8u
-#define M_TLB_KEY_MASK    31u  /* ARRAYLEN(m->tlb)-1 == 32-1 (machine.h tlb[32]) */
+#define M_TLB_KEY_MASK    (BLINK_TLB_SIZE - 1u)
+_Static_assert(sizeof(struct MachineTlb) == M_TLB_STRIDE, "TLB stride");
+_Static_assert(offsetof(struct MachineTlb, page) == M_TLB_OFF_PAGE, "TLB tag");
+_Static_assert(offsetof(struct MachineTlb, entry) == M_TLB_OFF_ENTRY, "TLB entry");
+_Static_assert(sizeof(((struct Machine *)0)->invalidated) == 1, "TLB flag");
+
 /* PAGE_* bits — mirror blink/machine.h:84-92.  PAGE_TA is the 48-bit
  * host-address field; on wasm32 a PAGE_HOST entry's TA bits ARE the wasm
  * linear-memory offset of the page (AllocateAnonymousPage:
@@ -2437,6 +2443,26 @@ static void EmitGuestVaToHostOffsetOrBailout(struct FbxWasmBuffer *body,
   /* Stash the VA (consume the value the caller left on the stack). */
   fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_SET);
   fbx_wasm_buffer_uleb(body, mmu_va);
+
+  /* Mutations publish invalidated with release ordering. Check it before
+   * reading cached entries, with the same acquire guarantee as the interpreter.
+   * Leave reset/refill to Tier 1; a stale host pointer must never be used. */
+  fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
+  fbx_wasm_buffer_uleb(body, EMIT_LOCAL_M_PTR);
+  fbx_wasm_buffer_u8(body, 0xFEu); /* atomic opcode prefix */
+  fbx_wasm_buffer_uleb(body, 0x12u); /* i32.atomic.load8_u (seq_cst >= acquire) */
+  fbx_wasm_buffer_uleb(body, 0);
+  fbx_wasm_buffer_uleb(body, M_OFF_INVALIDATED);
+  fbx_wasm_buffer_u8(body, WASM_OP_IF);
+  fbx_wasm_buffer_u8(body, WASM_BLOCKTYPE_EMPTY);
+#ifdef FBX_TLB_STATS
+  EmitTlbCounter(body, offsetof(struct Machine, tlbstats.t2_bailouts));
+#endif
+  EmitStoreIp(body, bailout_pc_slot);
+  fbx_wasm_buffer_u8(body, WASM_OP_I32_CONST);
+  fbx_wasm_buffer_sleb(body, 1);
+  fbx_wasm_buffer_u8(body, WASM_OP_RETURN);
+  fbx_wasm_buffer_u8(body, WASM_OP_END);
 
   /* mmu_entry = m->tlb[(va>>12)&31].entry.  Compute the i32 slot byte
    * address = m_ptr + M_OFF_TLB + ((va>>12)&31)*16, then i64.load +8. */

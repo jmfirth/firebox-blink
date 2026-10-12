@@ -12,6 +12,8 @@
 #include "blink/fds.h"
 #include "blink/jit.h"
 #include "blink/linux.h"
+#include "blink/likely.h"
+#include "blink/stats.h"
 #include "blink/log.h"
 #include "blink/thread.h"
 #include "blink/tsan.h"
@@ -380,6 +382,15 @@ struct JitPath {
   struct JitBlock *jb;
 };
 
+/* Experimental capacity override; the measured production choice follows below.
+   Power-of-two indexing is shared by the interpreter and the Tier-2 emitter. */
+#ifndef BLINK_TLB_SIZE
+#define BLINK_TLB_SIZE 32
+#endif
+#if BLINK_TLB_SIZE < 1 || (BLINK_TLB_SIZE & (BLINK_TLB_SIZE - 1))
+#error BLINK_TLB_SIZE must be a positive power of two
+#endif
+
 struct MachineTlb {
   i64 page;
   u64 entry;
@@ -493,7 +504,7 @@ struct Machine {                         //
     u64 hits, misses, evictions, samples, miss_ns, t2_hits, t2_bailouts;
   } tlbstats;
 #endif
-  struct MachineTlb tlb[32];             //
+  struct MachineTlb tlb[BLINK_TLB_SIZE];             //
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //
   i64 robust_list;                       //
@@ -548,7 +559,23 @@ void ExecuteInstruction(struct Machine *);
 u64 AllocatePageTable(struct System *);
 u64 AllocateAnonymousPage(struct System *);
 void FreeAnonymousPage(struct System *, u8 *);
-u64 FindPageTableEntry(struct Machine *, u64);
+u64 FindPageTableEntrySlow(struct Machine *, u64);
+
+/* Keep the checked hit in callers; faults, syscall locks and invalidation still
+   go through the authoritative walker. No host-address arithmetic is bypassed. */
+forceinline u64 FindPageTableEntry(struct Machine *m, u64 page) {
+  u64 entry;
+  struct MachineTlb *slot = &m->tlb[(page >> 12) & (BLINK_TLB_SIZE - 1)];
+  if (LIKELY(!atomic_load_explicit(&m->invalidated, memory_order_acquire) &&
+             slot->page == page && ((entry = slot->entry) & PAGE_V))) {
+    STATISTIC(++tlb_hits);
+#ifdef FBX_TLB_STATS
+    ++m->tlbstats.hits;
+#endif
+    return entry;
+  }
+  return FindPageTableEntrySlow(m, page);
+}
 bool CheckMemoryInvariants(struct System *) nosideeffect dontdiscard;
 i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);
 char *FormatPml4t(struct Machine *);

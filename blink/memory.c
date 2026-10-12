@@ -251,7 +251,7 @@ MapError:
   return (uintptr_t)efault0();
 }
 
-u64 FindPageTableEntry(struct Machine *m, u64 page) {
+u64 FindPageTableEntrySlow(struct Machine *m, u64 page) {
   u64 entry;
   long tlbkey;
   if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
@@ -259,14 +259,6 @@ u64 FindPageTableEntry(struct Machine *m, u64 page) {
     atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
   }
   tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);
-  if (LIKELY(m->tlb[tlbkey].page == page &&
-             ((entry = m->tlb[tlbkey].entry) & PAGE_V))) {
-    STATISTIC(++tlb_hits);
-#ifdef FBX_TLB_STATS
-    ++m->tlbstats.hits;
-#endif
-    return entry;
-  }
   STATISTIC(++tlb_misses);
 #ifdef FBX_TLB_STATS
   ++m->tlbstats.misses;
