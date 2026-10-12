@@ -112,3 +112,24 @@ TEST(modrm, testSibIndexOnly) {
             (uint64_t)ComputeAddress(m, m->xedd->op.rde, m->xedd->op.disp,
                                      m->xedd->op.uimm0));
 }
+
+#ifdef FBX_TLB_STATS
+TEST(tlb, diagnosticsPreserveFaultErrnoAndCountHits) {
+  const u64 page = 0x400000;
+  const u64 entry = PAGE_V | PAGE_U | PAGE_HOST | 0x100000;
+  unsigned key = (page >> 12) & (sizeof(m->tlb) / sizeof(*m->tlb) - 1);
+  m->tlb[key].page = page;
+  m->tlb[key].entry = entry;
+  errno = EBUSY;
+  EXPECT_EQ(entry, FindPageTableEntry(m, page));
+  EXPECT_EQ(EBUSY, errno);
+  EXPECT_EQ(1, m->tlbstats.hits);
+  EXPECT_EQ(0, m->tlbstats.misses);
+  /* First miss is sampled; the ending clock must preserve EFAULT. */
+  EXPECT_EQ(0, FindPageTableEntry(m, 0x800000000000ull));
+  EXPECT_EQ(EFAULT, errno);
+  EXPECT_EQ(1, m->tlbstats.misses);
+  EXPECT_EQ(1, m->tlbstats.samples);
+  EXPECT_EQ(entry, m->tlb[key].entry);
+}
+#endif
