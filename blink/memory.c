@@ -273,15 +273,20 @@ u64 FindPageTableEntry(struct Machine *m, u64 page) {
   if (m->tlb[tlbkey].entry & PAGE_V) ++m->tlbstats.evictions;
   if ((m->tlbstats.misses & 1023) == 1) {
     struct timespec start, end;
+    int saved_errno = errno;
     if (!clock_gettime(CLOCK_MONOTONIC, &start)) {
+      errno = saved_errno;
       entry = WalkPageTable(m, page, tlbkey);
+      saved_errno = errno;
       if (!clock_gettime(CLOCK_MONOTONIC, &end)) {
         ++m->tlbstats.samples;
         m->tlbstats.miss_ns += (end.tv_sec - start.tv_sec) * 1000000000ull +
                               end.tv_nsec - start.tv_nsec;
       }
+      errno = saved_errno;
       return entry;
     }
+    errno = saved_errno;
   }
 #endif
   return WalkPageTable(m, page, tlbkey);
