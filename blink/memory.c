@@ -17,6 +17,9 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <errno.h>
+#ifdef FBX_TLB_STATS
+#include <time.h>
+#endif
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -178,23 +181,11 @@ void CollectPageLocks(struct Machine *m) {
 // @raise EFAULT if a valid 4096 page didn't exist at address
 // @raise ENOMEM if memory couldn't be allocated internally
 // @raise EAGAIN if too many locks are held on a page
-u64 FindPageTableEntry(struct Machine *m, u64 page) {
+static u64 WalkPageTable(struct Machine *m, u64 page, long tlbkey) {
   u8 *pslot;
   i64 table;
   u64 entry;
-  long tlbkey;
   unsigned level, index;
-  if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
-    ResetTlb(m);
-    atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
-  }
-  tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);
-  if (LIKELY(m->tlb[tlbkey].page == page &&
-             ((entry = m->tlb[tlbkey].entry) & PAGE_V))) {
-    STATISTIC(++tlb_hits);
-    return entry;
-  }
-  STATISTIC(++tlb_misses);
   unassert(!(page & 4095));
   if (!(-0x800000000000 <= (i64)page && (i64)page < 0x800000000000)) {
     m->segvcode = SEGV_MAPERR_LINUX;
@@ -258,6 +249,42 @@ TryAgain:
 MapError:
   m->segvcode = SEGV_MAPERR_LINUX;
   return (uintptr_t)efault0();
+}
+
+u64 FindPageTableEntry(struct Machine *m, u64 page) {
+  u64 entry;
+  long tlbkey;
+  if (UNLIKELY(atomic_load_explicit(&m->invalidated, memory_order_acquire))) {
+    ResetTlb(m);
+    atomic_store_explicit(&m->invalidated, false, memory_order_relaxed);
+  }
+  tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);
+  if (LIKELY(m->tlb[tlbkey].page == page &&
+             ((entry = m->tlb[tlbkey].entry) & PAGE_V))) {
+    STATISTIC(++tlb_hits);
+#ifdef FBX_TLB_STATS
+    ++m->tlbstats.hits;
+#endif
+    return entry;
+  }
+  STATISTIC(++tlb_misses);
+#ifdef FBX_TLB_STATS
+  ++m->tlbstats.misses;
+  if (m->tlb[tlbkey].entry & PAGE_V) ++m->tlbstats.evictions;
+  if ((m->tlbstats.misses & 1023) == 1) {
+    struct timespec start, end;
+    if (!clock_gettime(CLOCK_MONOTONIC, &start)) {
+      entry = WalkPageTable(m, page, tlbkey);
+      if (!clock_gettime(CLOCK_MONOTONIC, &end)) {
+        ++m->tlbstats.samples;
+        m->tlbstats.miss_ns += (end.tv_sec - start.tv_sec) * 1000000000ull +
+                              end.tv_nsec - start.tv_nsec;
+      }
+      return entry;
+    }
+  }
+#endif
+  return WalkPageTable(m, page, tlbkey);
 }
 
 u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {

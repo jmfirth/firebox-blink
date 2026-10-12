@@ -486,6 +486,13 @@ struct Machine {                         //
   bool boop;                             //
   i8 trapno;                             //
   i8 segvcode;                           //
+#ifdef FBX_TLB_STATS
+  /* Per-machine counters avoid atomics on each access. Diagnostic builds only;
+     miss wall cost samples one walk in 1024, including fault/lock handling. */
+  struct {
+    u64 hits, misses, evictions, samples, miss_ns, t2_hits, t2_bailouts;
+  } tlbstats;
+#endif
   struct MachineTlb tlb[32];             //
   sigjmp_buf onhalt;                     //
   struct sigaltstack_linux sigaltstack;  //

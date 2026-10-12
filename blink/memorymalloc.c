@@ -259,6 +259,17 @@ static void FreeMachineUnlocked(struct Machine *m) {
   FbxT2StateFree(m);
   free(m->pagelocks.p);
   free(m->freelist.p);
+#ifdef FBX_TLB_STATS
+  fprintf(stderr, "FBX_TLB hits=%llu misses=%llu evictions=%llu samples=%llu "
+                  "miss_ns=%llu t2_hits=%llu t2_bailouts=%llu\n",
+          (unsigned long long)m->tlbstats.hits,
+          (unsigned long long)m->tlbstats.misses,
+          (unsigned long long)m->tlbstats.evictions,
+          (unsigned long long)m->tlbstats.samples,
+          (unsigned long long)m->tlbstats.miss_ns,
+          (unsigned long long)m->tlbstats.t2_hits,
+          (unsigned long long)m->tlbstats.t2_bailouts);
+#endif
   free(m);
   if (g_machine == m) {
     g_machine = 0;
@@ -381,6 +392,9 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
   LOCK(&system->machines_lock);
   if (parent) {
     memcpy(m, parent, sizeof(*m));
+#ifdef FBX_TLB_STATS
+    memset(&m->tlbstats, 0, sizeof(m->tlbstats));
+#endif
     /* firebox#HYS — MUST NOT INHERIT.  The memcpy above would hand the child
      * the parent's Tier-2 map, whose funcrefs index the PARENT instance's
      * `__indirect_function_table`.  A pthread_create child gets a fresh

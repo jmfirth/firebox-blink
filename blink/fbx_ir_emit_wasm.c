@@ -2408,6 +2408,26 @@ static int EmitBranchCondSelfLoop(struct FbxWasmBuffer *body,
  * `mmu_va` / `mmu_entry`: i64 scratch locals (see MmuVaLocal/MmuEntryLocal).
  * `bailout_pc_slot`: ctx PC slot holding the failing op's guest PC.
  */
+#ifdef FBX_TLB_STATS
+/* Diagnostic emitted accesses do not call back to the interpreter. Bailouts
+   include permission/cross-page refusals; authoritative misses count in C. */
+static void EmitTlbCounter(struct FbxWasmBuffer *body, u32 offset) {
+  fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
+  fbx_wasm_buffer_uleb(body, EMIT_LOCAL_M_PTR);
+  fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
+  fbx_wasm_buffer_uleb(body, EMIT_LOCAL_M_PTR);
+  fbx_wasm_buffer_u8(body, WASM_OP_I64_LOAD);
+  fbx_wasm_buffer_uleb(body, 3);
+  fbx_wasm_buffer_uleb(body, offset);
+  fbx_wasm_buffer_u8(body, WASM_OP_I64_CONST);
+  fbx_wasm_buffer_sleb(body, 1);
+  fbx_wasm_buffer_u8(body, WASM_OP_I64_ADD);
+  fbx_wasm_buffer_u8(body, WASM_OP_I64_STORE);
+  fbx_wasm_buffer_uleb(body, 3);
+  fbx_wasm_buffer_uleb(body, offset);
+}
+#endif
+
 static void EmitGuestVaToHostOffsetOrBailout(struct FbxWasmBuffer *body,
                                              int need_rw, u8 width,
                                              u32 mmu_va, u32 mmu_entry,
@@ -2537,11 +2557,18 @@ static void EmitGuestVaToHostOffsetOrBailout(struct FbxWasmBuffer *body,
   /* if (fail) { m->ip = bailout_pc; return 1 } */
   fbx_wasm_buffer_u8(body, WASM_OP_IF);
   fbx_wasm_buffer_u8(body, WASM_BLOCKTYPE_EMPTY);
+#ifdef FBX_TLB_STATS
+  EmitTlbCounter(body, offsetof(struct Machine, tlbstats.t2_bailouts));
+#endif
   EmitStoreIp(body, bailout_pc_slot);
   fbx_wasm_buffer_u8(body, WASM_OP_I32_CONST);
   fbx_wasm_buffer_sleb(body, 1);
   fbx_wasm_buffer_u8(body, WASM_OP_RETURN);
   fbx_wasm_buffer_u8(body, WASM_OP_END);
+#ifdef FBX_TLB_STATS
+  EmitTlbCounter(body, offsetof(struct Machine, tlbstats.t2_hits));
+#endif
+
 
   /* host_offset = (i32)(entry & PAGE_TA) + (i32)(va & 4095). */
   fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
