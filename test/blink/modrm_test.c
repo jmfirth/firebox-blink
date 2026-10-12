@@ -154,3 +154,19 @@ TEST(tlb, invalidationClearsEverySlotBeforeAnAccess) {
   EXPECT_EQ(0, m->opcache->codevirt);
   EXPECT_EQ(0, (uintptr_t)m->opcache->codehost);
 }
+
+TEST(tlb, executableWritesInvalidateTcWithoutNativeJit) {
+  const u64 page = 0x400000;
+  unsigned key = (page >> 12) & (BLINK_TLB_SIZE - 1);
+  m->tlb[key].page = page;
+  m->tlb[key].entry = PAGE_V | PAGE_U | PAGE_RW | PAGE_HOST | PAGE_XD | 0x100000;
+  s->tc.initialised = true;
+  s->tc.enabled = true;
+  EXPECT_EQ(0x100000, (uintptr_t)LookupAddress2(m, page, PAGE_U | PAGE_RW,
+                                              PAGE_U | PAGE_RW));
+  EXPECT_FALSE(atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire));
+  m->tlb[key].entry &= ~PAGE_XD;
+  EXPECT_EQ(0x100000, (uintptr_t)LookupAddress2(m, page, PAGE_U | PAGE_RW,
+                                              PAGE_U | PAGE_RW));
+  EXPECT_TRUE(atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire));
+}
