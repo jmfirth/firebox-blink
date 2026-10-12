@@ -304,6 +304,13 @@ u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
     m->segvcode = SEGV_ACCERR_LINUX;
     return (u8 *)efault0();
   }
+  /* TC remains active when the native JIT is disabled (notably wasm).
+     Publish a deferred instruction-cache invalidation before modifying RWX
+     backing. The next block dispatch retires TC safely, after this store. */
+  if ((need & PAGE_RW) && !(entry & PAGE_XD) &&
+      m->system->tc.initialised && m->system->tc.enabled) {
+    InvalidateSystem(m->system, false, true);
+  }
 #ifndef DISABLE_JIT
   if ((need & PAGE_RW) &&
       (entry & (PAGE_U | PAGE_RW | PAGE_XD)) == (PAGE_U | PAGE_RW) &&

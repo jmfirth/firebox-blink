@@ -2535,6 +2535,18 @@ static void EmitGuestVaToHostOffsetOrBailout(struct FbxWasmBuffer *body,
   fbx_wasm_buffer_u8(body, WASM_OP_I64_EQZ);             /* → i32 (1 if no HOST) */
   fbx_wasm_buffer_u8(body, WASM_OP_I32_OR);
 
+  /* Writes to executable backing require the interpreter's deferred SMC
+   * invalidation. Refuse before the store; data-page hits stay inline. */
+  if (need_rw) {
+    fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
+    fbx_wasm_buffer_uleb(body, mmu_entry);
+    fbx_wasm_buffer_u8(body, WASM_OP_I64_CONST);
+    fbx_wasm_buffer_sleb(body, (i64)PAGE_XD);
+    fbx_wasm_buffer_u8(body, WASM_OP_I64_AND);
+    fbx_wasm_buffer_u8(body, WASM_OP_I64_EQZ);
+    fbx_wasm_buffer_u8(body, WASM_OP_I32_OR);
+  }
+
   /* (d) m->metal != 0  (bool, 1 byte). */
   fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
   fbx_wasm_buffer_uleb(body, EMIT_LOCAL_M_PTR);
