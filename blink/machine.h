@@ -90,6 +90,8 @@
 #define PAGE_HOST  0x0000000000000400  // PAGE_TA bits point to system memory
 #define PAGE_MAP   0x0000000000000800  // PAGE_TA bits are a linear host mmap
 #define PAGE_TA    0x0000fffffffff000  // bits used for host, or real address
+#define PAGE_NOFORK 0x0001000000000000  // madvise(MADV_DONTFORK): absent in a fork child
+#define PAGE_WIPE   0x0002000000000000  // madvise(MADV_WIPEONFORK): zero in a fork child
 #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
 #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually
 #define PAGE_FILE  0x0040000000000000  // page has tracking bit in s->filemap
@@ -318,6 +320,7 @@ struct System {
   bool iscosmo;
   bool trapexit;
   bool brkchanged;
+  bool forkadvised;  // some page ever carried PAGE_NOFORK or PAGE_WIPE
   _Atomic(bool) killer;
   u16 gdt_limit;
   u16 idt_limit;
@@ -558,6 +561,8 @@ i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);
 char *FormatPml4t(struct Machine *);
 i64 FindVirtual(struct System *, i64, i64);
 int FreeVirtual(struct System *, i64, i64);
+int AdviseVirtual(struct System *, i64, i64, int);
+void ApplyForkAdvice(struct Machine *);
 void CleanseMemory(struct System *, size_t);
 void LoadArgv(struct Machine *, char *, char *, char **, char **, u8[16]);
 _Noreturn void HaltMachine(struct Machine *, int);

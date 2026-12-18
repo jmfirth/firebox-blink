@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <errno.h>
+#include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -1168,6 +1169,234 @@ int FreeVirtual(struct System *s, i64 virt, i64 size) {
   s->memchurn -= vss_delta;
   InvalidateSystem(s, !!rss_delta, executable_code_was_made_non_executable);
   return rc;
+}
+
+// Returns the leaf page table entry slot for `virt`. If a table above
+// it is absent, returns 0 and sets *next to the first address past the
+// region that table would have covered.
+static u8 *FindLeafPte(struct System *s, i64 virt, i64 *next) {
+  u8 *slot;
+  u64 pt = s->cr3;
+  unsigned level;
+  for (level = 39;; level -= 9) {
+    slot = GetPageAddress(s, pt, level == 39) + ((virt >> level) & 511) * 8;
+    if (level == 12) return slot;
+    pt = LoadPte(slot);
+    if (!(pt & PAGE_V)) {
+      *next = (i64)(((u64)virt >> level) + 1) << level;
+      return 0;
+    }
+  }
+}
+
+// Pooled pages that were shared by MAP_SHARED are host mappings (PAGE_MUG);
+// a private file mapping and private anonymous memory are pooled copies.
+static bool IsSharedPte(u64 pt) {
+  return (pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
+         (PAGE_HOST | PAGE_MAP | PAGE_MUG);
+}
+
+static struct FileMap *GetFileBacking(struct System *s, i64 virt, u64 pt) {
+  struct FileMap *fm;
+  if (!(pt & PAGE_FILE)) return 0;
+  if (!(fm = GetFileMap(s, virt)) || fm->offset == -1) return 0;
+  return fm;
+}
+
+// MADV_DONTNEED on one page: the next access sees what a fresh mapping of
+// the same kind would hold. Private anonymous memory reads as zero, a
+// private file page reads as the file again, and a shared page keeps its
+// data, which lives in the shared object (firebox#E3F). The page is
+// rewritten in place rather than handed back to the pool, because another
+// thread may legally be using it at this moment (Linux lets it), and a
+// host page returned to the pool while that thread still holds its address
+// would let its stores land in some other mapping.
+static int DiscardPage(struct System *s, i64 virt, u64 pt, int *fd,
+                       struct FileMap **fdmap, bool *code) {
+  u8 *page;
+  i64 off, n;
+  struct FileMap *fm;
+  if (pt & PAGE_RSRV) return 0;  // never touched: already a fresh page
+  if (IsSharedPte(pt)) return 0;
+  if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == (PAGE_HOST | PAGE_MAP)) {
+    // linear mode: the guest page is the host page, so the host decides
+#ifdef __linux__
+    return madvise(ToHost(virt), 4096, MADV_DONTNEED) ? -1 : 0;
+#else
+    return einval();
+#endif
+  }
+  unassert((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST);
+  page = (u8 *)(uintptr_t)(pt & PAGE_TA);
+  if (!(pt & PAGE_XD)) *code = true;
+  ClearPage(page);
+  if ((fm = GetFileBacking(s, virt, pt))) {
+    if (fm != *fdmap) {
+      if (*fd != -1) VfsClose(*fd);
+      *fdmap = fm;
+      *fd = VfsOpen(AT_FDCWD, fm->path, O_RDONLY | O_CLOEXEC, 0);
+      if (*fd == -1) {
+        // Linux holds the inode; blink holds the name. A file renamed or
+        // removed since it was mapped cannot be read again.
+        LOGF("madvise(MADV_DONTNEED) cannot reread %s: %s", fm->path,
+             DescribeHostErrno(errno));
+      }
+    }
+    if (*fd != -1) {
+      off = fm->offset + (virt - fm->virt);
+      n = MIN(4096, fm->virt + fm->size - virt);
+      if (!FillPrivateFilePage(page, *fd, off, n)) return -1;
+    }
+  }
+  return 0;
+}
+
+// madvise(2) over [virt, virt + size), with mmap_lock held. The advice and
+// the range's alignment were already checked. Like Linux, the mapped parts
+// of the range are acted on and an unmapped part makes the result ENOMEM
+// (firebox#E3F: blink used to answer every advice with 0 and do nothing,
+// which handed allocators that decommit with MADV_DONTNEED their old bytes
+// back as fresh zero pages).
+int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
+  u8 *slot;
+  u64 pt, set, clear;
+  i64 v, end, next;
+  int rc, fd = -1;
+  struct FileMap *fdmap = 0;
+  bool hole, shared, file, private_anon, noread, nowrite, code;
+  // first pass: what the range holds, which decides EINVAL and friends
+  hole = shared = file = private_anon = noread = nowrite = false;
+  for (v = virt, end = virt + size; v < end;) {
+    if (!(slot = FindLeafPte(s, v, &next))) {
+      hole = true;
+      v = next;
+      continue;
+    }
+    pt = LoadPte(slot);
+    if (!(pt & PAGE_V)) {
+      hole = true;
+    } else {
+      if (IsSharedPte(pt)) {
+        shared = true;
+      } else if (GetFileBacking(s, v, pt)) {
+        file = true;
+      } else {
+        private_anon = true;
+      }
+      if (!(pt & PAGE_U)) noread = true;
+      if (!(pt & PAGE_RW)) nowrite = true;
+    }
+    v += 4096;
+  }
+  set = clear = 0;
+  switch (advice) {
+    case MADV_DONTNEED_LINUX:
+    case MADV_DONTNEED_LOCKED_LINUX:
+      break;
+    case MADV_FREE_LINUX:
+      // only private anonymous memory; keeping the bytes is permitted
+      if (shared || file) return einval();
+      return hole ? enomem() : 0;
+    case MADV_REMOVE_LINUX:
+      // punches a hole in the backing file; Linux refuses private
+      // anonymous memory (EINVAL) and private file mappings (EACCES), and
+      // a backing store that cannot punch holes answers EOPNOTSUPP
+      if (private_anon) return einval();
+      if (file) return eacces();
+      if (shared) return eopnotsupp();
+      return enomem();
+    case MADV_WIPEONFORK_LINUX:
+      if (shared || file) return einval();
+      set = PAGE_WIPE;
+      break;
+    case MADV_KEEPONFORK_LINUX:
+      clear = PAGE_WIPE;
+      break;
+    case MADV_DONTFORK_LINUX:
+      set = PAGE_NOFORK;
+      break;
+    case MADV_DOFORK_LINUX:
+      clear = PAGE_NOFORK;
+      break;
+    case MADV_POPULATE_READ_LINUX:
+    case MADV_POPULATE_WRITE_LINUX:
+      // a page fault would happen anyway; what Linux checks is that one
+      // could be satisfied without a signal
+      if (noread || (advice == MADV_POPULATE_WRITE_LINUX && nowrite)) {
+        return einval();
+      }
+      return hole ? enomem() : 0;
+    default:
+      // hints: they change no contents, so ignoring them is faithful
+      return hole ? enomem() : 0;
+  }
+  // second pass: act on the mapped pages
+  rc = 0;
+  code = false;
+  for (v = virt; v < end;) {
+    if (!(slot = FindLeafPte(s, v, &next))) {
+      v = next;
+      continue;
+    }
+    for (;;) {
+      pt = LoadPte(slot);
+      if (!(pt & PAGE_V)) break;
+      if (set | clear) {
+        if (CasPte(slot, pt, (pt & ~clear) | set)) break;
+      } else {
+        if (DiscardPage(s, v, pt, &fd, &fdmap, &code) == -1) rc = -1;
+        break;
+      }
+    }
+    v += 4096;
+  }
+  if (fd != -1) VfsClose(fd);
+  if (set) s->forkadvised = true;
+  // a decoded copy of code that was just zeroed must not run again
+  if (code) InvalidateSystem(s, false, true);
+  if (rc == -1) return -1;
+  return hole ? enomem() : 0;
+}
+
+// In a fork child, before it runs guest code: pages advised MADV_DONTFORK
+// are not in the child's address space, and pages advised MADV_WIPEONFORK
+// read as zero there (firebox#E3F). The walk only happens in a process that
+// ever gave either advice. The child has one thread, so a page lock on a
+// DONTFORK page was left by a thread that is not here and is dropped; a page
+// the forking thread itself holds locked is left mapped.
+void ApplyForkAdvice(struct Machine *m) {
+  u8 *slot;
+  u64 pt;
+  i64 v, next, start;
+  struct System *s = m->system;
+  if (!s->forkadvised) return;
+  for (start = -1, v = 0; v < 0x800000000000;) {
+    if (!(slot = FindLeafPte(s, v, &next))) {
+      if (start != -1) unassert(!FreeVirtual(s, start, v - start));
+      start = -1;
+      v = next;
+      continue;
+    }
+    pt = LoadPte(slot);
+    if ((pt & PAGE_V) && (pt & PAGE_NOFORK) && !HasPageLock(m, v)) {
+      if (pt & PAGE_LOCKS) StorePte(slot, pt & ~PAGE_LOCKS);
+      if (start == -1) start = v;
+    } else {
+      if (start != -1) unassert(!FreeVirtual(s, start, v - start));
+      start = -1;
+      if ((pt & PAGE_V) && (pt & PAGE_WIPE) && !(pt & PAGE_RSRV)) {
+        if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
+          ClearPage((u8 *)(uintptr_t)(pt & PAGE_TA));
+        } else if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
+                   (PAGE_HOST | PAGE_MAP)) {
+          ClearPage(ToHost(v));  // linear mode
+        }
+      }
+    }
+    v += 4096;
+  }
+  if (start != -1) unassert(!FreeVirtual(s, start, v - start));
+  InvalidateSystem(s, true, true);
 }
 
 int GetProtection(u64 key) {

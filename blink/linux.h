@@ -185,6 +185,30 @@
 #define POLLNVAL_LINUX       0x20
 #define TIMER_ABSTIME_LINUX  0x01
 
+#define MADV_NORMAL_LINUX          0
+#define MADV_RANDOM_LINUX          1
+#define MADV_SEQUENTIAL_LINUX      2
+#define MADV_WILLNEED_LINUX        3
+#define MADV_DONTNEED_LINUX        4
+#define MADV_FREE_LINUX            8
+#define MADV_REMOVE_LINUX          9
+#define MADV_DONTFORK_LINUX        10
+#define MADV_DOFORK_LINUX          11
+#define MADV_MERGEABLE_LINUX       12
+#define MADV_UNMERGEABLE_LINUX     13
+#define MADV_HUGEPAGE_LINUX        14
+#define MADV_NOHUGEPAGE_LINUX      15
+#define MADV_DONTDUMP_LINUX        16
+#define MADV_DODUMP_LINUX          17
+#define MADV_WIPEONFORK_LINUX      18
+#define MADV_KEEPONFORK_LINUX      19
+#define MADV_COLD_LINUX            20
+#define MADV_PAGEOUT_LINUX         21
+#define MADV_POPULATE_READ_LINUX   22
+#define MADV_POPULATE_WRITE_LINUX  23
+#define MADV_DONTNEED_LOCKED_LINUX 24
+#define MADV_COLLAPSE_LINUX        25
+
 #define MAP_TYPE_LINUX            0x0000000f
 #define MAP_FILE_LINUX            0x00000000
 #define MAP_SHARED_LINUX          0x00000001

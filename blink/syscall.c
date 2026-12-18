@@ -458,6 +458,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     m->tid = m->system->pid = newpid;
     m->system->isfork = true;
     RemoveOtherThreads(m->system);
+    // a vfork child shares its parent's memory on Linux, so the advice
+    // about what a child inherits applies only to a real fork
+    if (!(flags & CLONE_VM_LINUX)) ApplyForkAdvice(m);
     /* firebox#FSZ: this Machine's Tier-2 translations are funcrefs in the
      * PARENT instance's `fbx_t2_table`.  A fork child is a new instance: under
      * a static link wasmer regrows the table and firebox refills it with
@@ -1094,8 +1097,58 @@ static int SysMprotect(struct Machine *m, i64 addr, u64 size, int prot) {
   return rc;
 }
 
+// Advice values a Linux 6.x kernel accepts, less the ones that need
+// privilege or a kernel feature this host does not offer (hwpoison and soft
+// offlining, guard regions), which such a kernel rejects with EINVAL.
+static bool IsKnownAdvice(int advice) {
+  switch (advice) {
+    case MADV_NORMAL_LINUX:
+    case MADV_RANDOM_LINUX:
+    case MADV_SEQUENTIAL_LINUX:
+    case MADV_WILLNEED_LINUX:
+    case MADV_DONTNEED_LINUX:
+    case MADV_FREE_LINUX:
+    case MADV_REMOVE_LINUX:
+    case MADV_DONTFORK_LINUX:
+    case MADV_DOFORK_LINUX:
+    case MADV_MERGEABLE_LINUX:
+    case MADV_UNMERGEABLE_LINUX:
+    case MADV_HUGEPAGE_LINUX:
+    case MADV_NOHUGEPAGE_LINUX:
+    case MADV_DONTDUMP_LINUX:
+    case MADV_DODUMP_LINUX:
+    case MADV_WIPEONFORK_LINUX:
+    case MADV_KEEPONFORK_LINUX:
+    case MADV_COLD_LINUX:
+    case MADV_PAGEOUT_LINUX:
+    case MADV_POPULATE_READ_LINUX:
+    case MADV_POPULATE_WRITE_LINUX:
+    case MADV_DONTNEED_LOCKED_LINUX:
+    case MADV_COLLAPSE_LINUX:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// firebox#E3F: this used to return 0 for every call and do nothing. See
+// AdviseVirtual() for what each advice does to the guest's memory.
 static int SysMadvise(struct Machine *m, i64 addr, u64 len, int advice) {
-  return 0;
+  int rc;
+  u64 size;
+  if (!IsKnownAdvice(advice)) return einval();
+  if (addr & 4095) return einval();
+  size = ROUNDUP(len, 4096);
+  if (len && !size) return einval();
+  if ((u64)addr + size < (u64)addr) return einval();
+  if (!size) return 0;
+  if (!IsValidAddrSize(addr, size)) return enomem();
+  BEGIN_NO_PAGE_FAULTS;
+  LOCK(&m->system->mmap_lock);
+  rc = AdviseVirtual(m->system, addr, size, advice);
+  UNLOCK(&m->system->mmap_lock);
+  END_NO_PAGE_FAULTS;
+  return rc;
 }
 
 static i64 SysBrk(struct Machine *m, i64 addr) {
