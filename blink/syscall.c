@@ -1291,11 +1291,14 @@ static int SysPrctlHost(struct Machine *m, int op, i64 arg2, i64 arg3,
       }
       return prctl(PR_SET_PDEATHSIG_LINUX, arg2 ? sig : 0, 0, 0, 0);
     case PR_GET_PDEATHSIG_LINUX:
+    case PR_GET_CHILD_SUBREAPER_LINUX:
       if (!IsValidMemory(m, arg2, sizeof(word), PROT_WRITE)) return efault();
-      if (prctl(PR_GET_PDEATHSIG_LINUX, &sig, 0, 0, 0) == -1) return -1;
-      Write32(word, sig ? UnXlatSignal(sig) : 0);
+      if (prctl(op, &sig, 0, 0, 0) == -1) return -1;
+      if (op == PR_GET_PDEATHSIG_LINUX && sig) sig = UnXlatSignal(sig);
+      Write32(word, sig);
       return CopyToUserWrite(m, arg2, word, sizeof(word));
-    default:  // no_new_privs: the host checks the arguments as Linux does
+    default:  // no_new_privs, dumpable, child_subreaper: the host checks the
+              // arguments as Linux does
       return prctl(op, (unsigned long)arg2, (unsigned long)arg3,
                    (unsigned long)arg4, (unsigned long)arg5);
   }
@@ -1314,13 +1317,17 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
       return SysPrctlSetName(m, arg2);
     case PR_GET_NAME_LINUX:
       return CopyToUserWrite(m, arg2, m->comm, sizeof(m->comm));
-    // firebox#DBN: the parent-death signal and no_new_privs belong to the
-    // process the host runs, which an exec may hand to another instance, so
-    // Blink keeps no copy and asks the host's prctl (under firebox, the
-    // runtime's proc_prctl). A host without prctl is a kernel without the
-    // options: EINVAL.
+    // firebox#DBN: the parent-death signal, no_new_privs, the dumpable flag
+    // and child-subreaper belong to the process the host runs, which an exec
+    // may hand to another instance, so Blink keeps no copy and asks the
+    // host's prctl (under firebox, the runtime's proc_prctl). A host without
+    // prctl is a kernel without the options: EINVAL.
     case PR_SET_PDEATHSIG_LINUX:
     case PR_GET_PDEATHSIG_LINUX:
+    case PR_SET_DUMPABLE_LINUX:
+    case PR_GET_DUMPABLE_LINUX:
+    case PR_SET_CHILD_SUBREAPER_LINUX:
+    case PR_GET_CHILD_SUBREAPER_LINUX:
     case PR_SET_NO_NEW_PRIVS_LINUX:
     case PR_GET_NO_NEW_PRIVS_LINUX:
       return SysPrctlHost(m, op, arg2, arg3, arg4, arg5);
