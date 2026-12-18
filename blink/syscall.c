@@ -267,6 +267,22 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
 bool CheckInterrupt(struct Machine *m, bool restartable) {
   bool res, restart;
   int sig, delivered;
+  // firebox#MQ8: another thread is running exit_group (or execve, or a fatal
+  // signal) and has asked this one to die: KillOtherThreads sets m->killed and
+  // interrupts the host call with SIGSYS. The blocking call must give up here,
+  // whatever guest signals are pending, so the thread returns to the dispatch
+  // loop, which sees m->killed and exits it. Every EINTR-retry loop
+  // (INTERRUPTIBLE, RESTARTABLE, NORESTART, nanosleep's own) asks this
+  // function, so answering here covers them all. Before, a thread in
+  // nanosleep went straight back to sleep, ignored all ten SIGSYS tries, was
+  // SIGKILLed while holding a guest page lock, and the exiting thread then
+  // died on that lock in FreeSystem: exit status 139 instead of the guest's.
+  if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
+    Put64(m->ax, -EINTR_LINUX);
+    errno = EINTR;
+    m->interrupted = true;
+    return true;
+  }
   // an actual i/o call just received EINTR from the kernel
 HandleSomeMoreInterrupts:
   // determine if there's any signals pending for our guest
