@@ -3215,6 +3215,70 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
   return rc;
 }
 
+// statx (firebox#TJA): fstatat's answer in statx's layout. stx_mask names
+// what was filled, and so only the basic stats are claimed: Blink knows no
+// birth time and no mount id, and a caller that asks for them learns that
+// from the mask, as statx defines (Codex's bwrap asks for STATX_MNT_ID). No
+// attribute is claimed either. Before, statx was ENOSYS.
+static int SysStatx(struct Machine *m, i32 dirfd, i64 pathaddr, i32 flags,
+                    u32 mask, i64 bufaddr) {
+  u8 b[256];
+  u64 dev, rdev;
+  struct stat st;
+  const char *path;
+  struct stat_linux g;
+  const int kSyncType = 0x6000;  // AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC
+  if (flags & ~(AT_SYMLINK_NOFOLLOW_LINUX | AT_NO_AUTOMOUNT_LINUX |
+                AT_EMPTY_PATH_LINUX | kSyncType)) {
+    return einval();
+  }
+  if ((flags & kSyncType) == kSyncType) return einval();
+  if (mask & 0x80000000u) return einval();  // STATX__RESERVED
+  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!*path) {
+    if (!(flags & AT_EMPTY_PATH_LINUX)) return enoent();
+    if (dirfd == AT_FDCWD_LINUX) {
+      if (VfsStat(AT_FDCWD, ".", &st, 0) == -1) return -1;
+    } else if (VfsFstat(dirfd, &st) == -1) {
+      return -1;
+    }
+  } else {
+    if (!(flags & AT_SYMLINK_NOFOLLOW_LINUX)) path = GuestExeAlias(m, path);
+    if (VfsStat(GetDirFildes(dirfd), path, &st,
+                XlatFstatatFlags(flags & AT_SYMLINK_NOFOLLOW_LINUX)) == -1) {
+      return -1;
+    }
+  }
+  XlatStatToLinux(&g, &st);
+  dev = Read64(g.dev);
+  rdev = Read64(g.rdev);
+  memset(b, 0, sizeof(b));
+  // STATX_BASIC_STATS, with MTIME and CTIME only when asked for, as Linux
+  // answers on the filesystems with fine-grained timestamps (tmpfs, ext4,
+  // xfs, btrfs); the fields are filled either way
+  Write32(b + 0, 0x73f | (mask & 0xc0));
+  Write32(b + 4, Read64(g.blksize));
+  Write32(b + 16, Read64(g.nlink));
+  Write32(b + 20, Read32(g.uid));
+  Write32(b + 24, Read32(g.gid));
+  Write16(b + 28, Read32(g.mode));
+  Write64(b + 32, Read64(g.ino));
+  Write64(b + 40, Read64(g.size));
+  Write64(b + 48, Read64(g.blocks));
+  Write64(b + 64, Read64(g.atim.sec));
+  Write32(b + 72, Read64(g.atim.nsec));
+  Write64(b + 96, Read64(g.ctim.sec));
+  Write32(b + 104, Read64(g.ctim.nsec));
+  Write64(b + 112, Read64(g.mtim.sec));
+  Write32(b + 120, Read64(g.mtim.nsec));
+  // Linux's huge_encode_dev split, as glibc's major() and minor() read it
+  Write32(b + 128, ((rdev >> 8) & 0xfff) | ((rdev >> 32) & ~0xfffu));
+  Write32(b + 132, (rdev & 0xff) | ((rdev >> 12) & ~0xffu));
+  Write32(b + 136, ((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfffu));
+  Write32(b + 140, (dev & 0xff) | ((dev >> 12) & ~0xffu));
+  return CopyToUserWrite(m, bufaddr, b, sizeof(b));
+}
+
 static int XlatFchownatFlags(int x) {
   int res = 0;
   if (x & AT_SYMLINK_FOLLOW_LINUX) {
@@ -6063,6 +6127,7 @@ void OpSyscall(P) {
     SYSCALL(4, 0x101, "openat", SysOpenat, STRACE_OPENAT);
     SYSCALL(3, 0x102, "mkdirat", SysMkdirat, STRACE_MKDIRAT);
     SYSCALL(4, 0x106, "fstatat", SysFstatat, STRACE_FSTATAT);
+    SYSCALL(5, 0x14C, "statx", SysStatx, STRACE_5);
     SYSCALL(3, 0x107, "unlinkat", SysUnlinkat, STRACE_UNLINKAT);
     SYSCALL(4, 0x108, "renameat", SysRenameat, STRACE_RENAMEAT);
     SYSCALL(5, 0x109, "linkat", SysLinkat, STRACE_LINKAT);
