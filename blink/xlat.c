@@ -686,6 +686,9 @@ int XlatSocketOptname(int level, int optname) {
 #ifdef TCP_WINDOW_CLAMP
         XLAT(TCP_WINDOW_CLAMP_LINUX, TCP_WINDOW_CLAMP);
 #endif
+#ifdef TCP_USER_TIMEOUT
+        XLAT(TCP_USER_TIMEOUT_LINUX, TCP_USER_TIMEOUT);  // firebox#CDX
+#endif
 #ifdef TCP_FASTOPEN
         XLAT(TCP_FASTOPEN_LINUX, TCP_FASTOPEN);
 #endif
