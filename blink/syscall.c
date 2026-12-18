@@ -4891,10 +4891,51 @@ static int SysSigpending(struct Machine *m, i64 setaddr) {
   return CopyToUserWrite(m, setaddr, word, 8);
 }
 
+static int SendSignalToThread(struct Machine *, int, int, int);
+
+#ifdef HAVE_THREADS
+// Picks the thread a signal sent to this process goes to, as Linux's
+// complete_signal does: the calling thread if it does not block the signal,
+// else another thread that does not, else the main thread, where it waits
+// pending (and where a signalfd finds it). Returns a tid, or 0 when the
+// signal should take the host path instead.
+static int PickSignalThread(struct Machine *m, int sig) {
+  int tid = 0;
+  struct Dll *e;
+  struct Machine *m2;
+  u64 bit = (u64)1 << (sig - 1);
+  if (!(m->sigmask & bit)) return m->tid;
+  LOCK(&m->system->machines_lock);
+  for (e = dll_first(m->system->machines); e;
+       e = dll_next(m->system->machines, e)) {
+    m2 = MACHINE_CONTAINER(e);
+    if (!(m2->sigmask & bit)) {
+      tid = m2->tid;
+      break;
+    }
+    if (m2->tid == m->system->pid) tid = m2->tid;
+  }
+  UNLOCK(&m->system->machines_lock);
+  return tid ? tid : m->tid;
+}
+#endif
+
 static int SysKill(struct Machine *m, int pid, int sig) {
   if (sig && (pid == m->system->pid || pid == 0 || pid == -1)) {
     RecordSignalSender(sig, SI_USER_LINUX, m->system->pid, getuid(), 0);
   }
+#ifdef HAVE_THREADS
+  // A signal this process sends itself is routed by Blink, not the host:
+  // the host may hand it to any of its threads, including one whose guest
+  // thread has already exited (it is then lost) or one that cannot wake the
+  // thread that should take it (firebox#7KG). Stop, kill and the job-control
+  // signals keep the host path, which acts on the whole process.
+  if (sig && pid == m->system->pid && sig != SIGKILL_LINUX &&
+      sig != SIGSTOP_LINUX && sig != SIGCONT_LINUX && sig != SIGTSTP_LINUX &&
+      sig != SIGTTIN_LINUX && sig != SIGTTOU_LINUX && !IsBlinkSig(m->system, sig)) {
+    return SendSignalToThread(m, PickSignalThread(m, sig), sig, SI_USER_LINUX);
+  }
+#endif
   return kill(pid, sig ? XlatSignal(sig) : 0);
 }
 
@@ -4903,7 +4944,9 @@ static bool IsValidThreadId(struct System *s, int tid) {
          (kMinThreadId <= tid && tid < kMinThreadId + kMaxThreadIds);
 }
 
-static int SysTkill(struct Machine *m, int tid, int sig) {
+// tkill, and kill() of this process once routed to a thread; code is the
+// si_code the receiver sees (SI_TKILL or SI_USER)
+static int SendSignalToThread(struct Machine *m, int tid, int sig, int code) {
 #if defined(HAVE_FORK) || defined(HAVE_THREADS)
   bool found;
   int rc, err;
@@ -4912,7 +4955,7 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
     LOGF("tkill(%d, %d) failed due to bogus signal", tid, sig);
     return einval();
   }
-  if (sig) RecordSignalSender(sig, SI_TKILL_LINUX, m->system->pid, getuid(), 0);
+  if (sig) RecordSignalSender(sig, code, m->system->pid, getuid(), 0);
   // trigger signal immediately if possible
   if (tid == m->tid) {
     if (sig == SIGSTOP_LINUX || sig == SIGKILL_LINUX) {
@@ -4933,7 +4976,7 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
         default:
           Put64(m->ax, 0);
           m->interrupted = true;
-          DeliverSignal(m, sig, SI_TKILL_LINUX);
+          DeliverSignal(m, sig, code);
           rc = -1;
           break;
       }
@@ -4973,7 +5016,8 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
   }
 #endif
   if (!found) {
-    return SysKill(m, tid, sig);
+    // the sender is recorded already
+    return kill(tid, sig ? XlatSignal(sig) : 0);
   }
   if (!err) {
     return 0;
@@ -4984,6 +5028,10 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
 #else
   return SysKill(m, tid, sig);
 #endif /* HAVE_THREADS */
+}
+
+static int SysTkill(struct Machine *m, int tid, int sig) {
+  return SendSignalToThread(m, tid, sig, SI_TKILL_LINUX);
 }
 
 static int SysTgkill(struct Machine *m, int pid, int tid, int sig) {
