@@ -33,7 +33,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #include "blink/assert.h"
@@ -46,7 +45,6 @@
 #include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/signal.h"
-#include "blink/xlat.h"
 #include "blink/macros.h"
 #include "blink/syscall.h"
 #include "blink/thread.h"
@@ -300,24 +298,6 @@ void RecordSignalSender(int sig, int code, int pid, int uid, int status) {
   }
 }
 
-// firebox#PME: a host whose SIGCHLD siginfo carries no exit status (wasix
-// reports si_status 0 whatever the child returned) still lets the parent look
-// at a waitable child without reaping it; ask it, so the guest's siginfo says
-// what Linux's does. A child already reaped keeps what the host said.
-static void RefineChildSender(int sig, int pid, int *code, int *status) {
-#if defined(WNOWAIT) && defined(WEXITED)
-  siginfo_t si;
-  if (sig != SIGCHLD_LINUX || pid <= 0) return;
-  memset(&si, 0, sizeof(si));
-  if (!waitid(P_PID, pid, &si, WEXITED | WNOHANG | WNOWAIT) &&
-      si.si_pid == pid) {
-    *code = si.si_code;
-    *status = si.si_code == CLD_EXITED ? si.si_status
-                                       : UnXlatSignal(si.si_status);
-  }
-#endif
-}
-
 void GetSignalSender(int sig, int *code, int *pid, int *uid, int *status) {
   *code = *pid = *uid = *status = 0;
   if (1 <= sig && sig <= 64) {
@@ -325,7 +305,6 @@ void GetSignalSender(int sig, int *code, int *pid, int *uid, int *status) {
     *pid = atomic_load(&g_sigsender[sig - 1].pid);
     *uid = atomic_load(&g_sigsender[sig - 1].uid);
     *status = atomic_load(&g_sigsender[sig - 1].status);
-    RefineChildSender(sig, *pid, code, status);
   }
 }
 
@@ -415,14 +394,12 @@ static int DequeueSignalLocked(struct Machine *m, u64 mask) {
 }
 
 static void FillSiginfo(u8 si[128], int sig) {
-  int code, pid, uid, status;
-  GetSignalSender(sig, &code, &pid, &uid, &status);
   memset(si, 0, 128);
-  Write32(si + 0, sig);        // ssi_signo
-  Write32(si + 8, code);       // ssi_code
-  Write32(si + 12, pid);       // ssi_pid
-  Write32(si + 16, uid);       // ssi_uid
-  Write32(si + 40, status);    // ssi_status
+  Write32(si + 0, sig);                                         // ssi_signo
+  Write32(si + 8, atomic_load(&g_sigsender[sig - 1].code));     // ssi_code
+  Write32(si + 12, atomic_load(&g_sigsender[sig - 1].pid));     // ssi_pid
+  Write32(si + 16, atomic_load(&g_sigsender[sig - 1].uid));     // ssi_uid
+  Write32(si + 40, atomic_load(&g_sigsender[sig - 1].status));  // ssi_status
 }
 
 static ssize_t SignalfdReadv(int fildes, const struct iovec *iov, int iovlen) {
