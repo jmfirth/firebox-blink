@@ -85,7 +85,7 @@
 #include "blink/vfs.h"
 #include "blink/xlat.h"
 
-#ifdef __linux
+#if defined(__linux) || defined(HAVE_PRCTL)
 #include <sys/prctl.h>
 #endif
 
@@ -1279,9 +1279,33 @@ static int SysPrctlSetName(struct Machine *m, i64 addr) {
   return 0;
 }
 
+static int SysPrctlHost(struct Machine *m, int op, i64 arg2, i64 arg3,
+                        i64 arg4, i64 arg5) {
+#if defined(__linux) || defined(HAVE_PRCTL)
+  int sig;
+  u8 word[4];
+  switch (op) {
+    case PR_SET_PDEATHSIG_LINUX:
+      if (arg2 && (arg2 < 1 || arg2 > 64 || (sig = XlatSignal(arg2)) == -1)) {
+        return einval();
+      }
+      return prctl(PR_SET_PDEATHSIG_LINUX, arg2 ? sig : 0, 0, 0, 0);
+    case PR_GET_PDEATHSIG_LINUX:
+      if (!IsValidMemory(m, arg2, sizeof(word), PROT_WRITE)) return efault();
+      if (prctl(PR_GET_PDEATHSIG_LINUX, &sig, 0, 0, 0) == -1) return -1;
+      Write32(word, sig ? UnXlatSignal(sig) : 0);
+      return CopyToUserWrite(m, arg2, word, sizeof(word));
+    default:  // no_new_privs: the host checks the arguments as Linux does
+      return prctl(op, (unsigned long)arg2, (unsigned long)arg3,
+                   (unsigned long)arg4, (unsigned long)arg5);
+  }
+#else
+  return einval();
+#endif
+}
+
 static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
                     i64 arg5) {
-  u8 word[4];
   switch (op) {
     // firebox#TJA: the thread's name (Linux's comm): every thread has one,
     // inherited by threads and children, set from the program's basename by
@@ -1290,31 +1314,16 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
       return SysPrctlSetName(m, arg2);
     case PR_GET_NAME_LINUX:
       return CopyToUserWrite(m, arg2, m->comm, sizeof(m->comm));
-    // The parent-death signal needs the host to deliver it when the parent
-    // goes (#DBN). Until it can, only "none" is accepted, which is honest,
-    // and a signal is refused as by a kernel without the option.
-    case PR_GET_PDEATHSIG_LINUX:
-      Write32(word, 0);
-      return CopyToUserWrite(m, arg2, word, sizeof(word));
+    // firebox#DBN: the parent-death signal and no_new_privs belong to the
+    // process the host runs, which an exec may hand to another instance, so
+    // Blink keeps no copy and asks the host's prctl (under firebox, the
+    // runtime's proc_prctl). A host without prctl is a kernel without the
+    // options: EINVAL.
     case PR_SET_PDEATHSIG_LINUX:
-      if (arg2) return einval();
-      return 0;
-    // no_new_privs is one-way and survives fork and execve. No exec under
-    // Blink grants privileges, so holding the bit is all it takes; the host
-    // hears of it too where it has the option, for an execve Blink hands to
-    // the host.
-    case PR_GET_NO_NEW_PRIVS_LINUX:
-      if (arg2 || arg3 || arg4 || arg5) return einval();
-      return m->system->nonewprivs;
+    case PR_GET_PDEATHSIG_LINUX:
     case PR_SET_NO_NEW_PRIVS_LINUX:
-      if (arg2 != 1 || arg3 || arg4 || arg5) return einval();
-#ifdef PR_SET_NO_NEW_PRIVS
-      if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1 && errno != EINVAL) {
-        return -1;
-      }
-#endif
-      m->system->nonewprivs = true;
-      return 0;
+    case PR_GET_NO_NEW_PRIVS_LINUX:
+      return SysPrctlHost(m, op, arg2, arg3, arg4, arg5);
     case PR_GET_TSC_LINUX:
       return SysPrctlGetTsc(m, arg2);
     case PR_SET_TSC_LINUX:

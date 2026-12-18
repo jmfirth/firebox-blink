@@ -355,7 +355,6 @@ struct System {
   struct sigaction_linux hands[64];
   u64 blinksigs;  // signals blink itself handles
   struct rlimit_linux rlim[RLIM_NLIMITS_LINUX];
-  bool nonewprivs;  // prctl(PR_SET_NO_NEW_PRIVS); kept across execve
   u64 dflcaught;    // SIG_DFL signals the host hands to Blink (sig_lock)
 #ifdef HAVE_THREADS
   pthread_cond_t machines_cond;
