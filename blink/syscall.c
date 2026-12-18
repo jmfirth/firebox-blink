@@ -4721,7 +4721,24 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
 TryAgain:
 #if defined(TIMER_ABSTIME) && !defined(__OpenBSD__)
   flags = flags & TIMER_ABSTIME_LINUX ? TIMER_ABSTIME : 0;
-  if ((rc = clock_nanosleep(sysclock, flags, &req, &rem))) {
+  if ((rc = clock_nanosleep(sysclock, flags, &req, &rem)) == EINVAL &&
+      sysclock != CLOCK_MONOTONIC) {
+    // a host that reads a clock but cannot sleep on it (wasix: BOOTTIME):
+    // sleep on CLOCK_MONOTONIC for the time left on the guest's clock
+    // (firebox#BLK), which is what Linux's nsleep on that clock waits for
+    struct timespec now, left;
+    if (!flags) {
+      rc = clock_nanosleep(CLOCK_MONOTONIC, 0, &req, &rem);
+    } else if (!(rc = clock_gettime(sysclock, &now) ? errno : 0)) {
+      if (CompareTime(now, req) < 0) {
+        left = SubtractTime(req, now);
+        if (!(rc = clock_nanosleep(CLOCK_MONOTONIC, 0, &left, 0))) {
+          goto TryAgain;  // look at the guest's clock again
+        }
+      }
+    }
+  }
+  if (rc) {
     errno = rc;
     rc = -1;
   }
