@@ -4074,10 +4074,18 @@ static ssize_t SysGetrandom(struct Machine *m, i64 a, size_t n, int f) {
   char *p;
   ssize_t rc;
   int besteffort, unsupported;
-  besteffort = GRND_NONBLOCK_LINUX | GRND_RANDOM_LINUX;
+  besteffort = GRND_NONBLOCK_LINUX | GRND_RANDOM_LINUX | GRND_INSECURE_LINUX;
   if ((unsupported = f & ~besteffort)) {
     LOGF("%s() flags %d not supported", "getrandom", unsupported);
     return einval();
+  }
+  // firebox#BLK: GRND_INSECURE (Linux 5.6) never blocks and never fails for
+  // want of entropy; the host's pool is initialized long before a guest runs,
+  // so a plain non-blocking read is what it asks for. It cannot be combined
+  // with GRND_RANDOM.
+  if (f & GRND_INSECURE_LINUX) {
+    if (f & GRND_RANDOM_LINUX) return einval();
+    f = (f & ~GRND_INSECURE_LINUX) | GRND_NONBLOCK_LINUX;
   }
   if (n) {
     if (!(p = (char *)AddToFreeList(m, malloc(n)))) return -1;

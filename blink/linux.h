@@ -440,6 +440,7 @@
 
 #define GRND_NONBLOCK_LINUX 1
 #define GRND_RANDOM_LINUX   2
+#define GRND_INSECURE_LINUX 4
 
 #define NCCS_LINUX     19
 #define VINTR_LINUX    0
