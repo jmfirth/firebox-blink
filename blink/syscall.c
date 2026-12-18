@@ -5550,6 +5550,8 @@ static i32 SysEpollCreate(struct Machine *m, i32 size) {
 
 static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd,
                        i64 eventaddr) {
+  bool had;
+  u64 old;
   struct epoll_event epe, *pepe;
   const struct epoll_event_linux *gepe = 0;
   switch (op) {
@@ -5571,10 +5573,14 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd,
     default:
       return einval();
   }
-  if (epoll_ctl(epfd, op, fd, pepe) == -1) return -1;
-  if (!EpollRemember(epfd, op, fd, pepe ? Read64(gepe->data) : 0)) {
-    // unrecordable: undo, so the guest never sees data it did not store
-    if (op == EPOLL_CTL_ADD_LINUX) epoll_ctl(epfd, EPOLL_CTL_DEL, fd, 0);
+  // firebox#CDX: the data is recorded before the host can report the
+  // descriptor to a thread already in epoll_wait, and a DEL leaves it in
+  // place for an event harvested just before (see EpollRemember).
+  if (pepe && !EpollRemember(epfd, fd, Read64(gepe->data), &had, &old)) {
+    return -1;
+  }
+  if (epoll_ctl(epfd, op, fd, pepe) == -1) {
+    if (pepe) EpollRestore(epfd, fd, had, old);
     return -1;
   }
   return 0;

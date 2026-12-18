@@ -26,7 +26,8 @@ void SignalfdNotify(int);
 void RecordSignalSender(int, int, int, int, int);
 
 bool EpollAdopt(int);
-bool EpollRemember(int, int, int, u64);
+bool EpollRemember(int, int, u64, bool *, u64 *);
+void EpollRestore(int, int, bool, u64);
 u64 EpollRecall(int, int);
 const struct FdCb *GetEpollFdCb(void);
 
