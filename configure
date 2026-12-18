@@ -650,6 +650,8 @@ if [ -z "${POSIX}" ]; then
   ( config epoll_pwait1 "checking for epoll_pwait()... " uncomment "#define HAVE_EPOLL_PWAIT1" ) &
   wait
   ( config epoll_pwait2 "checking for epoll_pwait2()... " uncomment "#define HAVE_EPOLL_PWAIT2" ) &
+  ( config eventfd "checking for eventfd()... " uncomment "#define HAVE_EVENTFD" ) &
+  ( config timerfd "checking for timerfd_create()... " uncomment "#define HAVE_TIMERFD" ) &
   ( config map_anonymous "checking for mmap(MAP_ANONYMOUS)... " uncomment "#define HAVE_MAP_ANONYMOUS" ) &
   ( config sched_getaffinity "checking for sched_getaffinity()... " uncomment "#define HAVE_SCHED_GETAFFINITY" ) &
   ( config scm_credentials "checking for SCM_CREDENTIALS... " uncomment "#define HAVE_SCM_CREDENTIALS" ) &

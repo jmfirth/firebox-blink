@@ -54,6 +54,8 @@
 // #define HAVE_RTLGENRANDOM
 // #define HAVE_EPOLL_PWAIT1
 // #define HAVE_EPOLL_PWAIT2
+// #define HAVE_EVENTFD
+// #define HAVE_TIMERFD
 // #define HAVE_GETDOMAINNAME
 // #define HAVE_MAP_ANONYMOUS
 // #define HAVE_CLOCK_SETTIME
