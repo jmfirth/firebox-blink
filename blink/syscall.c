@@ -456,6 +456,13 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #ifdef HAVE_JIT
     LOCK(&m->system->jit.lock);
 #endif
+    // firebox#YZF: process-wide locks another thread may hold when we fork
+    // (a page walk on a 32-bit host, a page fault); neither is held while
+    // taking any lock above, so they come last
+    LockHostPages();
+#if !CAN_64BIT
+    LOCK(&g_ptelock);
+#endif
   }
   pid = fork();
 #ifdef __HAIKU__
@@ -464,6 +471,10 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
   if (!pid) g_machine = m;
 #endif
   if (m->threaded) {
+#if !CAN_64BIT
+    UNLOCK(&g_ptelock);
+#endif
+    UnlockHostPages();
 #ifdef HAVE_JIT
     UNLOCK(&m->system->jit.lock);
 #endif

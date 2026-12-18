@@ -72,6 +72,17 @@ static void FreeHostPage(struct HostPage *hp) {
   free(hp);
 }
 
+// Fork holds the host page pool across fork(2) (firebox#YZF): a thread
+// that was taking a page from it at that moment does not exist in the
+// child, and the child's copy of the lock would stay held.
+void LockHostPages(void) {
+  LOCK(&g_allocator.lock);
+}
+
+void UnlockHostPages(void) {
+  UNLOCK(&g_allocator.lock);
+}
+
 void FreeAnonymousPage(struct System *s, u8 *page) {
   struct HostPage *h;
   unassert((h = NewHostPage()));

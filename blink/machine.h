@@ -544,6 +544,8 @@ void Jitter(P, const char *, ...);
 void FreeMachine(struct Machine *);
 void InvalidateSystem(struct System *, bool, bool);
 void RemoveOtherThreads(struct System *);
+void LockHostPages(void);
+void UnlockHostPages(void);
 void KillOtherThreads(struct System *);
 void ResetCpu(struct Machine *);
 void ResetTlb(struct Machine *);
