@@ -1055,6 +1055,9 @@ static u64 AluPopcnt(u64 x, struct Machine *m) {
   m->flags = SetFlag(m->flags, FLAGS_SF, false);
   m->flags = SetFlag(m->flags, FLAGS_OF, false);
   m->flags = SetFlag(m->flags, FLAGS_PF, false);
+  /* firebox#HS7: the SDM clears AF too (OF SF ZF AF CF PF all cleared, ZF
+   * then set for a zero source); Rosetta 2 agrees, measured by sse4.c. */
+  m->flags = SetFlag(m->flags, FLAGS_AF, false);
   return popcount(x);
 }
 

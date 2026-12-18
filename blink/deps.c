@@ -243,7 +243,7 @@ int GetFlagClobbers(u64 rde) {
       return 0x00ffffff;
     case 0x1b8:
       if (Rep(rde) == 3) {
-        return CF | ZF | SF | OF | PF;  // popcnt
+        return CF | ZF | SF | OF | AF | PF;  // popcnt
       } else {
         return 0;
       }
