@@ -122,7 +122,12 @@ void OpPextrwGdqpUdqIb(P) {
   u8 i;
   i = uimm0;
   i &= Osz(rde) ? 7 : 3;
-  Put16(RegRexrReg(m, rde), Get16(XmmRexbRm(m, rde) + i * 2));
+  // The word is zero-extended into the whole register, as every write of a
+  // 32-bit register is in long mode. Put16 kept bits 16-63 (firebox#BLK):
+  // V8's TurboFan read a u16 frame-state count that way and emitted a stack
+  // check hundreds of megabytes deep, so npm died of "Maximum call stack size
+  // exceeded" with 30 KB of stack in use.
+  Put64(RegRexrReg(m, rde), Get16(XmmRexbRm(m, rde) + i * 2));
 }
 
 void OpPinsrwVdqEwIb(P) {
