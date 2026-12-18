@@ -4159,19 +4159,24 @@ static int SysRename(struct Machine *m, i64 src, i64 dst) {
   return SysRenameat(m, AT_FDCWD_LINUX, src, AT_FDCWD_LINUX, dst);
 }
 
+// linkat takes AT_SYMLINK_FOLLOW and AT_EMPTY_PATH and nothing else; Linux
+// refuses any other bit with EINVAL (firebox#QSB: AT_EMPTY_PATH, how a program
+// names an O_TMPFILE, was dropped and the -1 passed on as the host's flags)
 static int XlatLinkatFlags(int x) {
   int res = 0;
-  if (x & AT_SYMLINK_NOFOLLOW_LINUX) {
-    x &= ~AT_SYMLINK_NOFOLLOW_LINUX;  // default behavior
-  }
   if (x & AT_SYMLINK_FOLLOW_LINUX) {
     res |= AT_SYMLINK_FOLLOW;
     x &= ~AT_SYMLINK_FOLLOW_LINUX;
   }
-  if (x) {
-    LOGF("%s() flags %d not supported", "linkat", x);
-    return -1;
+  if (x & AT_EMPTY_PATH_LINUX) {
+#ifdef AT_EMPTY_PATH
+    res |= AT_EMPTY_PATH;
+    x &= ~AT_EMPTY_PATH_LINUX;
+#else
+    return enoent();  // as a kernel that knows no AT_EMPTY_PATH reads ""
+#endif
   }
+  if (x) return einval();
   return res;
 }
 
@@ -4181,9 +4186,10 @@ static i32 SysLinkat(struct Machine *m,  //
                      i32 newdirfd,       //
                      i64 newpath,        //
                      i32 flags) {
+  int hostflags;
+  if ((hostflags = XlatLinkatFlags(flags)) == -1) return -1;
   return VfsLink(GetDirFildes(olddirfd), LoadStr(m, oldpath),
-                 GetDirFildes(newdirfd), LoadStr(m, newpath),
-                 XlatLinkatFlags(flags));
+                 GetDirFildes(newdirfd), LoadStr(m, newpath), hostflags);
 }
 
 static int SysLink(struct Machine *m, i64 existingpath, i64 newpath) {
