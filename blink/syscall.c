@@ -292,6 +292,7 @@ bool CheckInterrupt(struct Machine *m, bool restartable) {
     m->interrupted = true;
     return true;
   }
+  RouteSharedSignals(m);  // firebox#MQ8: one may be for this thread
   // an actual i/o call just received EINTR from the kernel
 HandleSomeMoreInterrupts:
   // determine if there's any signals pending for our guest
@@ -482,6 +483,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
              m->system->pid, m->tid, newpid, newpid);
     m->tid = m->system->pid = newpid;
     m->system->isfork = true;
+    ClearSharedSignals();  // a fork child starts with none pending
     RemoveOtherThreads(m->system);
     // a vfork child shares its parent's memory on Linux, so the advice
     // about what a child inherits applies only to a real fork
@@ -3925,7 +3927,9 @@ void OnSignal(int sig, siginfo_t *si, void *uc) {
     RecordSignalSender(UnXlatSignal(sig), si->si_code, si->si_pid, si->si_uid,
                        sig == SIGCHLD ? si->si_status : 0);
   }
-  EnqueueSignal(g_machine, UnXlatSignal(sig));
+  // firebox#MQ8: a host signal is process-directed; it goes to a guest thread
+  // that does not block it, not simply to the one the host interrupted
+  EnqueueProcessSignal(g_machine, UnXlatSignal(sig));
 }
 
 // Gives the host the disposition that makes the guest's come true. The guest
@@ -5010,6 +5014,7 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
                                          (u64)1 << (SIGTTIN_LINUX - 1) |
                                          (u64)1 << (SIGTTOU_LINUX - 1)));
     sigprocmask(SIG_BLOCK, &ss, 0);
+    RouteSharedSignals(m);  // firebox#MQ8: a shared pending one may be ours now
   }
   Put64(m->ax, 0);
   do {
@@ -5022,7 +5027,8 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
 
 static int SysSigpending(struct Machine *m, i64 setaddr) {
   u8 word[8];
-  Write64(word, m->signals);
+  // the thread's own pending signals and the process's (firebox#MQ8)
+  Write64(word, m->signals | SharedPendingSignals());
   return CopyToUserWrite(m, setaddr, word, 8);
 }
 

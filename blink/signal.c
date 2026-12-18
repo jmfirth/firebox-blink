@@ -202,6 +202,7 @@ void SigRestore(struct Machine *m) {
   }
   m->sigmask = Read64(sf.uc.sigmask);
   SIG_LOGF("sigmask restore %" PRIx64, m->sigmask);
+  RouteSharedSignals(m);  // firebox#MQ8: the restored mask may unblock one
   memcpy(m->r8, sf.uc.r8, 8);
   memcpy(m->r9, sf.uc.r9, 8);
   memcpy(m->r10, sf.uc.r10, 8);
@@ -292,8 +293,99 @@ void EnqueueSignal(struct Machine *m, int sig) {
   }
 }
 
+// firebox#MQ8: process-directed signals no thread has taken yet: Linux's
+// shared pending set. A signal from outside (a child's SIGCHLD, another
+// process's kill) reaches whichever host thread the host picks, and that guest
+// thread may block it while another guest thread waits for it, as Bun's
+// waiter thread waits for SIGCHLD while every other thread blocks it. Before,
+// Blink queued the signal on the interrupted thread regardless, where it sat
+// until that thread unblocked it, often never: Claude Code noticed its Bash
+// tool's exit minutes late, or not at all. Now it is parked here and handed,
+// outside signal context, to a thread that does not block it, or kept until
+// one unblocks it.
+static _Atomic(u64) g_sigshared;
+
+// Async-signal-safe: called from the host signal handler.
+void EnqueueProcessSignal(struct Machine *m, int sig) {
+  u64 bit;
+  if (!(1 <= sig && sig <= 64)) return;
+  bit = (u64)1 << (sig - 1);
+  if (m && !(m->sigmask & bit)) {
+    EnqueueSignal(m, sig);
+    return;
+  }
+  atomic_fetch_or_explicit(&g_sigshared, bit, memory_order_acq_rel);
+  if (m) atomic_store_explicit(&m->attention, true, memory_order_release);
+  SignalfdNotify(sig);
+}
+
+u64 SharedPendingSignals(void) {
+  return atomic_load_explicit(&g_sigshared, memory_order_acquire);
+}
+
+// Takes the lowest shared pending signal in mask; 0 if none.
+int TakeSharedSignal(u64 mask) {
+  u64 bits, bit;
+  while ((bits = atomic_load_explicit(&g_sigshared, memory_order_acquire) &
+                 mask)) {
+    bit = bits & -bits;
+    if (atomic_fetch_and_explicit(&g_sigshared, ~bit, memory_order_acq_rel) &
+        bit) {
+      return bsf(bit) + 1;
+    }
+  }
+  return 0;
+}
+
+// A fork child starts with no pending signals.
+void ClearSharedSignals(void) {
+  atomic_store_explicit(&g_sigshared, 0, memory_order_release);
+}
+
+static void TakeInto(struct Machine *m, u64 want) {
+  u64 got;
+  int sig;
+  got = atomic_fetch_and_explicit(&g_sigshared, ~want, memory_order_acq_rel) &
+        want;
+  while (got) {
+    sig = bsf(got) + 1;
+    got &= got - 1;
+    EnqueueSignal(m, sig);
+  }
+}
+
+// Hands the shared pending signals to threads that do not block them: this
+// one first, then any other, which is woken the way tkill wakes it. Not
+// async-signal-safe (takes machines_lock).
+void RouteSharedSignals(struct Machine *m) {
+  u64 want;
+  struct Dll *e;
+  struct Machine *m2;
+  if (!atomic_load_explicit(&g_sigshared, memory_order_acquire)) return;
+  if ((want = atomic_load_explicit(&g_sigshared, memory_order_acquire) &
+              ~m->sigmask)) {
+    TakeInto(m, want);
+  }
+  if (!atomic_load_explicit(&g_sigshared, memory_order_acquire)) return;
+#ifdef HAVE_THREADS
+  LOCK(&m->system->machines_lock);
+  for (e = dll_first(m->system->machines); e;
+       e = dll_next(m->system->machines, e)) {
+    m2 = MACHINE_CONTAINER(e);
+    if (m2 == m) continue;
+    if ((want = atomic_load_explicit(&g_sigshared, memory_order_acquire) &
+                ~m2->sigmask)) {
+      TakeInto(m2, want);
+      pthread_kill(m2->thread, SIGSYS);
+    }
+  }
+  UNLOCK(&m->system->machines_lock);
+#endif
+}
+
 void CheckForSignals(struct Machine *m) {
   int sig;
+  RouteSharedSignals(m);
   if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
     SysExit(m, 0);
 #ifndef DISABLE_JIT

@@ -44,6 +44,7 @@
 #include "blink/linux.h"
 #include "blink/log.h"
 #include "blink/machine.h"
+#include "blink/signal.h"
 #include "blink/macros.h"
 #include "blink/syscall.h"
 #include "blink/thread.h"
@@ -351,7 +352,7 @@ static u64 PendingSignalsLocked(struct System *s) {
     p |= MACHINE_CONTAINER(e)->signals;
   }
   UNLOCK(&s->machines_lock);
-  return p;
+  return p | SharedPendingSignals();  // firebox#MQ8
 }
 
 // Takes the lowest watched pending signal out of the pending set, preferring
@@ -366,6 +367,7 @@ static int DequeueSignalLocked(struct Machine *m, u64 mask) {
     m->signals &= ~((u64)1 << (sig - 1));
     return sig;
   }
+  if ((sig = TakeSharedSignal(mask))) return sig;  // firebox#MQ8
   LOCK(&m->system->machines_lock);
   for (e = dll_first(m->system->machines); e;
        e = dll_next(m->system->machines, e)) {
