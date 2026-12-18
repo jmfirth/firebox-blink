@@ -16,6 +16,7 @@
 │ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR             │
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -42,6 +43,7 @@
 #include "blink/timespec.h"
 #include "blink/types.h"
 #include "blink/util.h"
+#include "blink/vfs.h"
 #include "blink/x86.h"
 
 struct Allocator {
@@ -799,6 +801,24 @@ static int DetermineHostProtection(int prot) {
   return sysprot;
 }
 
+// Copies up to `n` bytes of the file at `off` into a zeroed pool page
+// (firebox#EJM). A short read or EOF leaves the tail zero, which the
+// partial final page of an ELF segment relies on. A read error is not EOF.
+static bool FillPrivateFilePage(u8 *page, int fd, i64 off, long n) {
+  ssize_t got;
+  long have = 0;
+  while (have < n) {
+    got = VfsPread(fd, page + have, n - have, off + have);
+    if (got == -1) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (!got) break;
+    have += got;
+  }
+  return true;
+}
+
 i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
                    i64 offset, bool shared, bool fixedmap) {
   u8 *mi;
@@ -812,6 +832,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   long vss_delta, rss_delta;
   i64 ti, pt, end, pages, level, entry;
   bool executable_code_was_made_non_executable;
+  bool privfile = false;
   struct ContiguousMemoryRanges ranges;
 
   // we determine these
@@ -956,6 +977,21 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     flags |= PAGE_HOST | PAGE_MAP;
     vss_delta += pages;
     rss_delta += pages;
+  } else if (fd != -1 && !shared) {
+    // firebox#EJM: a private file mapping is backed by pooled anonymous
+    // pages that the loop below fills with pread(), not by one host mmap
+    // per guest page. Each host mapping counts against the host's
+    // vm.max_map_count (65530 on Linux, enforced the same way by
+    // wasix-libc's mman), so the per-page form capped the file-backed
+    // memory of a guest at ~256 MiB: a 310 MB executable could not even be
+    // loaded. The anonymous pool takes 64 pages per host mapping. Private
+    // file mappings are a snapshot, so a copy is what POSIX permits ("it
+    // is unspecified whether modifications to the underlying object done
+    // after the MAP_PRIVATE mapping is established are visible").
+    privfile = true;
+    vss_delta += pages;
+    s->memstat.committed += pages;
+    flags |= PAGE_HOST;
   } else if (fd != -1 || shared) {
     vss_delta += pages;
     s->memstat.reserved += pages;
@@ -1027,6 +1063,18 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           }
           unassert(!(real & ~PAGE_TA));
           entry = real | flags | PAGE_V;
+        } else if (privfile) {
+          u64 page;
+          if ((page = AllocateAnonymousPage(s)) == -1 ||
+              !FillPrivateFilePage((u8 *)(uintptr_t)(page & PAGE_TA), fd,
+                                   offset, MIN(4096, end - virt))) {
+            ERRF("mmap(virt=%" PRIx64 ", fd=%d, offset=%#" PRIx64
+                 ") crisis: %s",
+                 virt, fd, (u64)offset, DescribeHostErrno(errno));
+            PanicDueToMmap();
+          }
+          offset += 4096;
+          entry = (page & PAGE_TA) | flags | PAGE_V;
         } else {
           entry = flags | PAGE_V;
         }
