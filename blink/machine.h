@@ -271,7 +271,9 @@ struct FbxTcCacheState {
   u8 enabled;                  /* 0 = TC disabled (FIREBOX_TC=0) */
   u8 initialised;              /* 1 once FbxTcInit ran */
   /* firebox#HYS — TC generation counter.  Bumped by FbxTcReset (and so by
-   * FbxTcInvalidate) every time the block cache is emptied.  Each Machine's
+   * FbxTcInvalidate) every time the block cache is emptied.  (Since #P0V the
+   * cache and this counter are per Machine; the reasoning below is from when
+   * they were per System.)  Each Machine's
    * per-instance Tier-2 map (`m->fbx_t2`) records the epoch it was populated
    * under and drops itself lazily, on its OWN next dispatch, when the epoch
    * no longer matches.  This is the epoch half of the RCU mitigation the
@@ -345,7 +347,6 @@ struct System {
   struct Fds fds;
   struct Elf elf;
   struct FbxThunks thunks;  /* Firebox Phase-1 libc thunk routing (see thunks.h) */
-  struct FbxTcCacheState tc; /* Firebox Phase-2 Tier-1 threaded-code cache (see threadedcode.h) */
   sigset_t exec_sigmask;
   struct sigaction_linux hands[64];
   u64 blinksigs;  // signals blink itself handles
@@ -508,6 +509,14 @@ struct Machine {                         //
    * parent's map would reinstate the exact defect for fork() and
    * pthread_create() alike. */
   struct FbxT2MachineState *fbx_t2;      //
+  /* firebox#P0V: this thread's threaded-code cache (see threadedcode.h).
+   * It was one cache per System, shared by every thread with no lock: a
+   * thread inserting a block raced another's insert, and each thread that
+   * saw an icache invalidation freed every block while its peers were still
+   * executing them, which corrupted Blink's heap under a multithreaded JIT
+   * guest (Claude Code's Bun). Owned by this Machine alone; NewMachine
+   * clears it after the parent memcpy and FreeMachineUnlocked frees it. */
+  struct FbxTcCacheState tc;             //
   struct OpCache opcache[1];             //
 };                                       //
 

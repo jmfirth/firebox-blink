@@ -564,8 +564,9 @@ TEST(FbxT2E2e, HysTcEpochBumpRetiresTheMap) {
   TestT2(&g_test_m, b)->funcref = 99;
   ASSERT_EQ(99, (i64)TestT2(&g_test_m, b)->funcref);
 
-  /* What FbxTcReset does to the System, without needing a live bucket array. */
-  atomic_fetch_add_explicit(&g_test_sys.tc.epoch, 1, memory_order_relaxed);
+  /* What FbxTcReset does to this Machine (#P0V: the cache is per Machine),
+   * without needing a live bucket array. */
+  atomic_fetch_add_explicit(&g_test_m.tc.epoch, 1, memory_order_relaxed);
 
   ASSERT_EQ(-1, (i64)TestT2(&g_test_m, b)->funcref);
   FreeSyntheticBlock(b);

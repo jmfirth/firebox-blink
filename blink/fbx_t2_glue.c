@@ -560,7 +560,7 @@ static int Fbxt2TryRegion(struct Machine *m, struct FbxTcBlock *b,
     int seen = 0;
     for (i = 0; i < n; ++i) seen |= tcs[i]->start_pc == pc;
     if (seen) continue;
-    t = FbxTcLookup(m->system, pc);
+    t = FbxTcLookup(m, pc);
     if (!t || t->hits < min_hits) continue;
     ir = fbx_ir_lift_region(t);
     if (!ir) continue;

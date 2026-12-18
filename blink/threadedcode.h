@@ -185,18 +185,20 @@ void FbxT2StateFree(struct Machine *m);
 /* Initialise the cache embedded in `sys->tc`.  Idempotent.  Reads
  * FIREBOX_TC env var: empty/missing/"1"/"on"/"true" → enabled;
  * "0"/"off"/"false" → disabled. */
-void FbxTcInit(struct System *sys);
+void FbxTcInit(struct Machine *m);
 
 /* Free every cached block + the bucket array.  Leaves `enabled` flag
  * intact; FbxTcInit must be called before subsequent dispatch. */
-void FbxTcReset(struct System *sys);
+void FbxTcReset(struct Machine *m);
+/* firebox#P0V: FbxTcReset, then release the bucket array (thread exit). */
+void FbxTcFree(struct Machine *m);
 
 /* Equivalent to FbxTcReset but called from the icache-invalidation path
  * (memorymalloc.c:498).  We piggyback on opcache->invalidated so SMC
  * and mmap-change automatically flush TC too.  Currently this is just
  * an alias for FbxTcReset; kept separate so we can do per-page eviction
  * later without changing call sites. */
-void FbxTcInvalidate(struct System *sys);
+void FbxTcInvalidate(struct Machine *m);
 
 /* Hot path — called from JitlessDispatch on every interpreted op.
  *
@@ -221,10 +223,10 @@ bool FbxTcMaybeDispatch(struct Machine *m);
 
 /* Test/diagnostic accessor — returns the block at PC or NULL.  Used by
  * unit tests; not used on the hot path. */
-struct FbxTcBlock *FbxTcLookup(struct System *sys, u64 pc);
+struct FbxTcBlock *FbxTcLookup(struct Machine *m, u64 pc);
 
 /* Diagnostic — total block / entry count (best-effort; not atomic). */
-void FbxTcGetStats(struct System *sys, u32 *blocks, u32 *entries);
+void FbxTcGetStats(struct Machine *m, u32 *blocks, u32 *entries);
 
 #ifdef __cplusplus
 }

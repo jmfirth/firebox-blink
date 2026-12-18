@@ -259,6 +259,7 @@ static void FreeMachineUnlocked(struct Machine *m) {
    * allocations it owns.  Owned per-Machine precisely because the funcrefs
    * they pair with index THIS instance's table; nothing else may free them. */
   FbxT2StateFree(m);
+  FbxTcFree(m); /* firebox#P0V: the cache is this Machine's */
   free(m->pagelocks.p);
   free(m->freelist.p);
   free(m);
@@ -358,15 +359,6 @@ void FreeSystem(struct System *s) {
 #ifdef HAVE_JIT
   DestroyJit(&s->jit);
 #endif
-  /* Firebox Phase 2 Tier 1: release the threaded-code cache bucket
-   * array + every cached block before freeing the System.  No-op if
-   * the cache was never initialised. */
-  FbxTcReset(s);
-  if (s->tc.buckets) {
-    free(s->tc.buckets);
-    s->tc.buckets = NULL;
-    s->tc.nbuckets = 0;
-  }
   free(s);
 }
 
@@ -393,6 +385,9 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
      * #HYS.  Clearing it here is also a double-free guard: two Machines
      * pointing at one map would both FbxT2StateFree it. */
     m->fbx_t2 = NULL;
+    /* firebox#P0V: likewise the threaded-code cache, which is per Machine:
+     * a child that shared the parent's buckets would free them twice. */
+    memset(&m->tc, 0, sizeof(m->tc));
     memset(&m->path, 0, sizeof(m->path));
     memset(&m->freelist, 0, sizeof(m->freelist));
     memset(&m->pagelocks, 0, sizeof(m->pagelocks));

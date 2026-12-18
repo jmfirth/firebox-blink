@@ -492,7 +492,7 @@ static bool LoadElf(struct Machine *m,  //
    * fresh code at fresh PCs, so the cache from the previous program is
    * never valid.  (NewSystem also zero-initialises sys->tc; this call
    * covers the exec-replace case where the System persists.) */
-  FbxTcInvalidate(m->system);
+  FbxTcInvalidate(m);
   return execstack;
 }
 

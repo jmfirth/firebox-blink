@@ -242,7 +242,8 @@ static void FbxTcSignalDump(int sig) {
   raise(sig);
 }
 
-void FbxTcInit(struct System *sys) {
+void FbxTcInit(struct Machine *m) {
+  struct FbxTcCacheState *tc = &m->tc;
   EnsureTcTraceFlag();
   /* Register the §Q7 profile dump exactly once.  We can't use a static
    * initialiser because atexit() isn't constexpr; gate on a flag.  We also
@@ -256,25 +257,25 @@ void FbxTcInit(struct System *sys) {
     signal(SIGINT, FbxTcSignalDump);
     g_op_dump_registered = 1;
   }
-  if (sys->tc.initialised) return;
-  sys->tc.enabled = TcParseEnabled() ? 1 : 0;
-  sys->tc.entry_cap = FBX_TC_DEFAULT_ENTRY_CAP;
-  if (sys->tc.enabled) {
-    sys->tc.nbuckets = FBX_TC_INIT_BUCKETS;
-    sys->tc.buckets = (struct FbxTcBlock **)calloc(
-        sys->tc.nbuckets, sizeof(struct FbxTcBlock *));
-    if (!sys->tc.buckets) {
+  if (tc->initialised) return;
+  tc->enabled = TcParseEnabled() ? 1 : 0;
+  tc->entry_cap = FBX_TC_DEFAULT_ENTRY_CAP;
+  if (tc->enabled) {
+    tc->nbuckets = FBX_TC_INIT_BUCKETS;
+    tc->buckets = (struct FbxTcBlock **)calloc(
+        tc->nbuckets, sizeof(struct FbxTcBlock *));
+    if (!tc->buckets) {
       /* OOM — degrade gracefully to legacy dispatch.  Not fatal. */
-      sys->tc.enabled = 0;
-      sys->tc.nbuckets = 0;
+      tc->enabled = 0;
+      tc->nbuckets = 0;
     }
   }
-  sys->tc.block_count = 0;
-  sys->tc.entry_count = 0;
-  sys->tc.initialised = 1;
+  tc->block_count = 0;
+  tc->entry_count = 0;
+  tc->initialised = 1;
   if (g_tc_trace) {
     TcTraceLine("[tc] init: enabled=%d nbuckets=%u entry_cap=%u\n",
-                sys->tc.enabled, sys->tc.nbuckets, sys->tc.entry_cap);
+                tc->enabled, tc->nbuckets, tc->entry_cap);
   }
 }
 
@@ -293,9 +294,10 @@ static void FreeBlockChain(struct FbxTcBlock *b) {
   }
 }
 
-void FbxTcReset(struct System *sys) {
+void FbxTcReset(struct Machine *m) {
   u32 i;
-  if (!sys->tc.initialised) return;
+  struct FbxTcCacheState *tc = &m->tc;
+  if (!tc->initialised) return;
   Fbxt2RegionReport(); /* firebox#JJJ: no-op unless FBX_T2_REGION=1 */
   /* firebox#HYS — retire every Machine's Tier-2 map by bumping the generation.
    * The blocks these maps key by start_pc are about to be freed, so the keys
@@ -305,61 +307,67 @@ void FbxTcReset(struct System *sys) {
    * its map there.  Relaxed is sufficient: the only correctness requirement is
    * that the bump is eventually observed, and a Machine that has not yet
    * observed it is running blocks it is about to stop running anyway. */
-  atomic_fetch_add_explicit(&sys->tc.epoch, 1, memory_order_relaxed);
-  if (sys->tc.buckets) {
-    for (i = 0; i < sys->tc.nbuckets; ++i) {
-      FreeBlockChain(sys->tc.buckets[i]);
-      sys->tc.buckets[i] = NULL;
+  atomic_fetch_add_explicit(&tc->epoch, 1, memory_order_relaxed);
+  if (tc->buckets) {
+    for (i = 0; i < tc->nbuckets; ++i) {
+      FreeBlockChain(tc->buckets[i]);
+      tc->buckets[i] = NULL;
     }
   }
-  sys->tc.block_count = 0;
-  sys->tc.entry_count = 0;
+  tc->block_count = 0;
+  tc->entry_count = 0;
 }
 
-void FbxTcInvalidate(struct System *sys) {
-  if (!sys->tc.initialised) return;
+void FbxTcInvalidate(struct Machine *m) {
+  struct FbxTcCacheState *tc = &m->tc;
+  if (!tc->initialised) return;
   if (g_tc_trace) {
     TcTraceLine("[tc] invalidate: %u blocks / %u entries dropped\n",
-                sys->tc.block_count, sys->tc.entry_count);
+                tc->block_count, tc->entry_count);
   }
-  /* TODO(v0.2): RCU-style deferred reclamation for the multi-thread case.
-   * Today's eager free is safe only when no other Machine in this System
-   * is mid-ExecuteBlock — true for the v0.1 invalidate paths (LoadElf
-   * runs on a fresh exec with no peer machines; SMC is rare on real
-   * workloads).  If multi-threaded guests start triggering SMC under
-   * load, ExecuteBlock could read freed memory.  Mitigation v0.2:
-   * stamp a per-System epoch counter; ExecuteBlock captures epoch on
-   * entry; FbxTcInvalidate bumps the epoch + parks free() in an RCU
-   * grace queue. */
-  FbxTcReset(sys);
+  /* firebox#P0V: the cache is this Machine's own, so freeing it here frees
+   * nothing another thread is executing. The v0.1 note this replaces
+   * predicted the failure exactly: when the cache was per System, every
+   * thread that saw an icache invalidation freed every block while its
+   * peers ran them, and a multithreaded JIT guest corrupted Blink's heap. */
+  FbxTcReset(m);
+}
+
+void FbxTcFree(struct Machine *m) {
+  FbxTcReset(m);
+  free(m->tc.buckets);
+  memset(&m->tc, 0, sizeof(m->tc));
 }
 
 /* ────────────────────────────────────────────────────────────────────────── */
 /* Lookup + insertion.                                                        */
 /* ────────────────────────────────────────────────────────────────────────── */
 
-struct FbxTcBlock *FbxTcLookup(struct System *sys, u64 pc) {
+struct FbxTcBlock *FbxTcLookup(struct Machine *m, u64 pc) {
+  struct FbxTcCacheState *tc = &m->tc;
   u32 idx;
   struct FbxTcBlock *b;
-  if (!sys->tc.initialised || !sys->tc.buckets) return NULL;
-  idx = HashPc(pc, sys->tc.nbuckets - 1);
-  for (b = sys->tc.buckets[idx]; b; b = b->next) {
+  if (!tc->initialised || !tc->buckets) return NULL;
+  idx = HashPc(pc, tc->nbuckets - 1);
+  for (b = tc->buckets[idx]; b; b = b->next) {
     if (b->start_pc == pc) return b;
   }
   return NULL;
 }
 
-static void InsertBlock(struct System *sys, struct FbxTcBlock *b) {
-  u32 idx = HashPc(b->start_pc, sys->tc.nbuckets - 1);
-  b->next = sys->tc.buckets[idx];
-  sys->tc.buckets[idx] = b;
-  ++sys->tc.block_count;
-  sys->tc.entry_count += b->nentries;
+static void InsertBlock(struct Machine *m, struct FbxTcBlock *b) {
+  struct FbxTcCacheState *tc = &m->tc;
+  u32 idx = HashPc(b->start_pc, tc->nbuckets - 1);
+  b->next = tc->buckets[idx];
+  tc->buckets[idx] = b;
+  ++tc->block_count;
+  tc->entry_count += b->nentries;
 }
 
-void FbxTcGetStats(struct System *sys, u32 *blocks, u32 *entries) {
-  if (blocks) *blocks = sys->tc.initialised ? sys->tc.block_count : 0;
-  if (entries) *entries = sys->tc.initialised ? sys->tc.entry_count : 0;
+void FbxTcGetStats(struct Machine *m, u32 *blocks, u32 *entries) {
+  struct FbxTcCacheState *tc = &m->tc;
+  if (blocks) *blocks = tc->initialised ? tc->block_count : 0;
+  if (entries) *entries = tc->initialised ? tc->entry_count : 0;
 }
 
 /* ────────────────────────────────────────────────────────────────────────── */
@@ -585,7 +593,7 @@ static bool T2MapGrow(struct FbxT2MachineState *ms) {
 struct FbxT2BlockState *FbxT2StateFor(struct Machine *m,
                                       struct FbxTcBlock *b) {
   struct FbxT2MachineState *ms = m->fbx_t2;
-  u32 epoch = atomic_load_explicit(&m->system->tc.epoch, memory_order_relaxed);
+  u32 epoch = atomic_load_explicit(&m->tc.epoch, memory_order_relaxed);
   u32 i;
   if (!ms) {
     ms = (struct FbxT2MachineState *)calloc(1, sizeof(*ms));
@@ -821,14 +829,14 @@ post_tier1:
 }
 
 bool FbxTcMaybeDispatch(struct Machine *m) {
-  struct System *sys = m->system;
+  struct FbxTcCacheState *tc = &m->tc;
   struct FbxTcBlock *b;
   u64 ip;
   /* Lazy init — first dispatch initialises the cache. */
-  if (!sys->tc.initialised) {
-    FbxTcInit(sys);
+  if (!tc->initialised) {
+    FbxTcInit(m);
   }
-  if (!sys->tc.enabled) return false;
+  if (!tc->enabled) return false;
   /* SMC handshake: if Blink's icache was invalidated (memorymalloc.c
    * sets opcache->invalidated on mmap/munmap that overlaps executable
    * pages), our cache is stale too — flush it.  We check m's opcache
@@ -839,23 +847,23 @@ bool FbxTcMaybeDispatch(struct Machine *m) {
   if (atomic_load_explicit(&m->opcache->invalidated, memory_order_acquire)) {
     /* Leave the actual icache flush to LoadInstruction's normal path
      * (which clears `invalidated`) — but flush TC eagerly. */
-    FbxTcInvalidate(sys);
+    FbxTcInvalidate(m);
   }
   ip = m->ip;
-  b = FbxTcLookup(sys, ip);
+  b = FbxTcLookup(m, ip);
   if (!b) {
     /* Entry-cap check — flush if we'd exceed the cap.  Crude but
      * deterministic; LRU eviction is a v0.2 concern. */
-    if (sys->tc.entry_cap && sys->tc.entry_count >= sys->tc.entry_cap) {
+    if (tc->entry_cap && tc->entry_count >= tc->entry_cap) {
       if (g_tc_trace) {
         TcTraceLine("[tc] entry cap reached (%u) — flushing\n",
-                    sys->tc.entry_count);
+                    tc->entry_count);
       }
-      FbxTcReset(sys);
+      FbxTcReset(m);
     }
     b = CompileBlock(m, ip);
     if (!b) return false;
-    InsertBlock(sys, b);
+    InsertBlock(m, b);
     if (g_tc_trace) {
       TcTraceLine("[tc] compiled block @ %#llx: %u entries (%llu..%llu)\n",
                   (unsigned long long)b->start_pc, b->nentries,
