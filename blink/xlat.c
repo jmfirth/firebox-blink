@@ -37,6 +37,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "blink/atomic.h"
 #include "blink/builtin.h"
 #include "blink/case.h"
 #include "blink/endian.h"
@@ -206,6 +207,29 @@ int XlatErrno(int x) {
   return x;
 }
 
+#if defined(__wasi__) && defined(SIGRTMIN)
+// firebox#AF7: Firebox's host numbers signals as Linux does, 32..64
+// included, once the runtime and its libc carry 32..34 (r18); then the
+// guest's realtime signals are the host's own numbers. Before that the host
+// libc reserves 32..34 (no handler can be installed, so Blink could never
+// catch them) and the guest's are offset onto its SIGRTMIN, which keeps
+// 32..34 (every x86 libc's cancel, setxid and timer signals) and loses
+// 62..64. The question asked is the one that matters: will the host let
+// Blink handle signal 32.
+static bool HostNumbersRtSignalsAsLinux(void) {
+  static _Atomic(int) known;  // 0 unknown, 1 no, 2 yes
+  int k, err;
+  struct sigaction sa;
+  if (!(k = atomic_load_explicit(&known, memory_order_relaxed))) {
+    err = errno;
+    k = sigaction(SIGRTMIN_LINUX, 0, &sa) ? 1 : 2;
+    errno = err;
+    atomic_store_explicit(&known, k, memory_order_relaxed);
+  }
+  return k == 2;
+}
+#endif
+
 int XlatSignal(int x) {
   switch (x) {
     XLAT(SIGHUP_LINUX, SIGHUP);
@@ -248,6 +272,12 @@ int XlatSignal(int x) {
     default:
       break;
   }
+#if defined(__wasi__) && defined(SIGRTMIN)
+  if (SIGRTMIN_LINUX <= x && x <= SIGRTMAX_LINUX &&
+      HostNumbersRtSignalsAsLinux()) {
+    return x;  // firebox#AF7
+  }
+#endif
 #ifdef SIGRTMIN
   if ((SIGRTMIN_LINUX <= x && x <= SIGRTMAX_LINUX) &&
       SIGRTMIN + (x - SIGRTMIN_LINUX) <= SIGRTMAX) {
@@ -341,6 +371,12 @@ int UnXlatSignal(int x) {
   if (x == SIGSYS) return SIGSYS_LINUX;
   if (x == SIGTSTP) return SIGTSTP_LINUX;
   if (x == SIGURG) return SIGURG_LINUX;
+#if defined(__wasi__) && defined(SIGRTMIN)
+  if (SIGRTMIN_LINUX <= x && x <= SIGRTMAX_LINUX &&
+      HostNumbersRtSignalsAsLinux()) {
+    return x;  // firebox#AF7
+  }
+#endif
 #ifdef SIGRTMIN
   if ((SIGRTMIN <= x && x <= SIGRTMAX) &&
       SIGRTMIN_LINUX + (x - SIGRTMIN) <= SIGRTMAX_LINUX) {
