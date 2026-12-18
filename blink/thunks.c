@@ -2595,6 +2595,38 @@ static bool MatchPattern(const u8 *data, size_t data_len, size_t i,
   return true;
 }
 
+/* firebox#1R5: a prefilter over the first FBX_FP_INDEX bytes of every
+ * fingerprint. index[k][b] is the set (a bitset over kFingerprints) of
+ * fingerprints whose byte k can be b under its mask, or whose pattern is
+ * shorter than k + 1. A position is tried only for the fingerprints in
+ * index[0][s[i]] & index[1][s[i+1]] & index[2][s[i+2]], so almost every
+ * byte costs three loads instead of FBX_NUM_FINGERPRINTS MatchPattern
+ * calls. Candidates are tried in kFingerprints order and MatchPattern still
+ * decides, so the matches are exactly the old loop's. The per-byte,
+ * per-fingerprint scan took 35 s of host time on the 219 MB of executable
+ * segments of a 310 MB executable (Claude Code 2.1.352, whose .symtab has
+ * no libc names, so the symbol path registers nothing) before its first
+ * instruction. */
+#define FBX_FP_INDEX 3
+typedef char FbxFingerprintsFitInABitset[FBX_NUM_FINGERPRINTS <= 64 ? 1 : -1];
+
+static void InitFingerprintIndex(u64 index[FBX_FP_INDEX][256]) {
+  int k, b, f;
+  for (k = 0; k < FBX_FP_INDEX; ++k) {
+    for (b = 0; b < 256; ++b) {
+      index[k][b] = 0;
+      for (f = 0; f < FBX_NUM_FINGERPRINTS; ++f) {
+        const struct ThunkFingerprint *fp = &kFingerprints[f];
+        if ((size_t)k < fp->pattern_len &&
+            (b & fp->mask[k]) != (fp->pattern[k] & fp->mask[k])) {
+          continue;
+        }
+        index[k][b] |= (u64)1 << f;
+      }
+    }
+  }
+}
+
 /* Scan one PT_LOAD segment for fingerprint matches.  `seg` is the host
  * pointer to the segment bytes (image + offset); `seg_len` is its filesz;
  * `seg_vaddr_base` is the guest vaddr of the first byte after the aslr
@@ -2603,12 +2635,21 @@ static int ScanSegment(struct System *sys, const u8 *seg, size_t seg_len,
                        u64 seg_vaddr_base) {
   int registered = 0;
   size_t i;
+  u64 index[FBX_FP_INDEX][256];
+  InitFingerprintIndex(index);
   for (i = 0; i + 1 < seg_len; ++i) {
     int f;
+    u64 cand = index[0][seg[i]];
+    /* Near the end, positions past the segment filter nothing; MatchPattern
+     * bounds-checks every candidate anyway. */
+    if (i + 1 < seg_len) cand &= index[1][seg[i + 1]];
+    if (i + 2 < seg_len) cand &= index[2][seg[i + 2]];
+    if (!cand) continue;
     for (f = 0; f < FBX_NUM_FINGERPRINTS; ++f) {
       const struct ThunkFingerprint *fp = &kFingerprints[f];
       const struct ThunkRegistryEntry *re;
       u64 pc;
+      if (!(cand >> f & 1)) continue;
       if (!MatchPattern(seg, seg_len, i, fp->pattern, fp->mask,
                         fp->pattern_len)) {
         continue;
