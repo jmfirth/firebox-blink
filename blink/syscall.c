@@ -1128,6 +1128,43 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
   }
 }
 
+// unshare (firebox#TJA), decided as the linux-family libc provider decides
+// it (musl-linux src/linux/unshare.c, #S7K), since blink64 links a provider
+// without it. A process shares nothing with another one, so for a
+// single-threaded caller unsharing files, fs or SysV undo changes nothing and
+// succeeds, as on Linux; a multi-threaded caller would need a private copy
+// for one thread, which Blink cannot give: ENOSYS. THREAD, SIGHAND and VM are
+// EINVAL for a multi-threaded caller, and a user namespace implies THREAD and
+// FS, as Linux decides. A namespace needs a privilege no guest holds: EPERM,
+// the default container's answer. Before, unshare was ENOSYS.
+static int SysUnshare(struct Machine *m, u64 flags) {
+  int threads = 0;
+  struct Dll *e;
+  const u64 ns = CLONE_NEWNS_LINUX | CLONE_NEWCGROUP_LINUX |
+                 CLONE_NEWUTS_LINUX | CLONE_NEWIPC_LINUX |
+                 CLONE_NEWUSER_LINUX | CLONE_NEWPID_LINUX |
+                 CLONE_NEWNET_LINUX | CLONE_NEWTIME_LINUX;
+  const u64 ok = ns | CLONE_FILES_LINUX | CLONE_FS_LINUX |
+                 CLONE_SYSVSEM_LINUX | CLONE_THREAD_LINUX |
+                 CLONE_SIGHAND_LINUX | CLONE_VM_LINUX;
+  if (flags & ~ok) return einval();
+  if (flags & CLONE_NEWUSER_LINUX) flags |= CLONE_THREAD_LINUX | CLONE_FS_LINUX;
+  LOCK(&m->system->machines_lock);
+  for (e = dll_first(m->system->machines); e;
+       e = dll_next(m->system->machines, e)) {
+    ++threads;
+  }
+  UNLOCK(&m->system->machines_lock);
+  if (threads > 1) {
+    if (flags & (CLONE_THREAD_LINUX | CLONE_SIGHAND_LINUX | CLONE_VM_LINUX)) {
+      return einval();
+    }
+    if (flags & (CLONE_FILES_LINUX | CLONE_FS_LINUX)) return enosys();
+  }
+  if (flags & ns) return eperm();
+  return 0;
+}
+
 static int SysArchPrctl(struct Machine *m, int op, i64 addr) {
 #ifndef DISABLE_NONPOSIX
   u8 buf[8];
@@ -6128,6 +6165,7 @@ void OpSyscall(P) {
     SYSCALL(3, 0x102, "mkdirat", SysMkdirat, STRACE_MKDIRAT);
     SYSCALL(4, 0x106, "fstatat", SysFstatat, STRACE_FSTATAT);
     SYSCALL(5, 0x14C, "statx", SysStatx, STRACE_5);
+    SYSCALL(1, 0x110, "unshare", SysUnshare, STRACE_1);
     SYSCALL(3, 0x107, "unlinkat", SysUnlinkat, STRACE_UNLINKAT);
     SYSCALL(4, 0x108, "renameat", SysRenameat, STRACE_RENAMEAT);
     SYSCALL(5, 0x109, "linkat", SysLinkat, STRACE_LINKAT);
