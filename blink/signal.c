@@ -27,6 +27,7 @@
 #include "blink/atomic.h"
 #include "blink/bitscan.h"
 #include "blink/endian.h"
+#include "blink/fdevent.h"
 #include "blink/flags.h"
 #include "blink/ldbl.h"
 #include "blink/linux.h"
@@ -287,6 +288,7 @@ void EnqueueSignal(struct Machine *m, int sig) {
     if ((m->signals & ~m->sigmask)) {
       atomic_store_explicit(&m->attention, true, memory_order_release);
     }
+    SignalfdNotify(sig);  // firebox#7KG
   }
 }
 

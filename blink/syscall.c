@@ -58,6 +58,7 @@
 #include "blink/checked.h"
 #include "blink/debug.h"
 #include "blink/endian.h"
+#include "blink/fdevent.h"
 #include "blink/errno.h"
 #include "blink/flag.h"
 #include "blink/iovs.h"
@@ -3529,7 +3530,7 @@ static void ResetSignalDispositions(struct System *s) {
         Read64(s->hands[sig - 1].handler) != SIG_DFL_LINUX &&
         (syssig = XlatSignal(sig)) != -1) {
       Write64(s->hands[sig - 1].handler, SIG_DFL_LINUX);
-      signal(syssig, SIG_DFL);
+      SyncHostSignal(s, sig);
     }
   }
   UNLOCK(&s->sig_lock);
@@ -3783,16 +3784,54 @@ static ssize_t SysGetrandom(struct Machine *m, i64 a, size_t n, int f) {
 
 void OnSignal(int sig, siginfo_t *si, void *uc) {
   SIG_LOGF("OnSignal(%s)", DescribeSignal(UnXlatSignal(sig)));
+  // a sender Blink recorded itself (a self-directed kill or tkill) is
+  // exact; otherwise report what the host saw
+  if (si && si->si_pid && si->si_pid != getpid()) {
+    RecordSignalSender(UnXlatSignal(sig), si->si_code, si->si_pid, si->si_uid,
+                       sig == SIGCHLD ? si->si_status : 0);
+  }
   EnqueueSignal(g_machine, UnXlatSignal(sig));
+}
+
+// Gives the host the disposition that makes the guest's come true. The guest
+// handler, SIG_DFL and SIG_IGN carry over, except that a SIG_DFL signal some
+// signalfd watches goes to Blink's handler: on Linux it waits in the pending
+// set for the signalfd, where the host default would act on it (firebox#7KG).
+// The caller holds sig_lock.
+void SyncHostSignal(struct System *s, int sig) {
+  int syssig;
+  u64 flags;
+  i64 handler;
+  struct sigaction syshand;
+  if (IsBlinkSig(s, sig) || (syssig = XlatSignal(sig)) == -1) return;
+  handler = Read64(s->hands[sig - 1].handler);
+  flags = Read64(s->hands[sig - 1].flags);
+  if (handler == SIG_IGN_LINUX) flags &= ~SA_NOCLDWAIT_LINUX;
+  memset(&syshand, 0, sizeof(syshand));
+  sigfillset(&syshand.sa_mask);
+  syshand.sa_flags = SA_SIGINFO;
+  if (flags & SA_NOCLDSTOP_LINUX) syshand.sa_flags |= SA_NOCLDSTOP;
+#ifdef SA_NOCLDWAIT
+  if (flags & SA_NOCLDWAIT_LINUX) syshand.sa_flags |= SA_NOCLDWAIT;
+#endif
+  if (handler == SIG_IGN_LINUX) {
+    syshand.sa_handler = SIG_IGN;
+  } else if (handler == SIG_DFL_LINUX && !IsSignalWatchedBySignalfd(sig)) {
+    syshand.sa_handler = SIG_DFL;
+  } else {
+    syshand.sa_sigaction = OnSignal;
+  }
+  if (sigaction(syssig, &syshand, 0)) {
+    LOGF("system sigaction(%s) returned %s", DescribeSignal(sig),
+         DescribeHostErrno(errno));
+  }
 }
 
 static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
                         u64 sigsetsize) {
-  int syssig;
   u64 flags = 0;
   i64 handler = 0;
   bool isignored = false;
-  struct sigaction syshand;
   struct sigaction_linux hand;
   u32 supported = SA_SIGINFO_LINUX |    //
                   SA_RESTART_LINUX |    //
@@ -3849,29 +3888,7 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
     if (isignored) {
       m->signals &= ~((u64)1 << (sig - 1));
     }
-    if ((syssig = XlatSignal(sig)) != -1 && !IsBlinkSig(m->system, sig)) {
-      sigfillset(&syshand.sa_mask);
-      syshand.sa_flags = SA_SIGINFO;
-      if (flags & SA_NOCLDSTOP_LINUX) syshand.sa_flags |= SA_NOCLDSTOP;
-#ifdef SA_NOCLDWAIT
-      if (flags & SA_NOCLDWAIT_LINUX) syshand.sa_flags |= SA_NOCLDWAIT;
-#endif
-      switch (handler) {
-        case SIG_DFL_LINUX:
-          syshand.sa_handler = SIG_DFL;
-          break;
-        case SIG_IGN_LINUX:
-          syshand.sa_handler = SIG_IGN;
-          break;
-        default:
-          syshand.sa_sigaction = OnSignal;
-          break;
-      }
-      if (sigaction(syssig, &syshand, 0)) {
-        LOGF("system sigaction(%s) returned %s", DescribeSignal(sig),
-             DescribeHostErrno(errno));
-      }
-    }
+    SyncHostSignal(m->system, sig);
   }
   UNLOCK(&m->system->sig_lock);
   return 0;
@@ -4875,6 +4892,9 @@ static int SysSigpending(struct Machine *m, i64 setaddr) {
 }
 
 static int SysKill(struct Machine *m, int pid, int sig) {
+  if (sig && (pid == m->system->pid || pid == 0 || pid == -1)) {
+    RecordSignalSender(sig, SI_USER_LINUX, m->system->pid, getuid(), 0);
+  }
   return kill(pid, sig ? XlatSignal(sig) : 0);
 }
 
@@ -4892,6 +4912,7 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
     LOGF("tkill(%d, %d) failed due to bogus signal", tid, sig);
     return einval();
   }
+  if (sig) RecordSignalSender(sig, SI_TKILL_LINUX, m->system->pid, getuid(), 0);
   // trigger signal immediately if possible
   if (tid == m->tid) {
     if (sig == SIGSTOP_LINUX || sig == SIGKILL_LINUX) {
@@ -4919,7 +4940,7 @@ static int SysTkill(struct Machine *m, int tid, int sig) {
       UNLOCK(&m->system->sig_lock);
       return rc;
     } else {
-      m->signals |= (u64)1 << (sig - 1);
+      EnqueueSignal(m, sig);  // blocked: pending, and seen by signalfd
       return 0;
     }
   }
@@ -5287,6 +5308,7 @@ static int SysPipe(struct Machine *m, i64 pipefds_addr) {
 #ifdef HAVE_EPOLL_PWAIT1
 
 static i32 SysEpollCreate1(struct Machine *m, i32 flags) {
+  struct Fd *fd;
   int lim, fildes, oflags, sysflags;
   oflags = 0;
   sysflags = 0;
@@ -5305,8 +5327,13 @@ static i32 SysEpollCreate1(struct Machine *m, i32 flags) {
       close(fildes);
       fildes = emfile();
     } else {
+      if (!EpollAdopt(fildes)) {
+        close(fildes);
+        return enomem();
+      }
       LOCK(&m->system->fds.lock);
-      unassert(AddFd(&m->system->fds, fildes, oflags));
+      unassert(fd = AddFd(&m->system->fds, fildes, oflags));
+      fd->cb = GetEpollFdCb();
       UNLOCK(&m->system->fds.lock);
     }
   }
@@ -5321,7 +5348,7 @@ static i32 SysEpollCreate(struct Machine *m, i32 size) {
 static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd,
                        i64 eventaddr) {
   struct epoll_event epe, *pepe;
-  const struct epoll_event_linux *gepe;
+  const struct epoll_event_linux *gepe = 0;
   switch (op) {
     case EPOLL_CTL_DEL_LINUX:
       pepe = 0;
@@ -5333,13 +5360,21 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd,
         return -1;
       }
       epe.events = Read32(gepe->events);
-      epe.data.u64 = Read64(gepe->data);
+      // the host carries the descriptor; the guest's data stays here
+      memset(&epe.data, 0, sizeof(epe.data));
+      epe.data.fd = fd;
       pepe = &epe;
       break;
     default:
       return einval();
   }
-  return epoll_ctl(epfd, op, fd, pepe);
+  if (epoll_ctl(epfd, op, fd, pepe) == -1) return -1;
+  if (!EpollRemember(epfd, op, fd, pepe ? Read64(gepe->data) : 0)) {
+    // unrecordable: undo, so the guest never sees data it did not store
+    if (op == EPOLL_CTL_ADD_LINUX) epoll_ctl(epfd, EPOLL_CTL_DEL, fd, 0);
+    return -1;
+  }
+  return 0;
 }
 
 static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
@@ -5409,7 +5444,7 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
   if (rc != -1) {
     for (i = 0; i < rc; ++i) {
       Write32(gevents[i].events, events[i].events);
-      Write64(gevents[i].data, events[i].data.u64);
+      Write64(gevents[i].data, EpollRecall(epfd, events[i].data.fd));
     }
     unassert(!CopyToUserWrite(m, eventsaddr, gevents,
                               rc * sizeof(struct epoll_event_linux)));
@@ -5702,6 +5737,17 @@ void OpSyscall(P) {
     SYSCALL(6, 0x119, "epoll_pwait", SysEpollPwait, STRACE_6);
     SYSCALL(6, 0x1B9, "epoll_pwait2", SysEpollPwait2, STRACE_6);
 #endif /* HAVE_EPOLL_PWAIT1 */
+#ifdef HAVE_EVENTFD
+    SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
+    SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
+    SYSCALL(3, 0x11A, "signalfd", SysSignalfd, STRACE_3);
+    SYSCALL(4, 0x121, "signalfd4", SysSignalfd4, STRACE_4);
+#endif
+#ifdef HAVE_TIMERFD
+    SYSCALL(2, 0x11B, "timerfd_create", SysTimerfdCreate, STRACE_2);
+    SYSCALL(4, 0x11E, "timerfd_settime", SysTimerfdSettime, STRACE_4);
+    SYSCALL(2, 0x11F, "timerfd_gettime", SysTimerfdGettime, STRACE_2);
+#endif
 #endif /* DISABLE_NONPOSIX */
     case 0x3C:
       SYS_LOGF("%s(%#" PRIx64 ")", "exit", di);
