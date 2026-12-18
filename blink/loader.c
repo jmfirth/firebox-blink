@@ -827,6 +827,11 @@ error: unsupported executable; we need:\n\
   unassert(CheckMemoryInvariants(m->system));
   elf->execfn = strdup(elf->execfn);
   elf->prog = strdup(elf->prog);
+  /* firebox#J1B: the guest's /proc/self/exe names this program, as an
+     absolute path resolved now (a relative prog would otherwise drift with
+     the guest's cwd). */
+  free(elf->exe);
+  if (!(elf->exe = realpath(elf->prog, 0))) elf->exe = strdup(elf->prog);
   unassert(!VfsMunmap(map, mapsize));
   unassert(!VfsClose(fd));
   m->system->loaded = true;

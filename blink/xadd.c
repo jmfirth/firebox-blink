@@ -41,8 +41,8 @@ void OpXaddEbGb(P) {
     do {
       atomic_store_explicit((_Atomic(u8) *)q, x, memory_order_relaxed);
       z = Little8(Add8(m, Little8(x), y));
-    } while (!atomic_compare_exchange_weak_explicit(
-        (_Atomic(u8) *)p, &x, z, memory_order_release, memory_order_acquire));
+    } while (!BUS_ATOMIC((_Atomic(u8) *)p, atomic_compare_exchange_weak_explicit(
+        (_Atomic(u8) *)p, &x, z, memory_order_release, memory_order_acquire)));
   } else {
     x = Load8(p);
     y = Get8(q);
@@ -66,9 +66,9 @@ void OpXaddEvqpGvqp(P) {
       do {
         atomic_store_explicit((_Atomic(u64) *)q, x, memory_order_relaxed);
         z = Little64(Add64(m, Little64(x), y));
-      } while (!atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x, z,
+      } while (!BUS_ATOMIC((_Atomic(u64) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x, z,
                                                       memory_order_release,
-                                                      memory_order_acquire));
+                                                      memory_order_acquire)));
       return;
     }
 #endif
@@ -96,9 +96,9 @@ void OpXaddEvqpGvqp(P) {
       do {
         atomic_store_explicit((_Atomic(u32) *)q, x, memory_order_relaxed);
         z = Little32(Add32(m, Little32(x), y));
-      } while (!atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x, z,
+      } while (!BUS_ATOMIC((_Atomic(u32) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x, z,
                                                       memory_order_release,
-                                                      memory_order_acquire));
+                                                      memory_order_acquire)));
     } else {
       if (Lock(rde)) LockBus(p);
       x = Load32(p);
@@ -121,9 +121,9 @@ void OpXaddEvqpGvqp(P) {
       do {
         atomic_store_explicit((_Atomic(u16) *)q, x, memory_order_relaxed);
         z = Little16(Add16(m, Little16(x), y));
-      } while (!atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x, z,
+      } while (!BUS_ATOMIC((_Atomic(u16) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x, z,
                                                       memory_order_release,
-                                                      memory_order_acquire));
+                                                      memory_order_acquire)));
     } else {
       if (Lock(rde)) LockBus(p);
       x = Load16(p);

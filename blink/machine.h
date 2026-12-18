@@ -286,6 +286,7 @@ struct FbxTcCacheState {
 
 struct Elf {
   char *prog;
+  char *exe; /* absolute path of prog: the guest's /proc/self/exe (#J1B) */
   char *execfn;
   char *interpreter;
   i64 base;

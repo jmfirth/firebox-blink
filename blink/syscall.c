@@ -2805,9 +2805,28 @@ static int XlatFaccessatFlags(int x) {
   return res;
 }
 
+/* firebox#J1B: on Linux, /proc/self/exe is a link to the program the process
+   runs. Under blink that program is the guest's, but with the VFS compiled
+   out every path goes to the host, which answers for blink itself. Returns
+   the guest program's absolute path when `path` names this process's exe
+   link, else `path`. Only callers that follow the link may use it. */
+const char *GuestExeAlias(struct Machine *m, const char *path) {
+  char self[32];
+  const char *exe = m->system->elf.exe;
+  if (!path || !exe || strncmp(path, "/proc/", 6)) return path;
+  if (!strcmp(path + 6, "self/exe") || !strcmp(path + 6, "thread-self/exe")) {
+    return exe;
+  }
+  snprintf(self, sizeof(self), "/proc/%d/exe", (int)getpid());
+  return strcmp(path, self) ? path : exe;
+}
+
 static int SysFaccessat2(struct Machine *m, i32 dirfd, i64 path, i32 mode,
                          i32 flags) {
-  return VfsAccess(GetDirFildes(dirfd), LoadStr(m, path), XlatAccess(mode),
+  const char *s;
+  if (!(s = LoadStr(m, path))) return -1;
+  if (!(flags & AT_SYMLINK_NOFOLLOW_LINUX)) s = GuestExeAlias(m, s);
+  return VfsAccess(GetDirFildes(dirfd), s, XlatAccess(mode),
                    XlatFaccessatFlags(flags));
 }
 
@@ -2869,6 +2888,7 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
     }
   }
 #endif
+  if (!(flags & AT_SYMLINK_NOFOLLOW_LINUX)) path = GuestExeAlias(m, path);
   if ((rc = VfsStat(GetDirFildes(dirfd), path, &st, XlatFstatatFlags(flags))) !=
       -1) {
     XlatStatToLinux(&gst, &st);
@@ -3318,12 +3338,19 @@ static ssize_t SysReadlinkat(struct Machine *m, int dirfd, i64 path,
                              i64 bufaddr, i64 bufsiz) {
   char *buf;
   ssize_t rc;
+  const char *s, *exe;
   // This system call raises EINVAL when "bufsiz is not positive."
   // ──Quoth the Linux Programmer's Manual § readlink(2). Some libc
   // implementations (e.g. Musl) consider it to be posixly incorrect.
   if (bufsiz <= 0) return einval();
+  if (!(s = LoadStr(m, path))) return -1;
+  if ((exe = GuestExeAlias(m, s)) != s) {  // firebox#J1B
+    rc = MIN((i64)strlen(exe), bufsiz);   // truncated, unterminated
+    if (CopyToUserWrite(m, bufaddr, exe, rc) == -1) rc = -1;
+    return rc;
+  }
   if (!(buf = (char *)AddToFreeList(m, malloc(bufsiz)))) return -1;
-  if ((rc = VfsReadlink(GetDirFildes(dirfd), LoadStr(m, path), buf, bufsiz)) !=
+  if ((rc = VfsReadlink(GetDirFildes(dirfd), s, buf, bufsiz)) !=
       -1) {
     if (CopyToUserWrite(m, bufaddr, buf, rc) == -1) rc = -1;
   }
@@ -3564,8 +3591,13 @@ static void ExecveBlink(struct Machine *m, char *prog, char **argv,
 }
 
 static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+  const char *exe;
   char *prog, **argv, **envp;
   if (!(prog = CopyStr(m, pa))) return -1;
+  if ((exe = GuestExeAlias(m, prog)) != prog &&  // firebox#J1B
+      !(prog = (char *)AddToFreeList(m, strdup(exe)))) {
+    return -1;
+  }
   if (!(argv = CopyStrList(m, aa))) return -1;
   if (!(envp = CopyStrList(m, ea))) return -1;
   LOCK(&m->system->exec_lock);

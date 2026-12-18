@@ -35,7 +35,7 @@ void OpXchgGbEb(P) {
      §7.3.1.2 */
   if (!IsModrmRegister(rde)) {
     p = ComputeReserveAddressWrite1(A);
-    *q = atomic_exchange_explicit((_Atomic(u8) *)p, *q, memory_order_acq_rel);
+    *q = BUS_ATOMIC((_Atomic(u8) *)p, atomic_exchange_explicit((_Atomic(u8) *)p, *q, memory_order_acq_rel));
   } else {
     p = ByteRexbRm(m, rde);
     x = Get8(q);
@@ -53,10 +53,10 @@ void OpXchgGvqpEvqp(P) {
     if (!IsModrmRegister(rde) && !((uintptr_t)p & 7)) {
       atomic_store_explicit(
           (_Atomic(u64) *)q,
-          atomic_exchange_explicit(
+          BUS_ATOMIC((_Atomic(u64) *)p, atomic_exchange_explicit(
               (_Atomic(u64) *)p,
               atomic_load_explicit((_Atomic(u64) *)q, memory_order_relaxed),
-              memory_order_acq_rel),
+              memory_order_acq_rel)),
           memory_order_relaxed);
       return;
     }
@@ -79,10 +79,10 @@ void OpXchgGvqpEvqp(P) {
     if (!IsModrmRegister(rde) && !((uintptr_t)p & 3)) {
       atomic_store_explicit(
           (_Atomic(u32) *)q,
-          atomic_exchange_explicit(
+          BUS_ATOMIC((_Atomic(u32) *)p, atomic_exchange_explicit(
               (_Atomic(u32) *)p,
               atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed),
-              memory_order_acq_rel),
+              memory_order_acq_rel)),
           memory_order_relaxed);
     } else {
       u32 x, y;
@@ -101,10 +101,10 @@ void OpXchgGvqpEvqp(P) {
     if (!IsModrmRegister(rde) && !((uintptr_t)p & 1)) {
       atomic_store_explicit(
           (_Atomic(u16) *)q,
-          atomic_exchange_explicit(
+          BUS_ATOMIC((_Atomic(u16) *)p, atomic_exchange_explicit(
               (_Atomic(u16) *)p,
               atomic_load_explicit((_Atomic(u16) *)q, memory_order_relaxed),
-              memory_order_acq_rel),
+              memory_order_acq_rel)),
           memory_order_relaxed);
     } else {
       u16 x, y;

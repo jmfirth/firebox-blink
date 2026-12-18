@@ -102,9 +102,9 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
         x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
         do {
           z = Little64(op(m, Little64(x), uimm0));
-        } while (!atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x,
+        } while (!BUS_ATOMIC((_Atomic(u64) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x,
                                                         z, memory_order_release,
-                                                        memory_order_relaxed));
+                                                        memory_order_relaxed)));
         return;
       }
 #endif
@@ -118,9 +118,9 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
         x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
         do {
           z = Little32(op(m, Little32(x), uimm0));
-        } while (!atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x,
+        } while (!BUS_ATOMIC((_Atomic(u32) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x,
                                                         z, memory_order_release,
-                                                        memory_order_relaxed));
+                                                        memory_order_relaxed)));
         return;
       }
       LockBus(p);
@@ -133,9 +133,9 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
         x = atomic_load_explicit((_Atomic(u16) *)p, memory_order_acquire);
         do {
           z = Little16(op(m, Little16(x), uimm0));
-        } while (!atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x,
+        } while (!BUS_ATOMIC((_Atomic(u16) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x,
                                                         z, memory_order_release,
-                                                        memory_order_relaxed));
+                                                        memory_order_relaxed)));
         return;
       }
       LockBus(p);
@@ -147,8 +147,8 @@ static void AluiLocked(P, u8 *p, aluop_f op) {
       x = atomic_load_explicit((_Atomic(u8) *)p, memory_order_acquire);
       do {
         z = Little8(op(m, Little8(x), uimm0));
-      } while (!atomic_compare_exchange_weak_explicit(
-          (_Atomic(u8) *)p, &x, z, memory_order_release, memory_order_relaxed));
+      } while (!BUS_ATOMIC((_Atomic(u8) *)p, atomic_compare_exchange_weak_explicit(
+          (_Atomic(u8) *)p, &x, z, memory_order_release, memory_order_relaxed)));
       break;
     }
     default:

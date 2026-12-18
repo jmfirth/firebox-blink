@@ -77,8 +77,8 @@ void OpAlub(P) {
     y = Little8(y);
     do {
       z = Little8(f(m, Little8(x), y));
-    } while (!atomic_compare_exchange_weak_explicit(
-        (_Atomic(u8) *)p, &x, z, memory_order_release, memory_order_relaxed));
+    } while (!BUS_ATOMIC((_Atomic(u8) *)p, atomic_compare_exchange_weak_explicit(
+        (_Atomic(u8) *)p, &x, z, memory_order_release, memory_order_relaxed)));
   } else {
     x = Load8(p);
     y = Get8(q);
@@ -104,9 +104,9 @@ void OpAluw(P) {
       y = Little64(y);
       do {
         z = Little64(f(m, Little64(x), y));
-      } while (!atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x, z,
+      } while (!BUS_ATOMIC((_Atomic(u64) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x, z,
                                                       memory_order_release,
-                                                      memory_order_relaxed));
+                                                      memory_order_relaxed)));
       return;
     }
 #endif
@@ -138,9 +138,9 @@ void OpAluw(P) {
       y = Little32(y);
       do {
         z = Little32(f(m, Little32(x), y));
-      } while (!atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x, z,
+      } while (!BUS_ATOMIC((_Atomic(u32) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x, z,
                                                       memory_order_release,
-                                                      memory_order_relaxed));
+                                                      memory_order_relaxed)));
     } else {
       if (Lock(rde)) LockBus(p);
       x = Load32(p);
@@ -158,9 +158,9 @@ void OpAluw(P) {
       y = Little16(y);
       do {
         z = Little16(f(m, Little16(x), y));
-      } while (!atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x, z,
+      } while (!BUS_ATOMIC((_Atomic(u16) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x, z,
                                                       memory_order_release,
-                                                      memory_order_relaxed));
+                                                      memory_order_relaxed)));
     } else {
       if (Lock(rde)) LockBus(p);
       x = Load16(p);

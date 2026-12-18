@@ -243,6 +243,25 @@ static void OpCmpxchg8b(P) {
   uint8_t *p;
   uint32_t d, a;
   p = GetModrmRegisterXmmPointerRead8(A);
+  /* firebox#GHC: aligned, the compare-and-swap is one native 64-bit CAS,
+     atomic against the native atomics every other aligned locked op and
+     XCHG use. (Bus-locked plain accesses were not.) */
+  if (Lock(rde) && !((uintptr_t)p & 7)) {
+    u64 x = (u64)Read32(m->ax) | (u64)Read32(m->dx) << 32;
+    u64 z = (u64)Read32(m->bx) | (u64)Read32(m->cx) << 32;
+    u64 w = Little64(x);
+    bool ok = BUS_ATOMIC(
+        p, atomic_compare_exchange_strong_explicit(
+               (_Atomic(u64) *)p, &w, Little64(z), memory_order_acq_rel,
+               memory_order_acquire));
+    m->flags = SetFlag(m->flags, FLAGS_ZF, ok);
+    if (!ok) {
+      w = Little64(w);
+      Write32(m->ax, (u32)w);
+      Write32(m->dx, (u32)(w >> 32));
+    }
+    return;
+  }
   if (Lock(rde)) LockBus(p);
   a = Read32(p + 0);
   d = Read32(p + 4);
@@ -262,6 +281,32 @@ static void OpCmpxchg16b(P) {
   uint8_t *p;
   uint64_t d, a;
   p = GetModrmRegisterXmmPointerRead16(A);
+  /* firebox#GHC: wasm has no 128-bit atomic, so a locked CMPXCHG16B holds
+     the bus stripe for its line, as every guest locked op does (BUS_ATOMIC
+     in bus.h); that makes it atomic against all of them. Each half is read
+     and written as one native 64-bit access, so a plain aligned load never
+     sees a torn half. What the stripe cannot cover is a plain (unlocked)
+     store racing it, which x86 would order before or after; here it can be
+     lost. wasm offers nothing wider to close that. */
+  if (Lock(rde) && !((uintptr_t)p & 7)) {
+    LockBus(p);
+    a = Little64(atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire));
+    d = Little64(
+        atomic_load_explicit((_Atomic(u64) *)(p + 8), memory_order_acquire));
+    if (a == Read64(m->ax) && d == Read64(m->dx)) {
+      m->flags = SetFlag(m->flags, FLAGS_ZF, true);
+      atomic_store_explicit((_Atomic(u64) *)p, Little64(Read64(m->bx)),
+                            memory_order_release);
+      atomic_store_explicit((_Atomic(u64) *)(p + 8), Little64(Read64(m->cx)),
+                            memory_order_release);
+    } else {
+      m->flags = SetFlag(m->flags, FLAGS_ZF, false);
+      Write64(m->ax, a);
+      Write64(m->dx, d);
+    }
+    UnlockBus(p);
+    return;
+  }
   if (Lock(rde)) LockBus(p);
   a = Read64(p + 0);
   d = Read64(p + 8);

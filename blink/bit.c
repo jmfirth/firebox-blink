@@ -34,6 +34,54 @@ static u64 Btc(u64 x, u64 y) {
   return (x & ~y) | (~x & y);
 }
 
+static u64 BitOp(int op, u64 x, u64 y) {
+  switch (op) {
+    case 5:
+      return Bts(x, y);
+    case 6:
+      return Btr(x, y);
+    default:
+      return Btc(x, y);
+  }
+}
+
+/* Atomically applies BTS (5), BTR (6) or BTC (7) with mask `y` to the
+   naturally aligned 2 << (w - 1) byte word at `p`; returns the old value. */
+static u64 LockedBitOp(u8 *p, int w, int op, u64 y) {
+  switch (w) {
+    case 1: {
+      u16 x, z;
+      x = atomic_load_explicit((_Atomic(u16) *)p, memory_order_acquire);
+      do {
+        z = Little16(BitOp(op, Little16(x), y));
+      } while (!BUS_ATOMIC(p, atomic_compare_exchange_weak_explicit(
+                                  (_Atomic(u16) *)p, &x, z,
+                                  memory_order_acq_rel, memory_order_acquire)));
+      return Little16(x);
+    }
+    case 2: {
+      u32 x, z;
+      x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
+      do {
+        z = Little32(BitOp(op, Little32(x), y));
+      } while (!BUS_ATOMIC(p, atomic_compare_exchange_weak_explicit(
+                                  (_Atomic(u32) *)p, &x, z,
+                                  memory_order_acq_rel, memory_order_acquire)));
+      return Little32(x);
+    }
+    default: {
+      u64 x, z;
+      x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
+      do {
+        z = Little64(BitOp(op, Little64(x), y));
+      } while (!BUS_ATOMIC(p, atomic_compare_exchange_weak_explicit(
+                                  (_Atomic(u64) *)p, &x, z,
+                                  memory_order_acq_rel, memory_order_acquire)));
+      return Little64(x);
+    }
+  }
+}
+
 void OpBit(P) {
   u8 *p;
   int op;
@@ -59,9 +107,19 @@ void OpBit(P) {
     v = MaskAddress(Eamode(rde), ComputeAddress(A) + bitdisp);
     p = ReserveAddress(m, v, 1 << w, op != 4);
   }
-  if (Lock(rde)) LockBus(p);
   y = 1;
   y <<= bit;
+  /* firebox#GHC: an aligned LOCK BTS/BTR/BTC is a native CAS loop, like
+     every other aligned locked RMW and XCHG in this emulator. A bus-locked
+     load and store here is not atomic against them: Zig's mutex takes the
+     lock with `lock bts` and releases it with `xchg`, and mixing the two
+     schemes on one word admits two owners or none. */
+  if (Lock(rde) && !IsModrmRegister(rde) && op >= 5 &&
+      !((uintptr_t)p & ((1u << w) - 1))) {
+    m->flags = SetFlag(m->flags, FLAGS_CF, !!(y & LockedBitOp(p, w, op, y)));
+    return;
+  }
+  if (Lock(rde)) LockBus(p);
   if (Lock(rde)) {
     x = ReadMemoryUnlocked(rde, p);
   } else {
