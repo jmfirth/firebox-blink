@@ -298,6 +298,16 @@ void RecordSignalSender(int sig, int code, int pid, int uid, int status) {
   }
 }
 
+void GetSignalSender(int sig, int *code, int *pid, int *uid, int *status) {
+  *code = *pid = *uid = *status = 0;
+  if (1 <= sig && sig <= 64) {
+    *code = atomic_load(&g_sigsender[sig - 1].code);
+    *pid = atomic_load(&g_sigsender[sig - 1].pid);
+    *uid = atomic_load(&g_sigsender[sig - 1].uid);
+    *status = atomic_load(&g_sigsender[sig - 1].status);
+  }
+}
+
 static void Poke(int wake) {
   u64 one = 1;
   // async-signal-safe; an EAGAIN at the counter's ceiling is still readable
@@ -640,6 +650,9 @@ bool IsSignalWatchedBySignalfd(int sig) {
 void SignalfdNotify(int sig) {
 }
 void RecordSignalSender(int sig, int code, int pid, int uid, int status) {
+}
+void GetSignalSender(int sig, int *code, int *pid, int *uid, int *status) {
+  *code = *pid = *uid = *status = 0;
 }
 
 #endif /* HAVE_EVENTFD */

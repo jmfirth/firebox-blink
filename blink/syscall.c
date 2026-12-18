@@ -4259,6 +4259,35 @@ void OnSignal(int sig, siginfo_t *si, void *uc) {
 // signalfd watches goes to Blink's handler: on Linux it waits in the pending
 // set for the signalfd, where the host default would act on it (firebox#7KG).
 // The caller holds sig_lock.
+// firebox#PME: a signal a guest thread blocks stays pending until it is
+// unblocked or waited for, whatever its disposition; Linux neither kills for
+// a blocked SIGTERM nor drops a blocked SIGCHLD. While the guest's handler is
+// SIG_DFL the host's was SIG_DFL too, so a blocked SIGUSR1 from another
+// process killed Blink, and a blocked SIGCHLD vanished before sigwaitinfo
+// could take it. Once a thread blocks such a signal, the host hands it to
+// Blink, which queues it and applies the default action itself when it is
+// delivered (TerminateSignal re-raises it with the host's default). The stop
+// signals keep the host's default: Blink cannot stop a process itself.
+static void CatchBlockedDefaults(struct Machine *m, u64 set) {
+  int sig;
+  u64 want;
+  struct System *s = m->system;
+  set &= ~(((u64)1 << (SIGKILL_LINUX - 1)) | ((u64)1 << (SIGSTOP_LINUX - 1)) |
+           ((u64)1 << (SIGTSTP_LINUX - 1)) | ((u64)1 << (SIGTTIN_LINUX - 1)) |
+           ((u64)1 << (SIGTTOU_LINUX - 1)));
+  if (!(set & ~s->dflcaught)) return;
+  LOCK(&s->sig_lock);
+  want = set & ~s->dflcaught;
+  s->dflcaught |= want;
+  for (sig = 1; sig <= 64; ++sig) {
+    if ((want & ((u64)1 << (sig - 1))) &&
+        Read64(s->hands[sig - 1].handler) == SIG_DFL_LINUX) {
+      SyncHostSignal(s, sig);
+    }
+  }
+  UNLOCK(&s->sig_lock);
+}
+
 void SyncHostSignal(struct System *s, int sig) {
   int syssig;
   u64 flags;
@@ -4277,7 +4306,8 @@ void SyncHostSignal(struct System *s, int sig) {
 #endif
   if (handler == SIG_IGN_LINUX) {
     syshand.sa_handler = SIG_IGN;
-  } else if (handler == SIG_DFL_LINUX && !IsSignalWatchedBySignalfd(sig)) {
+  } else if (handler == SIG_DFL_LINUX && !IsSignalWatchedBySignalfd(sig) &&
+             !(s->dflcaught & ((u64)1 << (sig - 1)))) {
     syshand.sa_handler = SIG_DFL;
   } else {
     syshand.sa_sigaction = OnSignal;
@@ -4563,6 +4593,69 @@ static int SysSigsuspend(struct Machine *m, i64 maskaddr, i64 sigsetsize) {
 #else
   return SigsuspendActual(m, Read64(word));
 #endif
+}
+
+// The lowest signal of `set` pending for this thread, or else for the
+// process (firebox#MQ8's shared set), taken out of the pending set.
+static int TakeWaitedSignal(struct Machine *m, u64 set) {
+  int sig = 0;
+  u64 bits;
+  LOCK(&m->system->sig_lock);
+  if ((bits = m->signals & set)) {
+    sig = bsf(bits) + 1;
+    m->signals &= ~((u64)1 << (sig - 1));
+  } else {
+    sig = TakeSharedSignal(set);
+  }
+  UNLOCK(&m->system->sig_lock);
+  return sig;
+}
+
+// rt_sigtimedwait (firebox#PME): takes a pending signal of `set` without
+// running its handler, waiting up to the timeout for one to arrive. A signal
+// outside the set that is delivered meanwhile ends the wait with EINTR, after
+// its handler ran. Blink keeps one pending instance per signal, so two sends
+// of one signal before the wait are one, as for a classic signal on Linux.
+// The wait sleeps in steps, so a process-directed signal the host handed to
+// another thread is seen within one step. Before, this was ENOSYS, and so was
+// every sigtimedwait, sigwaitinfo and sigwait.
+static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
+                           i64 tsaddr, u64 sigsetsize) {
+  u64 set;
+  u8 word[8], si[128];
+  int sig, code, pid, uid, status;
+  struct timespec ts, now, wait, deadline;
+  if (sigsetsize != 8) return einval();
+  if (CopyFromUserRead(m, word, setaddr, 8) == -1) return -1;
+  set = Read64(word) & ~(((u64)1 << (SIGKILL_LINUX - 1)) |
+                         ((u64)1 << (SIGSTOP_LINUX - 1)));
+  if (tsaddr) {
+    if (LoadTimespecR(m, tsaddr, &ts) == -1) return -1;
+    deadline = AddTime(GetTime(), ts);
+  } else {
+    deadline = GetMaxTime();
+  }
+  CatchBlockedDefaults(m, set);  // a waited-for signal must reach Blink
+  while (!(sig = TakeWaitedSignal(m, set))) {
+    if (CheckInterrupt(m, false)) return -1;
+    if (CompareTime((now = GetTime()), deadline) >= 0) return eagain();
+    wait = SubtractTime(deadline, now);
+    if (CompareTime(wait, FromMilliseconds(10)) > 0) {
+      wait = FromMilliseconds(10);
+    }
+    nanosleep(&wait, 0);
+  }
+  if (infoaddr) {
+    GetSignalSender(sig, &code, &pid, &uid, &status);
+    memset(si, 0, sizeof(si));
+    Write32(si + 0, sig);       // si_signo
+    Write32(si + 8, code);      // si_code
+    Write32(si + 16, pid);      // si_pid
+    Write32(si + 20, uid);      // si_uid
+    Write32(si + 24, status);   // si_status (SIGCHLD)
+    if (CopyToUserWrite(m, infoaddr, si, sizeof(si)) == -1) return -1;
+  }
+  return sig;
 }
 
 static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
@@ -5352,6 +5445,7 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
                                          (u64)1 << (SIGTTIN_LINUX - 1) |
                                          (u64)1 << (SIGTTOU_LINUX - 1)));
     sigprocmask(SIG_BLOCK, &ss, 0);
+    CatchBlockedDefaults(m, m->sigmask);  // firebox#PME
     RouteSharedSignals(m);  // firebox#MQ8: a shared pending one may be ours now
   }
   Put64(m->ax, 0);
@@ -5383,6 +5477,20 @@ static int PickSignalThread(struct Machine *m, int sig) {
   struct Dll *e;
   struct Machine *m2;
   u64 bit = (u64)1 << (sig - 1);
+  // Linux's complete_signal: kill(getpid()) names the thread-group leader,
+  // which takes it if it does not block it; then the caller (firebox#PME:
+  // the caller went first, so a thread's kill(getpid()) never interrupted
+  // the main thread's sigtimedwait as it does on Linux)
+  LOCK(&m->system->machines_lock);
+  for (e = dll_first(m->system->machines); e;
+       e = dll_next(m->system->machines, e)) {
+    m2 = MACHINE_CONTAINER(e);
+    if (m2->tid == m->system->pid && !(m2->sigmask & bit)) {
+      UNLOCK(&m->system->machines_lock);
+      return m2->tid;
+    }
+  }
+  UNLOCK(&m->system->machines_lock);
   if (!(m->sigmask & bit)) return m->tid;
   LOCK(&m->system->machines_lock);
   for (e = dll_first(m->system->machines); e;
@@ -6144,6 +6252,7 @@ void OpSyscall(P) {
     SYSCALL(2, 0x071, "setreuid", SysSetreuid, STRACE_SETREUID);
     SYSCALL(2, 0x072, "setregid", SysSetregid, STRACE_SETREGID);
     SYSCALL(2, 0x082, "rt_sigsuspend", SysSigsuspend, STRACE_SIGSUSPEND);
+    SYSCALL(4, 0x080, "rt_sigtimedwait", SysSigtimedwait, STRACE_4);
     SYSCALL(2, 0x083, "sigaltstack", SysSigaltstack, STRACE_2);
     SYSCALL(3, 0x085, "mknod", SysMknod, STRACE_3);
     SYSCALL(2, 0x09E, "arch_prctl", SysArchPrctl, STRACE_2);
