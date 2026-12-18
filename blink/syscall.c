@@ -4294,7 +4294,23 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
   struct timespec req, rem;
   struct timespec_linux gtimespec;
   if (XlatClock(clock, &sysclock) == -1) return -1;
-  if (flags & ~TIMER_ABSTIME_LINUX) return einval();
+  // Linux sleeps on a clock only where the clock has an nsleep method,
+  // whatever the host's clock_nanosleep would make of it (firebox#BLK): the
+  // coarse, raw and thread-CPU clocks have none, and the alarm clocks need
+  // CAP_WAKE_ALARM, which a guest does not hold.
+  switch (clock) {
+    case CLOCK_THREAD_CPUTIME_ID_LINUX:
+    case CLOCK_MONOTONIC_RAW_LINUX:
+    case CLOCK_REALTIME_COARSE_LINUX:
+    case CLOCK_MONOTONIC_COARSE_LINUX:
+      return eopnotsupp();
+    case CLOCK_REALTIME_ALARM_LINUX:
+    case CLOCK_BOOTTIME_ALARM_LINUX:
+      return eperm();
+    default:
+      break;
+  }
+  flags &= TIMER_ABSTIME_LINUX;  // Linux ignores the other bits
   if (CopyFromUserRead(m, &gtimespec, reqaddr, sizeof(gtimespec)) == -1) {
     return -1;
   }

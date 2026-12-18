@@ -756,32 +756,52 @@ int XlatWait(int x) {
 int XlatClock(int x, clock_t *clock) {
   // Haiku defines CLOCK_REALTIME as -1
   clock_t res;
+  // Every clock a Linux kernel accepts is accepted here. A host that lacks
+  // one gets the nearest POSIX clock with the same guarantees (firebox#BLK):
+  // a coarse clock reads its precise sibling, which is the same clock at a
+  // finer grain; MONOTONIC_RAW and BOOTTIME read MONOTONIC, which on a host
+  // without them (wasm) neither slews nor stops; TAI reads REALTIME, which is
+  // what Linux returns until something sets the TAI offset; the alarm clocks
+  // read their base clocks, which is all they differ in for reading. Before,
+  // these were EINVAL wherever the host lacked them, so a program that reads
+  // CLOCK_MONOTONIC_COARSE or CLOCK_BOOTTIME (Bun, Node, Go) failed on wasm.
   switch (x) {
     CASE(CLOCK_REALTIME_LINUX, res = CLOCK_REALTIME);
     CASE(CLOCK_MONOTONIC_LINUX, res = CLOCK_MONOTONIC);
     CASE(CLOCK_PROCESS_CPUTIME_ID_LINUX, res = CLOCK_PROCESS_CPUTIME_ID);
     CASE(CLOCK_THREAD_CPUTIME_ID_LINUX, res = CLOCK_THREAD_CPUTIME_ID);
-#ifndef DISABLE_NONPOSIX
 #ifdef CLOCK_REALTIME_COARSE
     CASE(CLOCK_REALTIME_COARSE_LINUX, res = CLOCK_REALTIME_COARSE);
 #elif defined(CLOCK_REALTIME_FAST)
-    CASE(CLOCK_REALTIME_FAST_LINUX, res = CLOCK_REALTIME_FAST);
+    CASE(CLOCK_REALTIME_COARSE_LINUX, res = CLOCK_REALTIME_FAST);
+#else
+    CASE(CLOCK_REALTIME_COARSE_LINUX, res = CLOCK_REALTIME);
 #endif
 #ifdef CLOCK_MONOTONIC_COARSE
     CASE(CLOCK_MONOTONIC_COARSE_LINUX, res = CLOCK_MONOTONIC_COARSE);
-#elif defined(CLOCK_REALTIME_FAST)
-    CASE(CLOCK_MONOTONIC_FAST_LINUX, res = CLOCK_MONOTONIC_FAST);
+#elif defined(CLOCK_MONOTONIC_FAST)
+    CASE(CLOCK_MONOTONIC_COARSE_LINUX, res = CLOCK_MONOTONIC_FAST);
+#else
+    CASE(CLOCK_MONOTONIC_COARSE_LINUX, res = CLOCK_MONOTONIC);
 #endif
 #ifdef CLOCK_MONOTONIC_RAW
     CASE(CLOCK_MONOTONIC_RAW_LINUX, res = CLOCK_MONOTONIC_RAW);
+#else
+    CASE(CLOCK_MONOTONIC_RAW_LINUX, res = CLOCK_MONOTONIC);
 #endif
 #ifdef CLOCK_BOOTTIME
     CASE(CLOCK_BOOTTIME_LINUX, res = CLOCK_BOOTTIME);
+    CASE(CLOCK_BOOTTIME_ALARM_LINUX, res = CLOCK_BOOTTIME);
+#else
+    CASE(CLOCK_BOOTTIME_LINUX, res = CLOCK_MONOTONIC);
+    CASE(CLOCK_BOOTTIME_ALARM_LINUX, res = CLOCK_MONOTONIC);
 #endif
+    CASE(CLOCK_REALTIME_ALARM_LINUX, res = CLOCK_REALTIME);
 #ifdef CLOCK_TAI
     CASE(CLOCK_TAI_LINUX, res = CLOCK_TAI);
+#else
+    CASE(CLOCK_TAI_LINUX, res = CLOCK_REALTIME);
 #endif
-#endif /* DISABLE_NONPOSIX */
     default:
       LOGF("%s %d not supported yet", "clock", x);
       return einval();
