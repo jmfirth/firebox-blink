@@ -113,6 +113,13 @@ struct FbxTcBlock {
   u32 nentries;            /* number of entries */
   u32 hits;                /* execution count (best-effort; not atomic) */
   struct FbxTcEntry *entries; /* malloc'd array of nentries entries */
+  /* firebox#P0V (#FSR): the guest bytes [start_pc, start_pc + codelen) this
+   * block was decoded from.  x86 keeps stores to code coherent with
+   * execution, and Blink's linear mapping lets a guest store reach code with
+   * no hook, so the block is checked against these bytes each time it is
+   * entered; a block whose bytes changed is dropped and recompiled. */
+  u8 *code;
+  u32 codelen;
   struct FbxTcBlock *next; /* next block in the same hash bucket */
 };
 
@@ -157,6 +164,12 @@ struct FbxT2BlockState {
   u8 *region_wasm;
   u32 region_wasm_len;
   u32 region_members;
+  /* firebox#P0V (#FSR): the region's member blocks (region_members of them,
+   * the entry first), so a region is checked against every member's bytes
+   * before it runs.  Valid while this map's epoch matches the cache's: a
+   * block is only ever freed by a reset (which bumps the epoch) or by an
+   * eviction that drops this map first. */
+  const struct FbxTcBlock **region_blocks;
 };
 
 /* firebox#HYS — a Machine's Tier-2 map.  Open-addressed, linear-probed,
@@ -227,6 +240,10 @@ struct FbxTcBlock *FbxTcLookup(struct Machine *m, u64 pc);
 
 /* Diagnostic — total block / entry count (best-effort; not atomic). */
 void FbxTcGetStats(struct Machine *m, u32 *blocks, u32 *entries);
+
+/* firebox#P0V (#FSR): true while the guest bytes block `b` was compiled from
+ * are unchanged (and still mapped executable). */
+bool FbxTcCodeMatches(struct Machine *m, const struct FbxTcBlock *b);
 
 #ifdef __cplusplus
 }

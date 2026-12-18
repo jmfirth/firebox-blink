@@ -598,6 +598,16 @@ static int Fbxt2TryRegion(struct Machine *m, struct FbxTcBlock *b,
     goto done;
   }
   nm = n;
+  /* firebox#P0V (#FSR): remember the members, so Fbxt2Dispatch can check the
+   * region against their bytes before running it. */
+  free(st->region_blocks);
+  st->region_blocks =
+      (const struct FbxTcBlock **)malloc(n * sizeof(*st->region_blocks));
+  if (!st->region_blocks) {
+    fbx_wasm_buffer_free(&buf);
+    goto done;
+  }
+  memcpy(st->region_blocks, tcs, n * sizeof(*st->region_blocks));
 offer:
   {
     size_t sz = logging ? sizeof(struct Fbxt2RegionCtx)
@@ -1029,6 +1039,27 @@ int Fbxt2Dispatch(struct Machine *m, struct FbxTcBlock *b,
    * fine for the integer-only opcodes those tests exercise. */
   i32 m_ptr = (i32)(intptr_t)m;
   int exit_code;
+  /* firebox#P0V (#FSR): a region runs its members' translations without
+   * entering them through the block cache, so their bytes are checked here
+   * (the entry block's own were checked on entry).  A region with a changed
+   * member is dropped and Tier 1 runs the entry block; the changed member is
+   * recompiled when Tier 1 reaches it. */
+  if (st->region == FBX_T2_REGION_INSTALLED) {
+    u32 j;
+    for (j = 1; j < st->region_members; ++j) {
+      if (!st->region_blocks || !FbxTcCodeMatches(m, st->region_blocks[j])) {
+        free(st->block_ctx);
+        st->block_ctx = NULL;
+        free(st->region_blocks);
+        st->region_blocks = NULL;
+        st->funcref = -1;
+        st->region = FBX_T2_REGION_ABANDONED;
+        st->attempted = 0;
+        st->retry_at_hits = 0;
+        return 1;
+      }
+    }
+  }
 #ifdef __wasm__
   /* firebox#786 — GUEST-SIDE DISPATCH.  Instead of crossing to the host via
    * the `fbx_t2_dispatch` import (a wasm->host re-entry that pays the ~270 ns

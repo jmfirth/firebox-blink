@@ -289,6 +289,7 @@ static void FreeBlockChain(struct FbxTcBlock *b) {
      * here would have been a cross-instance free of an allocation this thread
      * does not own. */
     free(b->entries);
+    free(b->code);
     free(b);
     b = next;
   }
@@ -407,6 +408,91 @@ static void (*LookupThunkAt(struct System *sys, u64 pc))(struct Machine *) {
 extern void LoadInstruction(struct Machine *m, u64 pc);
 extern int ClassifyOp(u64 rde) pureconst;
 
+/* firebox#P0V (#FSR): copy the guest code at [pc, pc + n) into `buf`, or with
+ * `compare`, report whether it still equals `buf`.  False when a page is not
+ * mapped executable any more.  Uses the decoder's one-page host cache the way
+ * LoadInstruction2 does, so the common case is one compare and a memcmp. */
+static inline bool TcSameBytes(const u8 *, const u8 *, u32);
+static bool TcCopyCode(struct Machine *m, u64 pc, u8 *buf, u32 n,
+                       bool compare) {
+  u32 off = 0, k;
+  u64 page;
+  u8 *host;
+  while (off < n) {
+    page = (pc + off) & ~(u64)4095;
+    k = 4096 - (u32)((pc + off) & 4095);
+    if (k > n - off) k = n - off;
+    if (page == m->opcache->codevirt && m->opcache->codehost) {
+      host = m->opcache->codehost;
+    } else if ((host = LookupAddress2(m, page, PAGE_XD, 0))) {
+      m->opcache->codevirt = page;
+      m->opcache->codehost = host;
+    } else {
+      return false;
+    }
+    host += (pc + off) & 4095;
+    if (compare) {
+      if (!TcSameBytes(host, buf + off, k)) return false;
+    } else {
+      memcpy(buf + off, host, k);
+    }
+    off += k;
+  }
+  return true;
+}
+
+// Word-at-a-time equality: blocks are a few to a few hundred bytes, and this
+// runs on every block entry.
+static inline bool TcSameBytes(const u8 *a, const u8 *b, u32 n) {
+  u64 x, y;
+  for (; n >= 8; a += 8, b += 8, n -= 8) {
+    memcpy(&x, a, 8);
+    memcpy(&y, b, 8);
+    if (x != y) return false;
+  }
+  for (; n; --n) {
+    if (*a++ != *b++) return false;
+  }
+  return true;
+}
+
+static inline bool TcCodeMatchesInline(struct Machine *m,
+                                       const struct FbxTcBlock *b) {
+  // the common case: the block sits in the page the last check resolved
+  if (b->page == m->opcache->codevirt && m->opcache->codehost &&
+      (b->start_pc & 4095) + b->codelen <= 4096) {
+    return TcSameBytes(m->opcache->codehost + (b->start_pc & 4095), b->code,
+                       b->codelen);
+  }
+  return TcCopyCode(m, b->start_pc, b->code, b->codelen, true);
+}
+
+bool FbxTcCodeMatches(struct Machine *m, const struct FbxTcBlock *b) {
+  return TcCodeMatchesInline(m, b);
+}
+
+/* firebox#P0V (#FSR): drop one block whose code changed.  Every Tier-2
+ * translation this Machine holds goes with it: a translation of this block,
+ * or a region that has it as a member, was made from the old bytes. */
+static void T2MapDropAll(struct FbxT2MachineState *ms);
+static void TcEvict(struct Machine *m, struct FbxTcBlock *b) {
+  struct FbxTcCacheState *tc = &m->tc;
+  struct FbxTcBlock **pp;
+  if (m->fbx_t2) T2MapDropAll(m->fbx_t2);
+  for (pp = &tc->buckets[HashPc(b->start_pc, tc->nbuckets - 1)]; *pp;
+       pp = &(*pp)->next) {
+    if (*pp == b) {
+      *pp = b->next;
+      --tc->block_count;
+      tc->entry_count -= b->nentries;
+      break;
+    }
+  }
+  free(b->entries);
+  free(b->code);
+  free(b);
+}
+
 /* Defensive: cap a single block's compile work to avoid pathological        */
 /* "decode 100k linear ops before any branch" cases (synthetic; real x86     */
 /* code branches every <100 ops on average).                                  */
@@ -504,6 +590,15 @@ static struct FbxTcBlock *CompileBlock(struct Machine *m, u64 start_pc) {
   }
   b->start_pc = start_pc;
   b->end_pc = staging[n - 1].ip + staging[n - 1].oplen;
+  /* firebox#P0V (#FSR): keep the bytes it was decoded from. */
+  b->codelen = (u32)(b->end_pc - start_pc);
+  if (!(b->code = (u8 *)malloc(b->codelen ? b->codelen : 1)) ||
+      !TcCopyCode(m, start_pc, b->code, b->codelen, false)) {
+    free(b->code);
+    free(b->entries);
+    free(b);
+    return NULL;
+  }
   b->page = start_pc & ~(u64)4095;
   b->nentries = n;
   b->hits = 0;
@@ -545,6 +640,8 @@ static void T2MapDropAll(struct FbxT2MachineState *ms) {
       ms->slots[i].block_ctx = NULL;
       free(ms->slots[i].region_wasm); /* firebox#T3R3 */
       ms->slots[i].region_wasm = NULL;
+      free(ms->slots[i].region_blocks); /* firebox#P0V */
+      ms->slots[i].region_blocks = NULL;
       ms->slots[i].used = 0;
     }
   }
@@ -851,6 +948,16 @@ bool FbxTcMaybeDispatch(struct Machine *m) {
   }
   ip = m->ip;
   b = FbxTcLookup(m, ip);
+  if (b && !TcCodeMatchesInline(m, b)) {
+    /* firebox#P0V (#FSR): the guest stored to this code since it was
+     * compiled (a JIT patching itself, for one); run what is there now. */
+    if (g_tc_trace) {
+      TcTraceLine("[tc] code changed under block @ %#llx — recompiling\n",
+                  (unsigned long long)b->start_pc);
+    }
+    TcEvict(m, b);
+    b = NULL;
+  }
   if (!b) {
     /* Entry-cap check — flush if we'd exceed the cap.  Crude but
      * deterministic; LRU eviction is a v0.2 concern. */
