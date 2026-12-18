@@ -1370,13 +1370,187 @@ static i64 SysMmap(struct Machine *m, i64 virt, u64 size, int prot, int flags,
   return res;
 }
 
-static i64 SysMremap(struct Machine *m, i64 old_address, u64 old_size,
-                     u64 new_size, int flags, i64 new_address) {
-  // would be nice to have
-  // avoid being noisy in the logs
-  // hope program has fallback for failure
-  LOG_ONCE(MEM_LOGF("mremap() not supported yet"));
-  return enomem();
+// firebox#6X4: mremap(2) as Linux 7.0 defines it (mm/mremap.c). Blink used
+// to answer every call with ENOMEM, so musl's pthread_getattr_np, which
+// finds the main thread's stack by growing one page at a time downward
+// until mremap says EFAULT (nothing mapped) instead of ENOMEM (mapped, but
+// cannot grow in place), walked the whole address space: Node never
+// started. The kernel's order of checks is kept, because the errno a
+// caller sees depends on it.
+//
+// What blink cannot do fails the way Linux fails a resize it cannot make,
+// with ENOMEM: growing a file or shared mapping (blink holds no handle on
+// the file or the shared object to extend it with), a zero old_size (which
+// duplicates a shared mapping), and growing or moving anything in linear
+// mode (the guest page is a host page at a fixed address). MREMAP_DONTUNMAP
+// of a file or shared mapping is EINVAL, as on Linux before 5.13.
+
+#define kTaskSize 0x7ffffffff000  // x86-64 TASK_SIZE_MAX
+
+static i64 MremapNewAddress(struct System *s, i64 hint, i64 size) {
+  i64 virt, newautomap;
+  if (hint && IsValidAddrSize(hint, size) && IsFullyUnmapped(s, hint, size)) {
+    return hint;
+  }
+  if ((virt = FindVirtual(s, s->automap, size)) == -1) return -1;
+  newautomap = ROUNDUP(virt + size, FLAG_pagesize);
+  if (newautomap >= FLAG_automapend) newautomap = FLAG_automapstart;
+  s->automap = newautomap;
+  return virt;
+}
+
+// The private anonymous pages a mapping gains when it grows from `old_size`
+// to `new_size` at `virt`; they take the protection and fork advice of `pt`.
+static int MremapGrow(struct System *s, i64 virt, u64 old_size, u64 new_size,
+                      u64 pt) {
+  if (ReserveVirtual(s, virt + old_size, new_size - old_size,
+                     pt & (PAGE_U | PAGE_RW | PAGE_XD | PAGE_NOFORK |
+                           PAGE_WIPE),
+                     -1, 0, false, false) == -1) {
+    return -1;
+  }
+  return 0;
+}
+
+static int MremapCanMove(int kind, u64 old_size, u64 new_size,
+                         bool dontunmap) {
+  if (kind == kVmaLinear) {
+    LOGF("mremap() cannot move or grow memory in linear mode (try -m)");
+    return enomem();
+  }
+  if (dontunmap && kind != kVmaAnon) return einval();
+  if (!old_size) {
+    LOGF("mremap() cannot duplicate a shared mapping (old_size 0)");
+    return enomem();
+  }
+  if (new_size > old_size && kind != kVmaAnon) {
+    LOGF("mremap() cannot grow a file or shared mapping");
+    return enomem();
+  }
+  return 0;
+}
+
+static i64 MremapImpl(struct Machine *m, i64 addr, u64 old_size, u64 new_size,
+                      u64 flags, i64 new_addr) {
+  int kind;
+  u64 limit, pt;
+  i64 dst, v, end;
+  bool newaddr, dontunmap;
+  struct System *s = m->system;
+  // check_mremap_params()
+  if (flags & ~(u64)(MREMAP_MAYMOVE_LINUX | MREMAP_FIXED_LINUX |
+                     MREMAP_DONTUNMAP_LINUX)) {
+    return einval();
+  }
+  if (addr & 4095) return einval();
+  old_size = ROUNDUP(old_size, 4096);  // a size within a page of 2^64 is 0
+  new_size = ROUNDUP(new_size, 4096);
+  if (!new_size) return einval();
+  if (new_size > kTaskSize) return einval();
+  dontunmap = !!(flags & MREMAP_DONTUNMAP_LINUX);
+  newaddr = !!(flags & (MREMAP_FIXED_LINUX | MREMAP_DONTUNMAP_LINUX));
+  if (newaddr) {
+    if ((u64)new_addr > kTaskSize - new_size) return einval();
+    if (new_addr & 4095) return einval();
+    if (!(flags & MREMAP_MAYMOVE_LINUX)) return einval();
+    if (dontunmap && old_size != new_size) return einval();
+    if ((u64)addr + old_size > (u64)new_addr &&
+        (u64)new_addr + new_size > (u64)addr) {
+      return einval();
+    }
+  }
+  if ((u64)addr >= kTaskSize) return efault();
+  // remap_move(): a same-size MREMAP_FIXED move may span several mappings
+  // and the holes between them, as long as the range starts mapped
+  if ((flags & MREMAP_FIXED_LINUX) && old_size == new_size) {
+    if ((kind = GetVmaKind(s, addr)) == kVmaNone) return efault();
+    end = MIN((u64)addr + old_size, kTaskSize);
+    for (v = addr; v < end; v = GetVmaEnd(s, v, end)) {
+      while (v < end && GetVmaKind(s, v) == kVmaNone) v += 4096;
+      if (v < end && MremapCanMove(GetVmaKind(s, v), 1, 1, dontunmap)) {
+        return -1;
+      }
+    }
+    MoveVirtual(s, addr, new_addr, end - addr, dontunmap);
+    return new_addr;
+  }
+  // check_prep_vma()
+  if ((kind = GetVmaKind(s, addr)) == kVmaNone) return efault();
+  pt = LoadLeafPte(s, addr);
+  if (new_size > old_size || newaddr) {
+    if (!old_size && kind != kVmaShared) return einval();
+    // a shrink may cross into other mappings; what stays may not
+    limit = MIN(old_size, new_size);
+    if (limit > kTaskSize - addr || GetVmaEnd(s, addr, addr + limit) != addr + limit) {
+      return efault();
+    }
+    if (new_size > old_size &&
+        (new_size - old_size) / 4096 + s->vss > GetMaxVss(s)) {
+      return enomem();
+    }
+  }
+  if (newaddr) {
+    // mremap_to()
+    if (MremapCanMove(kind, MIN(old_size, new_size), new_size, dontunmap)) {
+      return -1;
+    }
+    if (dontunmap && old_size / 4096 + s->vss > GetMaxVss(s)) {
+      return enomem();
+    }
+    if (flags & MREMAP_FIXED_LINUX) {
+      if (FreeVirtual(s, new_addr, new_size)) return -1;
+      dst = new_addr;
+    } else if ((dst = MremapNewAddress(s, new_addr, new_size)) == -1) {
+      return -1;
+    }
+    if (old_size > new_size) {
+      if (FreeVirtual(s, addr + new_size, old_size - new_size)) return -1;
+      old_size = new_size;
+    }
+    MoveVirtual(s, addr, dst, old_size, dontunmap);
+    if (new_size > old_size && MremapGrow(s, dst, old_size, new_size, pt)) {
+      return -1;
+    }
+    return dst;
+  }
+  // mremap_at()
+  if (old_size == new_size) return addr;
+  if (old_size > new_size) {
+    if (!IsValidAddrSize(addr + new_size, old_size - new_size)) {
+      return einval();
+    }
+    if (FreeVirtual(s, addr + new_size, old_size - new_size)) return -1;
+    return addr;
+  }
+  // expand_vma(): in place, if [addr, addr + old_size) is the end of its
+  // mapping and nothing is mapped after it
+  if (GetVmaEnd(s, addr, addr + old_size + 4096) == addr + old_size &&
+      new_size <= kTaskSize - addr &&
+      IsFullyUnmapped(s, addr + old_size, new_size - old_size)) {
+    if (kind != kVmaAnon && MremapCanMove(kind, old_size, new_size, false)) {
+      return -1;
+    }
+    if (MremapGrow(s, addr, old_size, new_size, pt)) return -1;
+    return addr;
+  }
+  if (!(flags & MREMAP_MAYMOVE_LINUX)) return enomem();
+  if (MremapCanMove(kind, old_size, new_size, false)) return -1;
+  if ((dst = MremapNewAddress(s, 0, new_size)) == -1) return -1;
+  MoveVirtual(s, addr, dst, old_size, false);
+  if (MremapGrow(s, dst, old_size, new_size, pt)) return -1;
+  return dst;
+}
+
+static i64 SysMremap(struct Machine *m, i64 addr, u64 old_size, u64 new_size,
+                     u64 flags, i64 new_addr) {
+  i64 res;
+  BEGIN_NO_PAGE_FAULTS;
+  LOCK(&m->system->mmap_lock);
+  res = MremapImpl(m, addr, old_size, new_size, flags, new_addr);
+  unassert(CheckMemoryInvariants(m->system));
+  UNLOCK(&m->system->mmap_lock);
+  END_NO_PAGE_FAULTS;
+  return res;
 }
 
 static int XlatMsyncFlags(int flags) {

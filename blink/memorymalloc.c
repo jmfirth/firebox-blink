@@ -1399,6 +1399,182 @@ void ApplyForkAdvice(struct Machine *m) {
   InvalidateSystem(s, true, true);
 }
 
+// firebox#6X4: what a Linux VMA is to mremap(2), read from the page table.
+// Blink keeps no VMA list, so a run of pages is one mapping when they share
+// protection, fork advice and kind of backing, and, for a file, the same
+// file at consecutive offsets. Linux would also keep two adjacent anonymous
+// mappings apart that it could not merge; blink sees one.
+static int ClassifyPage(struct System *s, i64 virt, u64 pt,
+                        struct FileMap **fm) {
+  *fm = 0;
+  if (!(pt & PAGE_V)) return kVmaNone;
+  if (IsSharedPte(pt)) return kVmaShared;
+  if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == (PAGE_HOST | PAGE_MAP)) {
+    return kVmaLinear;
+  }
+  if ((*fm = GetFileBacking(s, virt, pt))) return kVmaFile;
+  return kVmaAnon;
+}
+
+// Returns the page table entry for `virt`, 0 if there is none.
+u64 LoadLeafPte(struct System *s, i64 virt) {
+  u8 *slot;
+  i64 next;
+  return (slot = FindLeafPte(s, virt, &next)) ? LoadPte(slot) : 0;
+}
+
+// Returns the kind of mapping at `virt` (kVmaNone if there is none).
+int GetVmaKind(struct System *s, i64 virt) {
+  struct FileMap *fm;
+  return ClassifyPage(s, virt, LoadLeafPte(s, virt), &fm);
+}
+
+// Returns where the mapping that holds `virt` ends, looking no further than
+// `limit`: `virt` itself if nothing is mapped there, `limit` if the mapping
+// reaches it.
+i64 GetVmaEnd(struct System *s, i64 virt, i64 limit) {
+  i64 v;
+  u64 pt0, pt, same;
+  int kind0, kind;
+  struct FileMap *fm0, *fm;
+  same = PAGE_U | PAGE_RW | PAGE_XD | PAGE_NOFORK | PAGE_WIPE;
+  pt0 = LoadLeafPte(s, virt);
+  if ((kind0 = ClassifyPage(s, virt, pt0, &fm0)) == kVmaNone) return virt;
+  for (v = virt + 4096; v < limit; v += 4096) {
+    pt = LoadLeafPte(s, v);
+    kind = ClassifyPage(s, v, pt, &fm);
+    if (kind != kind0 || (pt & same) != (pt0 & same)) return v;
+    if (kind == kVmaFile &&
+        (strcmp(fm->path, fm0->path) ||
+         fm->offset + (v - fm->virt) != fm0->offset + (v - fm0->virt))) {
+      return v;
+    }
+  }
+  return limit;
+}
+
+static u8 *MakeLeafPte(struct System *s, i64 virt) {
+  u8 *slot;
+  u64 pt = s->cr3;
+  unsigned level;
+  for (level = 39;; level -= 9) {
+    slot = GetPageAddress(s, pt, level == 39) + ((virt >> level) & 511) * 8;
+    if (level == 12) return slot;
+    pt = LoadPte(slot);
+    if (!(pt & PAGE_V)) {
+      if ((pt = AllocatePageTable(s)) == -1) {
+        WriteErrorString("mremap() crisis: ran out of page table memory\n");
+        exit(250);
+      }
+      StorePte(slot, pt);
+    }
+  }
+}
+
+struct FileRun {
+  char *path;
+  i64 virt, size, offset;
+};
+
+static void FlushFileRun(struct System *s, struct FileRun *fr) {
+  struct FileMap *fm;
+  if (!fr->path) return;
+  fm = AddFileMap(s, fr->virt, fr->size, fr->path, fr->offset);
+  if (fm && s->dis && s->onfilemap) s->onfilemap(s, fm);
+  free(fr->path);
+  fr->path = 0;
+}
+
+// Moves the mapped pages [from, from + size) to [to, to + size), which the
+// caller has unmapped.
+static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
+  u8 *src;
+  u64 pt, left;
+  i64 i, v, d, off, next;
+  bool code = false;
+  struct FileMap *fm;
+  struct FileRun fr = {0};
+  for (i = 0; i < size; i += 4096) {
+    v = from + i;
+    d = to + i;
+    unassert((src = FindLeafPte(s, v, &next)));
+    for (;;) {
+      pt = LoadPte(src);
+      unassert(pt & PAGE_V);
+      // MREMAP_DONTUNMAP: the old page reads as a fresh one of its kind
+      left = keep ? (pt & (PAGE_U | PAGE_RW | PAGE_XD | PAGE_NOFORK |
+                           PAGE_WIPE)) |
+                        PAGE_RSRV | PAGE_V
+                  : 0;
+      if (pt & PAGE_LOCKS) {
+        WaitForPageToNotBeLocked(s, v, src);
+      } else if (CasPte(src, pt, left)) {
+        break;
+      }
+    }
+    if (pt & PAGE_FILE) {
+      if ((fm = GetFileMap(s, v)) && fm->offset != -1) {
+        off = fm->offset + (v - fm->virt);
+        if (fr.path && fr.virt + fr.size == d && fr.offset + fr.size == off &&
+            !strcmp(fr.path, fm->path)) {
+          fr.size += 4096;
+        } else {
+          FlushFileRun(s, &fr);
+          fr.path = strdup(fm->path);
+          fr.virt = d;
+          fr.size = 4096;
+          fr.offset = off;
+        }
+      } else {
+        pt &= ~PAGE_FILE;  // a description such as [heap] stays behind
+      }
+      UnmarkFilePage(s, v);
+    }
+    if (!(pt & PAGE_XD)) {
+      code = true;
+#ifndef DISABLE_JIT
+      if (!IsJitDisabled(&s->jit)) ResetJitPage(&s->jit, v);
+#endif
+    }
+    StorePte(MakeLeafPte(s, d), pt & ~PAGE_LOCKS);
+  }
+  FlushFileRun(s, &fr);
+  if (keep) {
+    s->vss += size / 4096;
+    s->memstat.reserved += size / 4096;
+  }
+  InvalidateSystem(s, true, code);
+}
+
+// mremap(2)'s move, with mmap_lock held, for the software MMU (the page
+// table entry moves and the host page stays put). Every mapped page of
+// [from, from + size) moves with its contents, protection and backing to
+// the same offset from `to`, replacing what was mapped there. Pages of `to`
+// opposite holes are left alone, as Linux leaves them in a same-size
+// MREMAP_FIXED move across several mappings. With `keep`
+// (MREMAP_DONTUNMAP), private anonymous memory only, each moved page leaves
+// a fresh zero page with the same protection behind.
+void MoveVirtual(struct System *s, i64 from, i64 to, i64 size, bool keep) {
+  i64 v, run, next;
+  unassert(!HasLinearMapping());
+  for (v = from; v < from + size;) {
+    if (!FindLeafPte(s, v, &next)) {
+      v = next;
+      continue;
+    }
+    if (!(LoadLeafPte(s, v) & PAGE_V)) {
+      v += 4096;
+      continue;
+    }
+    for (run = v + 4096; run < from + size && (LoadLeafPte(s, run) & PAGE_V);
+         run += 4096) {
+    }
+    unassert(!FreeVirtual(s, to + (v - from), run - v));
+    MoveRun(s, v, to + (v - from), run - v, keep);
+    v = run;
+  }
+}
+
 int GetProtection(u64 key) {
   int prot = 0;
   if (key & PAGE_U) prot |= PROT_READ;

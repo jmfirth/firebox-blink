@@ -563,6 +563,15 @@ i64 FindVirtual(struct System *, i64, i64);
 int FreeVirtual(struct System *, i64, i64);
 int AdviseVirtual(struct System *, i64, i64, int);
 void ApplyForkAdvice(struct Machine *);
+#define kVmaNone   -1  // what GetVmaKind() says a mapping is backed by
+#define kVmaAnon   0   // private anonymous memory
+#define kVmaFile   1   // a private file mapping
+#define kVmaShared 2   // MAP_SHARED, of a file or anonymous
+#define kVmaLinear 3   // a linear-mode host mapping (any of the above)
+u64 LoadLeafPte(struct System *, i64);
+int GetVmaKind(struct System *, i64);
+i64 GetVmaEnd(struct System *, i64, i64);
+void MoveVirtual(struct System *, i64, i64, i64, bool);
 void CleanseMemory(struct System *, size_t);
 void LoadArgv(struct Machine *, char *, char *, char **, char **, u8[16]);
 _Noreturn void HaltMachine(struct Machine *, int);
