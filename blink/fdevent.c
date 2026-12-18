@@ -751,18 +751,31 @@ bool EpollAdopt(int epfd) {
   return ok;
 }
 
-// Records the guest's data for a registration the host just accepted.
+// Records the guest's data for an EPOLL_CTL_ADD or EPOLL_CTL_MOD the host is
+// about to be given, and reports what was recorded before, for EpollRestore.
 // Returns false (ENOMEM) if it could not be recorded.
-bool EpollRemember(int epfd, int op, int fd, u64 data) {
+//
+// firebox#CDX: recorded BEFORE the host sees the registration, and never
+// erased by EPOLL_CTL_DEL. Another thread may be inside epoll_wait on the same
+// instance: the host can report the descriptor as soon as it is registered,
+// and can have harvested an event for it just before a DEL. Linux returns the
+// stored data in both cases. Recording after the ADD, and erasing at the DEL,
+// left EpollRecall nothing to find, and the guest got the descriptor number
+// as its data (tokio dereferenced it: SIGSEGV under Codex). A deleted entry
+// keeps its data until the descriptor is registered again or the instance
+// closes, which costs one slot per (instance, descriptor) ever registered.
+bool EpollRemember(int epfd, int fd, u64 data, bool *had, u64 *old) {
   int inst;
   bool ok = true;
   struct EpollEntry *e;
+  *had = false;
+  *old = 0;
   LOCK(&g_fdevent_lock);
   if ((inst = EpollInstLocked(epfd))) {
     e = EpollFindLocked(inst, fd);
-    if (op == EPOLL_CTL_DEL_LINUX) {
-      if (e) e->inst = -1;
-    } else if (e) {
+    if (e) {
+      *had = true;
+      *old = e->data;
       e->data = data;
     } else if ((g_ep.used + 1) * 2 <= g_ep.cap || EpollRehashLocked()) {
       size_t i;
@@ -780,6 +793,20 @@ bool EpollRemember(int epfd, int op, int fd, u64 data) {
   UNLOCK(&g_fdevent_lock);
   if (!ok) enomem();
   return ok;
+}
+
+// Undoes EpollRemember after the host refused the registration.
+void EpollRestore(int epfd, int fd, bool had, u64 old) {
+  struct EpollEntry *e;
+  LOCK(&g_fdevent_lock);
+  if ((e = EpollFindLocked(EpollInstLocked(epfd), fd))) {
+    if (had) {
+      e->data = old;
+    } else {
+      e->inst = -1;
+    }
+  }
+  UNLOCK(&g_fdevent_lock);
 }
 
 // The guest's data for a host event whose data is the registered descriptor.

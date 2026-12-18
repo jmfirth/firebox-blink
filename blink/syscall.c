@@ -1498,7 +1498,21 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
   pagesize = FLAG_pagesize;
   addr = ROUNDUP(addr, pagesize);
   if (addr >= kNullSize) {
-    if (addr > m->system->brk) {
+    if (addr > m->system->brk &&
+        !IsFullyUnmapped(m->system, m->system->brk,
+                         addr - m->system->brk + pagesize)) {
+      /* firebox#CDX: the break never grows over another mapping, and keeps
+       * a page of gap below it, as Linux's brk() checks (mm/mmap.c: the
+       * next vma must start at or above newbrk + PAGE_SIZE); on refusal it
+       * returns the old break and the allocator falls back to mmap. Blink
+       * reserved the range MAP_FIXED-style instead, so once an mmap had
+       * landed just above the break (a thread stack, in Codex), the heap
+       * grew over it, and munmapping that stack at exit unmapped heap pages
+       * still in use: SIGSEGV in the guest after its work was done. */
+      MEM_LOGF("brk(%#" PRIx64 ") refused: [%#" PRIx64 ",%#" PRIx64
+               ") is not free",
+               addr, m->system->brk, addr + pagesize);
+    } else if (addr > m->system->brk) {
       size = addr - m->system->brk;
       CleanseMemory(m->system, size);
       if (m->system->rss < GetMaxRss(m->system)) {
@@ -6192,6 +6206,8 @@ static i32 SysEpollCreate(struct Machine *m, i32 size) {
 
 static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd,
                        i64 eventaddr) {
+  bool had;
+  u64 old;
   struct epoll_event epe, *pepe;
   const struct epoll_event_linux *gepe = 0;
   switch (op) {
@@ -6213,10 +6229,14 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd,
     default:
       return einval();
   }
-  if (epoll_ctl(epfd, op, fd, pepe) == -1) return -1;
-  if (!EpollRemember(epfd, op, fd, pepe ? Read64(gepe->data) : 0)) {
-    // unrecordable: undo, so the guest never sees data it did not store
-    if (op == EPOLL_CTL_ADD_LINUX) epoll_ctl(epfd, EPOLL_CTL_DEL, fd, 0);
+  // firebox#CDX: the data is recorded before the host can report the
+  // descriptor to a thread already in epoll_wait, and a DEL leaves it in
+  // place for an event harvested just before (see EpollRemember).
+  if (pepe && !EpollRemember(epfd, fd, Read64(gepe->data), &had, &old)) {
+    return -1;
+  }
+  if (epoll_ctl(epfd, op, fd, pepe) == -1) {
+    if (pepe) EpollRestore(epfd, fd, had, old);
     return -1;
   }
   return 0;

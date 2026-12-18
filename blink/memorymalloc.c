@@ -283,9 +283,18 @@ bool IsOrphan(struct Machine *m) {
   return res;
 }
 
+static int CountOtherMachines(struct System *s) {
+  int n = 0;
+  struct Dll *e;
+  for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
+    n += MACHINE_CONTAINER(e) != g_machine;
+  }
+  return n;
+}
+
 void KillOtherThreads(struct System *s) {
 #ifdef HAVE_THREADS
-  int r, t;
+  int r, t, n;
   struct Dll *e;
   struct Machine *m;
   struct timespec deadline;
@@ -296,8 +305,16 @@ void KillOtherThreads(struct System *s) {
 StartOver:
   unassert(s == g_machine->system);
   unassert(!dll_is_empty(s->machines));
-  for (t = 0; !IsOrphan(g_machine); ++t) {
+  /* firebox#CDX: a try is a polling interval in which no other thread
+   * exited. Every exiting thread signals machines_cond, so counting wakeups
+   * spent the ten tries in a few milliseconds once more than ten threads were
+   * unwinding at once, and SIGKILLed threads that were exiting normally (a
+   * tokio runtime's worth of threads: Codex `--version` exited 1 instead of
+   * 0). The SIGKILL fallback stays for a thread that makes no progress at
+   * all, i.e. one stuck in a host call SIGSYS cannot interrupt (#E2M). */
+  for (t = 0; !IsOrphan(g_machine);) {
     LOCK(&s->machines_lock);
+    n = CountOtherMachines(s);
     for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
       if ((m = MACHINE_CONTAINER(e)) != g_machine) {
         THR_LOGF("pid=%d tid=%d is killing tid %d", s->pid, g_machine->tid,
@@ -318,6 +335,7 @@ StartOver:
     deadline = AddTime(GetTime(), FromMilliseconds(kPollingMs));
     r = pthread_cond_timedwait(&s->machines_cond, &s->machines_lock, &deadline);
     unassert(r == 0 || r == ETIMEDOUT);
+    if (CountOtherMachines(s) >= n) ++t;
     UNLOCK(&s->machines_lock);
   }
 #endif
