@@ -68,7 +68,9 @@ static void OpCrc32(P) {
 void Op2f01(P) {
   if (!Rep(rde) && !Osz(rde)) {
     OpUdImpl(m);  // TODO: movbe
-  } else if (Rep(rde) == 2 && !Osz(rde)) {
+  } else if (Rep(rde) == 2 && (!Osz(rde) || (Opcode(rde) & 1))) {
+    /* firebox#HS7 (upstream blink 9bd4e4e): crc32w is 66 F2 0F 38 F1, so
+     * the 66 prefix is its operand size, not an undefined encoding. */
     OpCrc32(A);
   } else {
     OpUdImpl(m);
