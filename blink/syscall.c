@@ -248,16 +248,25 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
   ++m->sigdepth;
   if ((issigsuspend = m->issigsuspend)) {
     m->issigsuspend = false;
-    unassert(!sigemptyset(&unblock));
-    unassert(!pthread_sigmask(SIG_BLOCK, &unblock, &oldmask));
   }
+  // firebox#MQ8: the handler is ordinary guest code and runs under the
+  // thread's ordinary host signal mask (the one it was spawned with), not the
+  // all-blocked mask that sigsuspend, epoll_pwait and friends hold around
+  // their host call. Before, a handler entered from inside epoll_pwait ran
+  // with every host signal blocked, so a sigsuspend() in the handler slept on
+  // that mask and SIGSYS, which is how a guest kill/tkill wakes a thread,
+  // could never reach it. That is JavaScriptCore's suspend/resume protocol
+  // (SIGPWR, then sigsuspend until the resumer's second SIGPWR): Claude
+  // Code's main thread slept forever mid-turn.
+  unblock = m->spawn_sigmask;
+  unassert(!pthread_sigmask(SIG_SETMASK, &unblock, &oldmask));
   m->restored = false;
   m->insyscall = false;
   SignalActor(m);
   m->insyscall = true;
   m->restored = false;
+  unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
   if (issigsuspend) {
-    unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
     m->issigsuspend = true;
   }
   --m->sigdepth;
