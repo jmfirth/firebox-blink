@@ -355,6 +355,7 @@ struct System {
   struct sigaction_linux hands[64];
   u64 blinksigs;  // signals blink itself handles
   struct rlimit_linux rlim[RLIM_NLIMITS_LINUX];
+  bool nonewprivs;  // prctl(PR_SET_NO_NEW_PRIVS); kept across execve
 #ifdef HAVE_THREADS
   pthread_cond_t machines_cond;
   pthread_mutex_t machines_lock;
@@ -488,6 +489,7 @@ struct Machine {                         //
   bool issigsuspend;                     //
   bool traprdtsc;                        //
   bool trapcpuid;                        //
+  char comm[16];                         // prctl(PR_SET_NAME), per thread
   bool boop;                             //
   i8 trapno;                             //
   i8 segvcode;                           //

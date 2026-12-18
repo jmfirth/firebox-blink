@@ -233,6 +233,7 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
       }
     }
     memcpy(m->system->rlim, old->system->rlim, sizeof(old->system->rlim));
+    m->system->nonewprivs = old->system->nonewprivs;  // firebox#TJA
     LoadProgram(m, execfn, prog, argv, envp, NULL);
     m->system->fds.list = old->system->fds.list;
     old->system->fds.list = 0;

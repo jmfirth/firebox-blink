@@ -713,6 +713,13 @@ void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
   }
   elf = &m->system->elf;
   m->system->loaded = false;
+  {
+    // the thread name execve gives: the basename of the path it was asked to
+    // run (a script's, not its interpreter's), at most 15 bytes (#TJA)
+    const char *base = strrchr(execfn, '/');
+    memset(m->comm, 0, sizeof(m->comm));
+    strncpy(m->comm, base ? base + 1 : execfn, sizeof(m->comm) - 1);
+  }
   unassert(GetRandom(elf->rng, sizeof(elf->rng), 0) == sizeof(elf->rng));
   for (isfirst = true;;) {
     unassert(prog);
