@@ -314,7 +314,30 @@ void OpPushEvq(P) {
   Push(A, ReadMemWord(GetModrmRegisterWordPointerRead(A, osz), osz));
 }
 
+// firebox#6X4: x86 computes the address of a memory destination with RSP
+// already incremented ("If the ESP register is used as a base register for
+// addressing a destination operand in memory, the POP instruction computes
+// the effective address of the operand after it increments the ESP
+// register", Intel SDM vol. 2B, POP). This used to pass the address and
+// Pop() as two arguments of one call, an order C leaves unspecified, and
+// clang computed the address first: `pop 0x98(%rsp)` stored 8 bytes low.
+// V8 rearranges a frame that way before tail-calling its C++ runtime, so
+// Node returned from that call to a stale stack slot and crashed. RSP keeps
+// its old value if the store faults, as the instruction never happened.
 void OpPopEvq(P) {
+  i64 v;
+  u64 x, sp, popped;
   unsigned osz = kStackOsz[Osz(rde)][Mode(rde)];
-  WriteMemWord(GetModrmRegisterWordPointerWrite(A, osz), rde, osz, Pop(A, 0));
+  if (IsModrmRegister(rde)) {
+    x = Pop(A, 0);
+    WriteMemWord(RegRexbRm(m, rde), rde, osz, x);
+    return;
+  }
+  sp = Get64(m->sp);
+  x = Pop(A, 0);  // RSP moves only after its read succeeded
+  popped = Get64(m->sp);
+  v = ComputeAddress(A);
+  Put64(m->sp, sp);
+  WriteMemWord(ReserveAddress(m, v, osz, true), rde, osz, x);
+  Put64(m->sp, popped);
 }
