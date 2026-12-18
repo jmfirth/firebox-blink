@@ -333,8 +333,25 @@ static struct Futex *FindFutex(struct Machine *m, i64 addr) {
   return 0;
 }
 
-static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count) {
-  int rc;
+// Marks up to `count` sleepers of f whose bitset meets `bitset` woken, oldest
+// first, and returns how many; f->lock is held.
+static int FutexWakeLocked(struct Futex *f, int count, u32 bitset) {
+  int n = 0;
+  struct Dll *e;
+  struct FutexWaiter *w;
+  for (e = dll_first(f->queue); e && n < count; e = dll_next(f->queue, e)) {
+    w = FUTEX_WAITER_CONTAINER(e);
+    if (!w->woken && (w->bitset & bitset)) {
+      w->woken = true;
+      ++n;
+    }
+  }
+  if (n) unassert(!pthread_cond_broadcast(&f->cond));
+  return n;
+}
+
+static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count, u32 bitset) {
+  int rc = 0;
   struct Futex *f;
   if (!count) return 0;
   LOCK(&g_bus->futexes.lock);
@@ -342,23 +359,12 @@ static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count) {
     LOCK(&f->lock);
   }
   UNLOCK(&g_bus->futexes.lock);
-  if (f && f->waiters) {
-    THR_LOGF("pid=%d tid=%d is waking %d waiters at address %#" PRIx64,
-             m->system->pid, m->tid, f->waiters, uaddr);
-    if (count == 1) {
-      unassert(!pthread_cond_signal(&f->cond));
-      rc = 1;
-    } else {
-      unassert(!pthread_cond_broadcast(&f->cond));
-      rc = f->waiters;
-    }
+  if (f) {
+    rc = FutexWakeLocked(f, MIN(count, INT_MAX), bitset);
     UNLOCK(&f->lock);
-  } else {
-    if (f) UNLOCK(&f->lock);
-    THR_LOGF("pid=%d tid=%d is waking no one at address %#" PRIx64,
-             m->system->pid, m->tid, uaddr);
-    rc = 0;
   }
+  THR_LOGF("pid=%d tid=%d woke %d at address %#" PRIx64, m->system->pid,
+           m->tid, rc, uaddr);
   return rc;
 }
 
@@ -373,7 +379,7 @@ static void ClearChildTid(struct Machine *m) {
       THR_LOGF("invalid clear child tid address %#" PRIx64, m->ctid);
     }
   }
-  SysFutexWake(m, m->ctid, INT_MAX);
+  SysFutexWake(m, m->ctid, INT_MAX, -1);
 #endif
 }
 
@@ -649,9 +655,12 @@ static int SysClone(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
 #endif
 }
 
-static struct Futex *NewFutex(i64 addr) {
+// The futex at addr, made if need be; the futexes lock is held. A futex lives
+// while `waiters` (changed only under the futexes lock) is nonzero.
+static struct Futex *GetFutexLocked(struct Machine *m, i64 addr) {
   struct Dll *e;
   struct Futex *f;
+  if ((f = FindFutex(m, addr))) return f;
   if (!(e = dll_first(g_bus->futexes.free))) {
     LOG_ONCE(LOGF("ran out of futexes"));
     enomem();
@@ -659,13 +668,19 @@ static struct Futex *NewFutex(i64 addr) {
   }
   dll_remove(&g_bus->futexes.free, e);
   f = FUTEX_CONTAINER(e);
-  f->waiters = 1;
+  f->waiters = 0;
   f->addr = addr;
+  f->queue = 0;
+  dll_make_first(&g_bus->futexes.active, &f->elem);
   return f;
 }
 
-static void FreeFutex(struct Futex *f) {
-  dll_make_first(&g_bus->futexes.free, &f->elem);
+static void PutFutexLocked(struct Futex *f) {
+  if (!--f->waiters) {
+    unassert(!f->queue);
+    dll_remove(&g_bus->futexes.active, &f->elem);
+    dll_make_first(&g_bus->futexes.free, &f->elem);
+  }
 }
 
 static int LoadTimespec(struct Machine *m, i64 addr, struct timespec *ts,
@@ -697,10 +712,13 @@ static int SysFutexWait(struct Machine *m,  //
                         i64 uaddr,          //
                         i32 op,             //
                         u32 expect,         //
-                        i64 timeout_addr) {
+                        i64 timeout_addr,   //
+                        u32 bitset) {
   int rc;
   u8 *mem;
+  struct Dll *e;
   struct Futex *f;
+  struct FutexWaiter *w;
   const struct timespec_linux *gtimeout;
   struct timespec now, tick, timeout, deadline;
   now = tick = GetTime();
@@ -714,7 +732,8 @@ static int SysFutexWait(struct Machine *m,  //
     if (!(0 <= timeout.tv_nsec && timeout.tv_nsec < 1000000000)) {
       return einval();
     }
-    if ((op & ~FUTEX_CLOCK_REALTIME_LINUX) != FUTEX_WAIT_BITSET_LINUX) {
+    if ((op & ~(FUTEX_CLOCK_REALTIME_LINUX | FUTEX_PRIVATE_FLAG_LINUX)) !=
+        FUTEX_WAIT_BITSET_LINUX) {
       deadline = AddTime(now, timeout);  // FUTEX_WAIT: relative
     } else if (timeout.tv_sec < 0) {
       return einval();
@@ -742,23 +761,30 @@ static int SysFutexWait(struct Machine *m,  //
     UNLOCK(&g_bus->futexes.lock);
     return eagain();
   }
-  if ((f = FindFutex(m, uaddr))) {
-    LOCK(&f->lock);
-    ++f->waiters;
-    UNLOCK(&f->lock);
+  if (!(e = dll_first(g_bus->futexes.freewaiters))) {
+    UNLOCK(&g_bus->futexes.lock);
+    LOG_ONCE(LOGF("ran out of futex waiters"));
+    return enomem();
   }
-  if (!f) {
-    if ((f = NewFutex(uaddr))) {
-      dll_make_first(&g_bus->futexes.active, &f->elem);
-    } else {
-      UNLOCK(&g_bus->futexes.lock);
-      return -1;
-    }
+  if (!(f = GetFutexLocked(m, uaddr))) {
+    UNLOCK(&g_bus->futexes.lock);
+    return -1;
   }
+  dll_remove(&g_bus->futexes.freewaiters, e);
+  w = FUTEX_WAITER_CONTAINER(e);
+  w->futex = f;
+  w->left = 0;
+  w->bitset = bitset;
+  w->woken = false;
+  w->requeued = false;
+  ++f->waiters;
+  LOCK(&f->lock);
+  dll_make_last(&f->queue, &w->elem);
+  UNLOCK(&f->lock);
   UNLOCK(&g_bus->futexes.lock);
   THR_LOGF("pid=%d tid=%d is waiting at address %#" PRIx64, m->system->pid,
            m->tid, uaddr);
-  do {
+  for (;;) {
     if (m->killed) {
       rc = EAGAIN;
       break;
@@ -767,41 +793,205 @@ static int SysFutexWait(struct Machine *m,  //
       rc = EINTR;
       break;
     }
-    if (!(mem = LookupAddress(m, uaddr))) {
-      rc = errno;
-      break;
+    // where it sleeps now: a requeue may have moved it, and the futex it
+    // left is let go once it is off that futex's condition variable
+    LOCK(&g_bus->futexes.lock);
+    if (w->left) {
+      PutFutexLocked(w->left);
+      w->left = 0;
     }
+    f = w->futex;
     LOCK(&f->lock);
-    if (Load32(mem) != expect) {
+    UNLOCK(&g_bus->futexes.lock);
+    if (w->woken) {
       rc = 0;
+    } else if (!w->requeued && !(op & FUTEX_PRIVATE_FLAG_LINUX) &&
+               (!(mem = LookupAddress(m, uaddr)) || Load32(mem) != expect)) {
+      // A shared wait also ends when the word changes, which covers a waker
+      // Blink cannot see (another process mapping the word elsewhere). A
+      // private wait has no such waker and ends only on a wake, as on Linux,
+      // and a requeued sleeper no longer watches its first word.
+      rc = mem ? 0 : errno;
+    } else if (CompareTime(tick, deadline) >= 0) {
+      rc = ETIMEDOUT;
     } else {
       tick = AddTime(tick, FromMilliseconds(kPollingMs));
       if (CompareTime(tick, deadline) > 0) tick = deadline;
       rc = pthread_cond_timedwait(&f->cond, &f->lock, &tick);
-      if (rc == ETIMEDOUT) {
-        THR_LOGF("futex wait timed out");
-      } else {
-        THR_LOGF("futex wait returned %s", DescribeHostErrno(rc));
-      }
+      rc = rc == ETIMEDOUT || !rc ? -1 : rc;  // look again
     }
     UNLOCK(&f->lock);
-  } while (rc == ETIMEDOUT && CompareTime(tick, deadline) < 0);
-  LOCK(&g_bus->futexes.lock);
-  LOCK(&f->lock);
-  if (!--f->waiters) {
-    dll_remove(&g_bus->futexes.active, &f->elem);
-    UNLOCK(&f->lock);
-    FreeFutex(f);
-    UNLOCK(&g_bus->futexes.lock);
-  } else {
-    UNLOCK(&f->lock);
-    UNLOCK(&g_bus->futexes.lock);
+    if (rc != -1) break;
   }
+  LOCK(&g_bus->futexes.lock);
+  if (w->left) PutFutexLocked(w->left);
+  f = w->futex;
+  LOCK(&f->lock);
+  if (w->woken) rc = 0;  // a wake that raced a timeout or signal counts
+  dll_remove(&f->queue, &w->elem);
+  UNLOCK(&f->lock);
+  PutFutexLocked(f);
+  dll_make_first(&g_bus->futexes.freewaiters, &w->elem);
+  UNLOCK(&g_bus->futexes.lock);
   if (rc) {
     errno = rc;
     rc = -1;
   }
   return rc;
+}
+
+// FUTEX_REQUEUE and FUTEX_CMP_REQUEUE: wake up to nwake sleepers at uaddr,
+// then move up to nmove of the rest to uaddr2, where they sleep until a wake
+// there. Returns how many were woken or moved.
+static int SysFutexRequeue(struct Machine *m, i64 uaddr, int nwake, int nmove,
+                           i64 uaddr2, bool cmp, u32 val3) {
+  u8 *mem;
+  int n = 0;
+  struct Dll *e, *next;
+  struct Futex *f, *f2;
+  struct FutexWaiter *w;
+  if (nwake < 0 || nmove < 0) return einval();
+  if (uaddr2 & 3) return einval();
+  if (cmp && !(mem = LookupAddress(m, uaddr))) return -1;
+  LOCK(&g_bus->futexes.lock);
+  if (cmp && Load32(mem) != val3) {
+    UNLOCK(&g_bus->futexes.lock);
+    return eagain();
+  }
+  if (!(f = FindFutex(m, uaddr))) {
+    UNLOCK(&g_bus->futexes.lock);
+    return 0;
+  }
+  LOCK(&f->lock);
+  n = FutexWakeLocked(f, nwake, -1);
+  if (nmove && uaddr2 != uaddr) {
+    for (e = dll_first(f->queue); e; e = dll_next(f->queue, e)) {
+      if (!FUTEX_WAITER_CONTAINER(e)->woken) break;
+    }
+    if (e && (f2 = GetFutexLocked(m, uaddr2))) {
+      LOCK(&f2->lock);
+      for (e = dll_first(f->queue); e && nmove; e = next) {
+        next = dll_next(f->queue, e);
+        w = FUTEX_WAITER_CONTAINER(e);
+        if (w->woken) continue;
+        dll_remove(&f->queue, &w->elem);
+        dll_make_last(&f2->queue, &w->elem);
+        w->futex = f2;
+        w->requeued = true;
+        ++f2->waiters;
+        if (!w->left) {
+          // it may be asleep on f's condition variable: its reference to f
+          // stays until it wakes and looks where it is now
+          w->left = f;
+        } else {
+          // moved twice before it woke: it sleeps on w->left's variable,
+          // which keeps its own reference, so f's is let go
+          --f->waiters;
+          unassert(!pthread_cond_broadcast(&w->left->cond));
+        }
+        ++n;
+        --nmove;
+      }
+      UNLOCK(&f2->lock);
+      unassert(!pthread_cond_broadcast(&f->cond));
+    }
+  } else if (nmove) {
+    // requeue onto the same word: they stay where they are, and Linux counts
+    // them as requeued
+    for (e = dll_first(f->queue); e && nmove; e = dll_next(f->queue, e)) {
+      if (!FUTEX_WAITER_CONTAINER(e)->woken) {
+        ++n;
+        --nmove;
+      }
+    }
+  }
+  UNLOCK(&f->lock);
+  if (!f->waiters) {  // every sleeper moved on from it
+    ++f->waiters;
+    PutFutexLocked(f);
+  }
+  UNLOCK(&g_bus->futexes.lock);
+  return n;
+}
+
+// FUTEX_WAKE_OP: atomically apply an operation to the word at uaddr2, wake
+// up to nwake at uaddr, and if the old value at uaddr2 passed the comparison
+// also wake up to nwake2 there. The decoding and the order of its failures
+// (an unknown operation before the store, an unknown comparison after it)
+// are Linux's.
+static int SysFutexWakeOp(struct Machine *m, i64 uaddr, int nwake, int nwake2,
+                          i64 uaddr2, u32 encoded) {
+  u8 *mem;
+  int n, op, cmp, oparg, cmparg, old, neu, hit;
+  if (uaddr2 & 3) return einval();
+  op = (encoded >> 28) & 7;
+  cmp = (encoded >> 24) & 15;
+  oparg = (i32)(encoded << 8) >> 20;
+  cmparg = (i32)(encoded << 20) >> 20;
+  if (encoded & 0x80000000u) {  // FUTEX_OP_OPARG_SHIFT
+    oparg = (int)(1u << (oparg & 31));
+  }
+  if (!(mem = LookupAddress2(m, uaddr2, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW))) {
+    return -1;
+  }
+  if (op > 4) return enosys();
+  LOCK(&g_bus->futexes.lock);
+  // one compare-and-swap inside the word's bus stripe: atomic against the
+  // guest's locked operations and its plain stores alike (firebox#GHC)
+  LockBus(mem);
+  {
+    u32 x = atomic_load_explicit((_Atomic(u32) *)mem, memory_order_acquire);
+    do {
+      old = (i32)Little32(x);
+      switch (op) {
+        case 0:
+          neu = oparg;
+          break;
+        case 1:
+          neu = (i32)((u32)old + (u32)oparg);
+          break;
+        case 2:
+          neu = old | oparg;
+          break;
+        case 3:
+          neu = old & ~oparg;
+          break;
+        default:
+          neu = old ^ oparg;
+          break;
+      }
+    } while (!atomic_compare_exchange_weak_explicit(
+        (_Atomic(u32) *)mem, &x, Little32((u32)neu), memory_order_acq_rel,
+        memory_order_acquire));
+  }
+  UnlockBus(mem);
+  switch (cmp) {
+    case 0:
+      hit = old == cmparg;
+      break;
+    case 1:
+      hit = old != cmparg;
+      break;
+    case 2:
+      hit = old < cmparg;
+      break;
+    case 3:
+      hit = old <= cmparg;
+      break;
+    case 4:
+      hit = old > cmparg;
+      break;
+    case 5:
+      hit = old >= cmparg;
+      break;
+    default:
+      UNLOCK(&g_bus->futexes.lock);
+      return enosys();
+  }
+  UNLOCK(&g_bus->futexes.lock);
+  n = nwake > 0 ? SysFutexWake(m, uaddr, nwake, -1) : 0;
+  if (hit && nwake2 > 0) n += SysFutexWake(m, uaddr2, nwake2, -1);
+  return n;
 }
 
 static int SysFutex(struct Machine *m,  //
@@ -811,30 +1001,50 @@ static int SysFutex(struct Machine *m,  //
                     i64 timeout_addr,   //
                     i64 uaddr2,         //
                     u32 val3) {
-  if (uaddr & 3) return efault();
-  op &= ~FUTEX_PRIVATE_FLAG_LINUX;
-  switch (op) {
+  int cmd = op & ~(FUTEX_PRIVATE_FLAG_LINUX | FUTEX_CLOCK_REALTIME_LINUX);
+  // firebox#D1K: Linux's dispatch. FUTEX_CLOCK_REALTIME is for the timed
+  // waits that take an absolute time; an unknown command, and the
+  // priority-inheritance family (a kernel without CONFIG_FUTEX_PI, which is
+  // what Blink is: it has no owner-boosting scheduler to offer), are ENOSYS;
+  // a word not 4-byte aligned is EINVAL. Before, every command but WAIT,
+  // WAKE and WAIT_BITSET was EINVAL, and misalignment EFAULT.
+  if ((op & FUTEX_CLOCK_REALTIME_LINUX) && cmd != FUTEX_WAIT_BITSET_LINUX &&
+      cmd != FUTEX_WAIT_REQUEUE_PI_LINUX && cmd != FUTEX_LOCK_PI2_LINUX) {
+    return enosys();
+  }
+  switch (cmd) {
     case FUTEX_WAIT_LINUX:
-      return SysFutexWait(m, uaddr, op, val, timeout_addr);
     case FUTEX_WAKE_LINUX:
-      return SysFutexWake(m, uaddr, val);
-    case FUTEX_WAIT_LINUX | FUTEX_CLOCK_REALTIME_LINUX:
-    case FUTEX_WAKE_LINUX | FUTEX_CLOCK_REALTIME_LINUX:
-      return enosys();  // Linux: FUTEX_CLOCK_REALTIME is for WAIT_BITSET
+    case FUTEX_REQUEUE_LINUX:
+    case FUTEX_CMP_REQUEUE_LINUX:
+    case FUTEX_WAKE_OP_LINUX:
     case FUTEX_WAIT_BITSET_LINUX:
-    case FUTEX_WAIT_BITSET_LINUX | FUTEX_CLOCK_REALTIME_LINUX:
-      // firebox#MQ8: FUTEX_WAIT with an absolute timeout, on CLOCK_MONOTONIC
-      // unless FUTEX_CLOCK_REALTIME. A waiter's bitset only narrows which
-      // FUTEX_WAKE_BITSET calls wake it; plain FUTEX_WAKE (the only wake Blink
-      // implements) wakes every bitset, so the bitset needs no record here.
-      // Before, this answered EINVAL, and Claude Code's runtime turned each
-      // timed wait into a spin (thousands of calls per run).
-      if (!val3) return einval();
-      return SysFutexWait(m, uaddr, op, val, timeout_addr);
+    case FUTEX_WAKE_BITSET_LINUX:
+      break;
     default:
-    DefaultCase:
       LOGF("unsupported %s op %#x", "futex", op);
-      return einval();
+      return enosys();
+  }
+  if (uaddr & 3) return einval();
+  switch (cmd) {
+    case FUTEX_WAIT_LINUX:
+      return SysFutexWait(m, uaddr, op, val, timeout_addr, -1);
+    case FUTEX_WAKE_LINUX:
+      return SysFutexWake(m, uaddr, val, -1);
+    case FUTEX_WAIT_BITSET_LINUX:
+      // firebox#MQ8: an absolute timeout, on CLOCK_MONOTONIC unless
+      // FUTEX_CLOCK_REALTIME
+      if (!val3) return einval();
+      return SysFutexWait(m, uaddr, op, val, timeout_addr, val3);
+    case FUTEX_WAKE_BITSET_LINUX:
+      if (!val3) return einval();
+      return SysFutexWake(m, uaddr, val, val3);
+    case FUTEX_REQUEUE_LINUX:
+      return SysFutexRequeue(m, uaddr, val, timeout_addr, uaddr2, false, 0);
+    case FUTEX_CMP_REQUEUE_LINUX:
+      return SysFutexRequeue(m, uaddr, val, timeout_addr, uaddr2, true, val3);
+    default:  // FUTEX_WAKE_OP
+      return SysFutexWakeOp(m, uaddr, val, timeout_addr, uaddr2, val3);
   }
 }
 
@@ -855,7 +1065,7 @@ static void UnlockRobustFutex(struct Machine *m, u64 futex_addr,
     owner = value & FUTEX_TID_MASK_LINUX;
     if (ispending && !owner) {
       THR_LOGF("unlocking pending ownerless futex");
-      SysFutexWake(m, futex_addr, 1);
+      SysFutexWake(m, futex_addr, 1, -1);
       return;
     }
     if (owner && owner != m->tid) {
@@ -871,7 +1081,7 @@ static void UnlockRobustFutex(struct Machine *m, u64 futex_addr,
       THR_LOGF("successfully unlocked robust futex");
       if (value & FUTEX_WAITERS_LINUX) {
         THR_LOGF("waking robust futex waiters");
-        SysFutexWake(m, futex_addr, 1);
+        SysFutexWake(m, futex_addr, 1, -1);
       }
       return;
     } else {

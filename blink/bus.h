@@ -16,19 +16,41 @@
 
 #define FUTEX_CONTAINER(e) DLL_CONTAINER(struct Futex, elem, e)
 
+#define FUTEX_WAITER_CONTAINER(e) DLL_CONTAINER(struct FutexWaiter, elem, e)
+#define kFutexWaiterMax           1024
+
+// One address with sleepers. `waiters` counts the threads that may still
+// touch it (its queue, plus a requeued sleeper that has not yet moved off its
+// condition variable); it is freed when that reaches zero.
 struct Futex {
   i64 addr;
   int waiters;
   struct Dll elem;
+  struct Dll *queue;  // FutexWaiter records, oldest first
   pthread_cond_t_ cond;
   pthread_mutex_t_ lock;
+};
+
+// firebox#D1K: one sleeping thread, so a wake can choose whom it wakes (by
+// bitset, by count) and a requeue can move a sleeper to another address.
+// `futex` and `queue` membership change under the futexes lock and the locks
+// of both futexes involved; `woken` under its futex's lock.
+struct FutexWaiter {
+  struct Dll elem;
+  struct Futex *futex;  // where it sleeps now
+  struct Futex *left;   // where it slept before a requeue, still referenced
+  u32 bitset;
+  bool woken;
+  bool requeued;
 };
 
 struct Futexes {
   struct Dll *active;
   struct Dll *free;
+  struct Dll *freewaiters;
   pthread_mutex_t_ lock;
   struct Futex mem[kFutexMax];
+  struct FutexWaiter waiters[kFutexWaiterMax];
 };
 
 struct Bus {

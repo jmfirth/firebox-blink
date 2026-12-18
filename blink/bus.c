@@ -64,6 +64,10 @@ void InitBus(void) {
     dll_init(&g_bus->futexes.mem[i].elem);
     dll_make_last(&g_bus->futexes.free, &g_bus->futexes.mem[i].elem);
   }
+  for (i = 0; i < kFutexWaiterMax; ++i) {
+    dll_init(&g_bus->futexes.waiters[i].elem);
+    dll_make_last(&g_bus->futexes.freewaiters, &g_bus->futexes.waiters[i].elem);
+  }
   unassert(!pthread_mutexattr_destroy(&mattr));
   unassert(!pthread_condattr_destroy(&cattr));
 }
