@@ -26,6 +26,8 @@ struct FdCb {
   int (*tcsetattr)(int, int, const struct termios *);
   int (*tcgetwinsize)(int, struct winsize *);
   int (*tcsetwinsize)(int, const struct winsize *);
+  // optional: `newfd` now names the same open description as `oldfd`
+  void (*dup)(int oldfd, int newfd);
 };
 
 struct Fd {
