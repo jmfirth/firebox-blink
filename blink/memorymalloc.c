@@ -341,8 +341,50 @@ StartOver:
 #endif
 }
 
+#ifdef HAVE_THREADS
+// Clears the lock count of every page table entry under `table`. A page
+// lock is taken on the entry FindPageTableEntry stops at: a 4 KiB leaf, or
+// a 2 MiB / 1 GiB entry with PAGE_PS.
+static void ClearPageLockCounts(struct System *s, u64 table, unsigned level) {
+  u8 *base, *slot;
+  u64 pt;
+  unsigned i;
+  if (!(base = GetPageAddress(s, table, level == 39))) return;
+  for (i = 0; i < 512; ++i) {
+    slot = base + i * 8;
+    pt = LoadPte(slot);
+    if (!(pt & PAGE_V)) continue;
+    if (level == 12 || (pt & PAGE_PS)) {
+      if (pt & PAGE_LOCKS) StorePte(slot, pt & ~PAGE_LOCKS);
+    } else {
+      ClearPageLockCounts(s, pt, level - 9);
+    }
+  }
+}
+#endif
+
+// In a fork child: the only thread is the one that forked (g_machine), as
+// on Linux. Every other Machine is freed, and so is every page lock it held
+// (firebox#YZF).
+//
+// A page lock is two things: a count in the page table entry and a record
+// on the locking thread's m->pagelocks. Fork holds pagelocks_lock, which
+// stops releases, but taking a lock is lock-free, so the other threads go on
+// taking them while the host copies the parent's memory. The child's copies
+// of a count and of the record that matches it can come from different
+// moments: the record without the count (releasing it asserted `entry &
+// PAGE_LOCKS` in ReleasePageLock, in up to half of forkmal runs under wasm
+// blink64 and in native Blink on macOS too), or the count without the record
+// (a lock no one releases, which a munmap of that page in the child would
+// wait on forever). Linux has neither: the other threads' system calls do not
+// exist in the child, and neither do their page locks. So the child does not
+// release the other threads' records against its copy of the counts; it
+// rebuilds the counts from the one set of records that is its own, which the
+// forking thread wrote before it forked.
 void RemoveOtherThreads(struct System *s) {
 #ifdef HAVE_THREADS
+  long i;
+  bool removed = false;
   struct Dll *e, *g;
   struct Machine *m;
   LOCK(&s->machines_lock);
@@ -351,10 +393,21 @@ void RemoveOtherThreads(struct System *s) {
     m = MACHINE_CONTAINER(e);
     if (m != g_machine) {
       dll_remove(&s->machines, e);
+      m->pagelocks.i = 0;  // the counts are rebuilt below
       FreeMachineUnlocked(m);
+      removed = true;
     }
   }
   UNLOCK(&s->machines_lock);
+  if (removed) {
+    LOCK(&s->pagelocks_lock);
+    if (s->cr3) ClearPageLockCounts(s, s->cr3, 39);
+    for (i = 0; i < g_machine->pagelocks.i; ++i) {
+      u8 *slot = g_machine->pagelocks.p[i].pslot;
+      StorePte(slot, LoadPte(slot) + PAGE_LOCK);
+    }
+    UNLOCK(&s->pagelocks_lock);
+  }
 #endif
 }
 
@@ -1379,9 +1432,9 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
 // In a fork child, before it runs guest code: pages advised MADV_DONTFORK
 // are not in the child's address space, and pages advised MADV_WIPEONFORK
 // read as zero there (firebox#E3F). The walk only happens in a process that
-// ever gave either advice. The child has one thread, so a page lock on a
-// DONTFORK page was left by a thread that is not here and is dropped; a page
-// the forking thread itself holds locked is left mapped.
+// ever gave either advice. RemoveOtherThreads has already dropped the page
+// locks of the threads that are not in the child (firebox#YZF), so a locked
+// DONTFORK page is one the forking thread itself holds, and it is left mapped.
 void ApplyForkAdvice(struct Machine *m) {
   u8 *slot;
   u64 pt;
@@ -1397,7 +1450,6 @@ void ApplyForkAdvice(struct Machine *m) {
     }
     pt = LoadPte(slot);
     if ((pt & PAGE_V) && (pt & PAGE_NOFORK) && !HasPageLock(m, v)) {
-      if (pt & PAGE_LOCKS) StorePte(slot, pt & ~PAGE_LOCKS);
       if (start == -1) start = v;
     } else {
       if (start != -1) unassert(!FreeVirtual(s, start, v - start));
