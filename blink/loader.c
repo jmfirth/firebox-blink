@@ -675,6 +675,20 @@ static char **ConcatStrLists(struct Machine *m, char **a, char **b) {
   return c;
 }
 
+// firebox#1DB: the program an execve named by descriptor (/proc/self/fd/N,
+// /dev/fd/N, execveat), opened before the guest's close-on-exec descriptors
+// close, as Linux opens it. The next CanEmulateExecutable reads it and the
+// next LoadProgram takes it (and exe, the path /proc/self/exe names).
+static int g_execfd = -1;
+static char *g_execexe;
+
+void SetExecFile(int fd, char *exe) {
+  if (g_execfd != -1) VfsClose(g_execfd);
+  free(g_execexe);
+  g_execfd = fd;
+  g_execexe = exe;
+}
+
 static int CanEmulateData(struct Machine *m, char **prog, char ***argv,
                           bool isfirst, char *img, size_t imglen) {
   char **newargv;
@@ -711,6 +725,10 @@ void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
     atexit(FreeProgName);
     once = true;
   }
+  int execfd = g_execfd;     // firebox#1DB
+  char *execexe = g_execexe;
+  g_execfd = -1;
+  g_execexe = 0;
   elf = &m->system->elf;
   m->system->loaded = false;
   {
@@ -732,8 +750,13 @@ void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
     free(g_progname);
     g_progname = strdup(prog);
     SYS_LOGF("LoadProgram %s", prog);
-    if ((fd = VfsOpen(AT_FDCWD, prog, O_RDONLY, 0)) == -1 ||
-        VfsFstat(fd, &st) == -1 || CheckExecutableFile(prog, &st) == -1 ||
+    if (isfirst && execfd != -1) {
+      fd = execfd;
+      execfd = -1;
+    } else {
+      fd = VfsOpen(AT_FDCWD, prog, O_RDONLY, 0);
+    }
+    if (fd == -1 || VfsFstat(fd, &st) == -1 || CheckExecutableFile(prog, &st) == -1 ||
         (map = Mmap(0, (mapsize = st.st_size), PROT_READ | PROT_WRITE,
                     MAP_PRIVATE, fd, 0, "loader")) == MAP_FAILED) {
       WriteErrorString(prog);
@@ -838,7 +861,13 @@ error: unsupported executable; we need:\n\
      absolute path resolved now (a relative prog would otherwise drift with
      the guest's cwd). */
   free(elf->exe);
-  if (!(elf->exe = realpath(elf->prog, 0))) elf->exe = strdup(elf->prog);
+  if (execexe && isfirst) {  // the descriptor's file, not /proc/self/fd/N
+    elf->exe = execexe;
+    execexe = 0;
+  } else if (!(elf->exe = realpath(elf->prog, 0))) {
+    elf->exe = strdup(elf->prog);
+  }
+  free(execexe);
   unassert(!VfsMunmap(map, mapsize));
   unassert(!VfsClose(fd));
   m->system->loaded = true;
@@ -853,7 +882,9 @@ static bool CanEmulateImpl(struct Machine *m, char **prog, char ***argv,
   bool res;
   void *img;
   struct stat st;
-  if ((fd = VfsOpen(AT_FDCWD, *prog, O_RDONLY | O_CLOEXEC, 0)) == -1) {
+  if ((fd = isfirst && g_execfd != -1
+                ? VfsDup(g_execfd)
+                : VfsOpen(AT_FDCWD, *prog, O_RDONLY | O_CLOEXEC, 0)) == -1) {
   CantEmulate:
     LOGF("%s: can't emulate: %s", *prog, strerror(errno));
     return false;

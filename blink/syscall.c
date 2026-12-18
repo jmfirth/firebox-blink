@@ -4206,8 +4206,79 @@ static void ResetSignalDispositions(struct System *s) {
   UNLOCK(&s->sig_lock);
 }
 
-static void ExecveBlink(struct Machine *m, char *prog, char **argv,
-                        char **envp) {
+// firebox#1DB: an exec whose program is reached through a descriptor
+// (/proc/self/fd/N, /dev/fd/N, execveat). Linux opens the program before it
+// closes the close-on-exec descriptors, so fexecve and bubblewrap's exec of a
+// close-on-exec N run; Blink loaded the path after closing N and failed with
+// ENOENT. The callers below open the program first and hand that descriptor
+// to the loader (SetExecFile); the new program does not inherit it.
+
+// the guest descriptor a path names through Linux's magic links, or -1
+static int GuestFdOfPath(const char *p) {
+  int n;
+  size_t k;
+  char self[32];
+  if (!strncmp(p, "/dev/fd/", 8)) {
+    p += 8;
+  } else if (!strncmp(p, "/proc/self/fd/", 14)) {
+    p += 14;
+  } else if (!strncmp(p, "/proc/thread-self/fd/", 21)) {
+    p += 21;
+  } else {
+    snprintf(self, sizeof(self), "/proc/%d/fd/", (int)getpid());
+    if (strncmp(p, self, (k = strlen(self)))) return -1;
+    p += k;
+  }
+  if (!*p) return -1;
+  for (n = 0; *p; ++p) {
+    if (*p < '0' || *p > '9' || n > 99999999) return -1;
+    n = n * 10 + (*p - '0');
+  }
+  return n;
+}
+
+// a readable descriptor for the file host descriptor fd refers to: its
+// duplicate when that can be read, else a reopen through /proc (an O_PATH or
+// write-only descriptor), which is how Linux's exec opens it
+static int ReopenForExec(int fd) {
+  int rc;
+  char c, path[32];
+  if ((rc = VfsFcntl(fd, F_DUPFD_CLOEXEC, 0)) != -1 &&
+      VfsPread(rc, &c, 1, 0) == -1) {
+    VfsClose(rc);
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    rc = VfsOpen(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+  }
+  return rc;
+}
+
+// the path /proc/self/exe names for a program opened as host descriptor fd
+static char *ExeOfHostFd(int fd) {
+  char path[32], *exe;
+  snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+  if ((exe = realpath(path, 0)) && !strncmp(exe, "/proc/", 6)) {
+    free(exe);
+    exe = 0;
+  }
+  return exe;
+}
+
+// opens the program guest descriptor gfd refers to; *cloexec says whether gfd
+// closes on exec. -1 with EBADF if gfd is not open.
+static int OpenGuestFdForExec(struct Machine *m, int gfd, bool *cloexec) {
+  int rc;
+  struct Fd *f;
+  if (!(f = GetAndLockFd(m, gfd))) return -1;
+  *cloexec = !!(f->oflags & O_CLOEXEC);
+  rc = ReopenForExec(f->fildes);
+  UnlockFd(f);
+  return rc;
+}
+
+// returns -1 with errno if the exec is refused; returns 0 if Blink cannot
+// emulate the program (the caller asks the host); else does not return
+static int ExecveBlink(struct Machine *m, char *prog, char **argv,
+                       char **envp, bool inaccessible) {
   char *execfn;
   sigset_t block;
   if (m->system->exec) {
@@ -4218,6 +4289,12 @@ static void ExecveBlink(struct Machine *m, char *prog, char **argv,
     sigfillset(&block);
     unassert(!pthread_sigmask(SIG_BLOCK, &block, &m->system->exec_sigmask));
     if (CanEmulateExecutable(m, &prog, &argv)) {
+      if (inaccessible && prog != execfn) {
+        // a script reached through a close-on-exec descriptor: the path its
+        // interpreter would be given is closed by then, so Linux refuses
+        unassert(!pthread_sigmask(SIG_SETMASK, &m->system->exec_sigmask, 0));
+        return enoent();
+      }
       // point of no return
       // prog/argv/envp are copied onto the freelist
       m->sysdepth = 0;
@@ -4231,9 +4308,30 @@ static void ExecveBlink(struct Machine *m, char *prog, char **argv,
     }
     unassert(!pthread_sigmask(SIG_SETMASK, &m->system->exec_sigmask, 0));
   }
+  return 0;
+}
+
+// progfd: the program, already opened (firebox#1DB), or -1 to open prog
+static int Execve(struct Machine *m, char *prog, char **argv, char **envp,
+                  int progfd, bool inaccessible) {
+  int rc, err;
+  LOCK(&m->system->exec_lock);
+  if (progfd != -1) SetExecFile(progfd, ExeOfHostFd(progfd));
+  rc = ExecveBlink(m, prog, argv, envp, inaccessible);
+  err = errno;
+  SetExecFile(-1, 0);
+  errno = err;
+  if (rc != -1) {
+    SYS_LOGF("execve(%s)", prog);
+    VfsExecve(prog, argv, envp);
+  }
+  UNLOCK(&m->system->exec_lock);
+  return -1;
 }
 
 static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
+  int gfd, progfd;
+  bool cloexec = false;
   const char *exe;
   char *prog, **argv, **envp;
   if (!(prog = CopyStr(m, pa))) return -1;
@@ -4243,12 +4341,76 @@ static int SysExecve(struct Machine *m, i64 pa, i64 aa, i64 ea) {
   }
   if (!(argv = CopyStrList(m, aa))) return -1;
   if (!(envp = CopyStrList(m, ea))) return -1;
-  LOCK(&m->system->exec_lock);
-  ExecveBlink(m, prog, argv, envp);
-  SYS_LOGF("execve(%s)", prog);
-  VfsExecve(prog, argv, envp);
-  UNLOCK(&m->system->exec_lock);
-  return -1;
+  progfd = -1;
+  if ((gfd = GuestFdOfPath(prog)) != -1 &&
+      (progfd = OpenGuestFdForExec(m, gfd, &cloexec)) == -1) {
+    return errno == EBADF ? enoent() : -1;  // the link does not exist
+  }
+  return Execve(m, prog, argv, envp, progfd, cloexec);
+}
+
+// the name Linux gives a program execveat reaches through dirfd
+static char *ExecFdName(int dirfd, const char *path) {
+  char *s;
+  size_t n = 32 + (path ? strlen(path) : 0);
+  if ((s = (char *)malloc(n))) {
+    if (path) {
+      snprintf(s, n, "/dev/fd/%d/%s", dirfd, path);
+    } else {
+      snprintf(s, n, "/dev/fd/%d", dirfd);
+    }
+  }
+  return s;
+}
+
+static int SysExecveat(struct Machine *m, i32 dirfd, i64 pa, i64 aa, i64 ea,
+                       i32 flags) {
+  int progfd;
+  struct Fd *f;
+  bool cloexec = false;
+  char *prog, **argv, **envp, *fn;
+  if (flags & ~(AT_EMPTY_PATH_LINUX | AT_SYMLINK_NOFOLLOW_LINUX)) {
+    return einval();
+  }
+  if (!(prog = CopyStr(m, pa))) return -1;
+  if (!(argv = CopyStrList(m, aa))) return -1;
+  if (!(envp = CopyStrList(m, ea))) return -1;
+  if (!*prog) {
+    if (!(flags & AT_EMPTY_PATH_LINUX)) return enoent();
+    if (dirfd == AT_FDCWD_LINUX) return eacces();  // a directory
+    if ((progfd = OpenGuestFdForExec(m, dirfd, &cloexec)) == -1) return -1;
+    if (!(fn = ExecFdName(dirfd, 0)) ||
+        !(prog = (char *)AddToFreeList(m, fn))) {
+      VfsClose(progfd);
+      return enomem();
+    }
+    return Execve(m, prog, argv, envp, progfd, cloexec);
+  }
+  if ((*prog == '/' || dirfd == AT_FDCWD_LINUX) &&
+      !(flags & AT_SYMLINK_NOFOLLOW_LINUX)) {
+    return SysExecve(m, pa, aa, ea);
+  }
+  if ((progfd = VfsOpen(GetDirFildes(dirfd), prog,
+                        O_RDONLY | O_CLOEXEC |
+                            (flags & AT_SYMLINK_NOFOLLOW_LINUX ? O_NOFOLLOW
+                                                               : 0),
+                        0)) == -1) {
+    return -1;
+  }
+  if (*prog != '/' && dirfd != AT_FDCWD_LINUX) {
+    // Linux names it /dev/fd/N/path, which a script's interpreter can open
+    // only while N stays open
+    if ((f = GetAndLockFd(m, dirfd))) {
+      cloexec = !!(f->oflags & O_CLOEXEC);
+      UnlockFd(f);
+    }
+    if (!(fn = ExecFdName(dirfd, prog)) ||
+        !(prog = (char *)AddToFreeList(m, fn))) {
+      VfsClose(progfd);
+      return enomem();
+    }
+  }
+  return Execve(m, prog, argv, envp, progfd, cloexec);
 }
 
 static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
@@ -6569,6 +6731,7 @@ void OpSyscall(P) {
     SYSCALL(2, 0x0C8, "tkill", SysTkill, STRACE_TKILL);
     SYSCALL(3, 0x0EA, "tgkill", SysTgkill, STRACE_3);
     SYSCALL(3, 0x03B, "execve", SysExecve, STRACE_3);
+    SYSCALL(5, 0x142, "execveat", SysExecveat, STRACE_5);
     SYSCALL(4, 0x035, "socketpair", SysSocketpair, STRACE_SOCKETPAIR);
     SYSCALL(2, 0x111, "set_robust_list", SysSetRobustList, STRACE_2);
     SYSCALL(3, 0x112, "get_robust_list", SysGetRobustList, STRACE_3);
