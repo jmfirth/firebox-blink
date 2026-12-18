@@ -1212,7 +1212,21 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
   pagesize = FLAG_pagesize;
   addr = ROUNDUP(addr, pagesize);
   if (addr >= kNullSize) {
-    if (addr > m->system->brk) {
+    if (addr > m->system->brk &&
+        !IsFullyUnmapped(m->system, m->system->brk,
+                         addr - m->system->brk + pagesize)) {
+      /* firebox#CDX: the break never grows over another mapping, and keeps
+       * a page of gap below it, as Linux's brk() checks (mm/mmap.c: the
+       * next vma must start at or above newbrk + PAGE_SIZE); on refusal it
+       * returns the old break and the allocator falls back to mmap. Blink
+       * reserved the range MAP_FIXED-style instead, so once an mmap had
+       * landed just above the break (a thread stack, in Codex), the heap
+       * grew over it, and munmapping that stack at exit unmapped heap pages
+       * still in use: SIGSEGV in the guest after its work was done. */
+      MEM_LOGF("brk(%#" PRIx64 ") refused: [%#" PRIx64 ",%#" PRIx64
+               ") is not free",
+               addr, m->system->brk, addr + pagesize);
+    } else if (addr > m->system->brk) {
       size = addr - m->system->brk;
       CleanseMemory(m->system, size);
       if (m->system->rss < GetMaxRss(m->system)) {
