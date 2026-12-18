@@ -14,6 +14,8 @@ u64 SharedPendingSignals(void);
 int TakeSharedSignal(u64);
 void ClearSharedSignals(void);
 void DeliverSignal(struct Machine *, int, int);
+void DeliverSignalInfo(struct Machine *, int, int, int, int, int);
+void DeliverPendingSignal(struct Machine *, int);
 void TerminateSignal(struct Machine *, int, int);
 int ConsumeSignal(struct Machine *, int *, bool *);
 void DeliverSignalToUser(struct Machine *, int, int);

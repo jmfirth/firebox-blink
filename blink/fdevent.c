@@ -252,6 +252,68 @@ i32 SysTimerfdGettime(struct Machine *m, i32 fildes, i64 curaddr) {
 #endif /* HAVE_TIMERFD */
 
 ////////////////////////////////////////////////////////////////////////////////
+// signal senders
+
+// Who sent each pending signal, for the siginfo a handler, sigtimedwait or
+// signalfd read reports (si_code, si_pid, si_uid, si_status). Blink keeps one
+// pending bit per signal, not a queue, so one record per signal number is the
+// most it can report. Blink records the kill, tkill and raise it performs
+// itself (exact, and kept: "own"); the host's handler records everything else
+// from the host's siginfo (firebox#QBB: a kill() from another process is
+// SI_USER with that process's pid and uid, not SI_KERNEL). Taking a signal
+// takes its record; a signal with none is SI_KERNEL, as Linux reports a
+// signal the kernel raised.
+static struct {
+  _Atomic(int) code, pid, uid, status;
+} g_sigsender[64];
+static _Atomic(u64) g_sigfresh;  // the record describes the pending signal
+static _Atomic(u64) g_sigown;    // Blink wrote it; the host's must not replace it
+
+static void StoreSignalSender(int sig, int code, int pid, int uid,
+                              int status) {
+  atomic_store(&g_sigsender[sig - 1].code, code);
+  atomic_store(&g_sigsender[sig - 1].pid, pid);
+  atomic_store(&g_sigsender[sig - 1].uid, uid);
+  atomic_store(&g_sigsender[sig - 1].status, status);
+  atomic_fetch_or(&g_sigfresh, (u64)1 << (sig - 1));
+}
+
+void RecordSignalSender(int sig, int code, int pid, int uid, int status) {
+  if (1 <= sig && sig <= 64) {
+    StoreSignalSender(sig, code, pid, uid, status);
+    atomic_fetch_or(&g_sigown, (u64)1 << (sig - 1));
+  }
+}
+
+void RecordHostSignalSender(int sig, int code, int pid, int uid, int status) {
+  if (1 <= sig && sig <= 64 &&
+      !(atomic_load(&g_sigown) & ((u64)1 << (sig - 1)))) {
+    StoreSignalSender(sig, code, pid, uid, status);
+  }
+}
+
+void GetSignalSender(int sig, int *code, int *pid, int *uid, int *status) {
+  u64 bit;
+  *code = SI_KERNEL_LINUX;
+  *pid = *uid = *status = 0;
+  if (1 <= sig && sig <= 64) {
+    bit = (u64)1 << (sig - 1);
+    if (atomic_fetch_and(&g_sigfresh, ~bit) & bit) {
+      *code = atomic_load(&g_sigsender[sig - 1].code);
+      *pid = atomic_load(&g_sigsender[sig - 1].pid);
+      *uid = atomic_load(&g_sigsender[sig - 1].uid);
+      *status = atomic_load(&g_sigsender[sig - 1].status);
+    }
+    atomic_fetch_and(&g_sigown, ~bit);
+  }
+}
+
+void DropSignalSender(int sig) {
+  int code, pid, uid, status;
+  GetSignalSender(sig, &code, &pid, &uid, &status);
+}
+
+////////////////////////////////////////////////////////////////////////////////
 // signalfd
 
 #ifdef HAVE_EVENTFD
@@ -264,15 +326,6 @@ static struct Signalfd {
   _Atomic(int) wake;     // a host descriptor of the readiness eventfd
   int fds[kMaxSfdAliases];  // every guest descriptor naming this object
 } g_sfd[kMaxSignalfds] = {[0 ... kMaxSignalfds - 1] = {0, -1, {0}}};
-
-// Who sent each signal, for ssi_code/ssi_pid/ssi_uid/ssi_status. Blink keeps
-// one pending bit per signal, not a queue, so one record per signal number is
-// the most a read can report; it is exact for the self-directed kill, tkill and
-// raise that Blink performs itself, and for other senders (a child's SIGCHLD
-// included) it is what the host's siginfo said.
-static struct {
-  _Atomic(int) code, pid, uid, status;
-} g_sigsender[64];
 
 static _Atomic(u64) g_watched;  // union of every live signalfd's mask
 
@@ -287,25 +340,6 @@ static void RecomputeWatched(void) {
 
 bool IsSignalWatchedBySignalfd(int sig) {
   return !!(atomic_load(&g_watched) & ((u64)1 << (sig - 1)));
-}
-
-void RecordSignalSender(int sig, int code, int pid, int uid, int status) {
-  if (1 <= sig && sig <= 64) {
-    atomic_store(&g_sigsender[sig - 1].code, code);
-    atomic_store(&g_sigsender[sig - 1].pid, pid);
-    atomic_store(&g_sigsender[sig - 1].uid, uid);
-    atomic_store(&g_sigsender[sig - 1].status, status);
-  }
-}
-
-void GetSignalSender(int sig, int *code, int *pid, int *uid, int *status) {
-  *code = *pid = *uid = *status = 0;
-  if (1 <= sig && sig <= 64) {
-    *code = atomic_load(&g_sigsender[sig - 1].code);
-    *pid = atomic_load(&g_sigsender[sig - 1].pid);
-    *uid = atomic_load(&g_sigsender[sig - 1].uid);
-    *status = atomic_load(&g_sigsender[sig - 1].status);
-  }
 }
 
 static void Poke(int wake) {
@@ -648,11 +682,6 @@ bool IsSignalWatchedBySignalfd(int sig) {
   return false;
 }
 void SignalfdNotify(int sig) {
-}
-void RecordSignalSender(int sig, int code, int pid, int uid, int status) {
-}
-void GetSignalSender(int sig, int *code, int *pid, int *uid, int *status) {
-  *code = *pid = *uid = *status = 0;
 }
 
 #endif /* HAVE_EVENTFD */

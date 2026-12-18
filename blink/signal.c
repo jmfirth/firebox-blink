@@ -64,6 +64,19 @@ bool IsSignalSerious(int sig) {
 }
 
 void DeliverSignal(struct Machine *m, int sig, int code) {
+  DeliverSignalInfo(m, sig, code, 0, 0, 0);
+}
+
+// delivers a signal that was pending, with the siginfo its sender's record
+// gives (firebox#QBB)
+void DeliverPendingSignal(struct Machine *m, int sig) {
+  int code, pid, uid, status;
+  GetSignalSender(sig, &code, &pid, &uid, &status);
+  DeliverSignalInfo(m, sig, code, pid, uid, status);
+}
+
+void DeliverSignalInfo(struct Machine *m, int sig, int code, int pid, int uid,
+                       int status) {
   u64 sp;
   struct SignalFrame sf;
   if (IsMakingPath(g_machine)) AbandonPath(g_machine);
@@ -81,6 +94,9 @@ void DeliverSignal(struct Machine *m, int sig, int code) {
              DescribeSignal(sig), code, m->faultaddr);
   } else {
     SYS_LOGF("delivering %s, {.si_code = %d}", DescribeSignal(sig), code);
+    Write32(sf.si.pid, pid);
+    Write32(sf.si.uid, uid);
+    if (sig == SIGCHLD_LINUX) Write32(sf.si.status, status);
     if (sig == SIGTRAP_LINUX) {
       Write64(sf.uc.trapno, m->trapno);
     }
@@ -252,6 +268,7 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
     if (handler == SIG_DFL_LINUX) {
       if (IsSignalIgnoredByDefault(sig)) {
         SYS_LOGF("ignoring %s", DescribeSignal(sig));
+        DropSignalSender(sig);
         return 0;
       } else {
         SIG_LOGF("default action is to terminate upon signal %s",
@@ -260,6 +277,7 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
       }
     } else if (handler == SIG_IGN_LINUX) {
       SYS_LOGF("explicitly ignoring %s", DescribeSignal(sig));
+      DropSignalSender(sig);
       return 0;
     }
     if (delivered) {
@@ -268,7 +286,7 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
     if (restart) {
       *restart = !!(Read64(m->system->hands[sig - 1].flags) & SA_RESTART_LINUX);
     }
-    DeliverSignal(m, sig, SI_KERNEL_LINUX);
+    DeliverPendingSignal(m, sig);
     return 0;
   }
   return 0;

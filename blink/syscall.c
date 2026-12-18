@@ -2403,7 +2403,9 @@ static i64 HandleSigpipe(struct Machine *m, i64 rc, int flags) {
       default:
         m->interrupted = true;
         Put64(m->ax, -EPIPE_LINUX);
-        DeliverSignal(m, SIGPIPE_LINUX, SI_KERNEL_LINUX);
+        // Linux sends it as the writer itself would (SI_USER, our pid)
+        DeliverSignalInfo(m, SIGPIPE_LINUX, SI_USER_LINUX, m->system->pid,
+                          getuid(), 0);
         break;
     }
     UNLOCK(&m->system->sig_lock);
@@ -4630,10 +4632,15 @@ static ssize_t SysGetrandom(struct Machine *m, i64 a, size_t n, int f) {
 void OnSignal(int sig, siginfo_t *si, void *uc) {
   SIG_LOGF("OnSignal(%s)", DescribeSignal(UnXlatSignal(sig)));
   // a sender Blink recorded itself (a self-directed kill or tkill) is
-  // exact; otherwise report what the host saw
-  if (si && si->si_pid && si->si_pid != getpid()) {
-    RecordSignalSender(UnXlatSignal(sig), si->si_code, si->si_pid, si->si_uid,
-                       sig == SIGCHLD ? si->si_status : 0);
+  // exact and kept; otherwise report what the host saw (firebox#QBB)
+  if (si) {
+    int gsig = UnXlatSignal(sig), code = UnXlatSiCode(gsig, si->si_code);
+    int status = 0;
+    if (sig == SIGCHLD) {
+      status = code == CLD_EXITED_LINUX ? si->si_status
+                                        : UnXlatSignal(si->si_status);
+    }
+    RecordHostSignalSender(gsig, code, si->si_pid, si->si_uid, status);
   }
   // firebox#MQ8: a host signal is process-directed; it goes to a guest thread
   // that does not block it, not simply to the one the host interrupted
@@ -5048,8 +5055,8 @@ static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
     }
     nanosleep(&wait, 0);
   }
+  GetSignalSender(sig, &code, &pid, &uid, &status);  // taken with the signal
   if (infoaddr) {
-    GetSignalSender(sig, &code, &pid, &uid, &status);
     memset(si, 0, sizeof(si));
     Write32(si + 0, sig);       // si_signo
     Write32(si + 8, code);      // si_code
@@ -5961,12 +5968,13 @@ static int SendSignalToThread(struct Machine *m, int tid, int sig, int code) {
           }
           // fallthrough
         case SIG_IGN_LINUX:
+          DropSignalSender(sig);
           rc = 0;
           break;
         default:
           Put64(m->ax, 0);
           m->interrupted = true;
-          DeliverSignal(m, sig, code);
+          DeliverPendingSignal(m, sig);
           rc = -1;
           break;
       }

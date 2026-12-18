@@ -24,7 +24,9 @@ i32 SysSignalfd(struct Machine *, i32, i64, u64);
 bool IsSignalWatchedBySignalfd(int);
 void SignalfdNotify(int);
 void RecordSignalSender(int, int, int, int, int);
+void RecordHostSignalSender(int, int, int, int, int);
 void GetSignalSender(int, int *, int *, int *, int *);
+void DropSignalSender(int);
 
 bool EpollAdopt(int);
 bool EpollRemember(int, int, u64, bool *, u64 *);
