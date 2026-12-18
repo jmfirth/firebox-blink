@@ -703,7 +703,25 @@ static int SysFutexWait(struct Machine *m,  //
     if (!(0 <= timeout.tv_nsec && timeout.tv_nsec < 1000000000)) {
       return einval();
     }
-    deadline = AddTime(now, timeout);
+    if ((op & ~FUTEX_CLOCK_REALTIME_LINUX) != FUTEX_WAIT_BITSET_LINUX) {
+      deadline = AddTime(now, timeout);  // FUTEX_WAIT: relative
+    } else if (timeout.tv_sec < 0) {
+      return einval();
+    } else if (op & FUTEX_CLOCK_REALTIME_LINUX) {
+      deadline = timeout;  // absolute, on our own clock already
+    } else {
+      // absolute on CLOCK_MONOTONIC; the wait below runs on CLOCK_REALTIME
+      struct timespec mono = GetMonotonic();
+      struct timespec left;
+      if (CompareTime(timeout, mono) <= 0) {
+        deadline = now;
+      } else if ((left = SubtractTime(timeout, mono)).tv_sec >=
+                 NUMERIC_MAX(time_t) - now.tv_sec - 1) {
+        deadline = GetMaxTime();
+      } else {
+        deadline = AddTime(now, left);
+      }
+    }
   } else {
     deadline = GetMaxTime();
   }
@@ -789,12 +807,19 @@ static int SysFutex(struct Machine *m,  //
       return SysFutexWait(m, uaddr, op, val, timeout_addr);
     case FUTEX_WAKE_LINUX:
       return SysFutexWake(m, uaddr, val);
+    case FUTEX_WAIT_LINUX | FUTEX_CLOCK_REALTIME_LINUX:
+    case FUTEX_WAKE_LINUX | FUTEX_CLOCK_REALTIME_LINUX:
+      return enosys();  // Linux: FUTEX_CLOCK_REALTIME is for WAIT_BITSET
     case FUTEX_WAIT_BITSET_LINUX:
     case FUTEX_WAIT_BITSET_LINUX | FUTEX_CLOCK_REALTIME_LINUX:
-      // will be supported soon
-      // avoid logging when cosmo feature checks this
-      if (!m->system->iscosmo) goto DefaultCase;
-      return einval();
+      // firebox#MQ8: FUTEX_WAIT with an absolute timeout, on CLOCK_MONOTONIC
+      // unless FUTEX_CLOCK_REALTIME. A waiter's bitset only narrows which
+      // FUTEX_WAKE_BITSET calls wake it; plain FUTEX_WAKE (the only wake Blink
+      // implements) wakes every bitset, so the bitset needs no record here.
+      // Before, this answered EINVAL, and Claude Code's runtime turned each
+      // timed wait into a spin (thousands of calls per run).
+      if (!val3) return einval();
+      return SysFutexWait(m, uaddr, op, val, timeout_addr);
     default:
     DefaultCase:
       LOGF("unsupported %s op %#x", "futex", op);
