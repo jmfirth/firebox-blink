@@ -240,6 +240,9 @@ struct System *NewSystem(struct XedMachineMode mode) {
   InitFds(&s->fds);
   unassert(!pthread_mutex_init(&s->sig_lock, 0));
   unassert(!pthread_mutex_init(&s->mmap_lock, 0));
+#ifdef BLINK_A64
+  unassert(!pthread_mutex_init(&s->arm_lock, 0));
+#endif
   unassert(!pthread_mutex_init(&s->exec_lock, 0));
   unassert(!pthread_cond_init(&s->machines_cond, 0));
   unassert(!pthread_mutex_init(&s->machines_lock, 0));
@@ -433,6 +436,9 @@ void FreeSystem(struct System *s) {
   unassert(!pthread_mutex_destroy(&s->pagelocks_lock));
   unassert(!pthread_cond_destroy(&s->pagelocks_cond));
   unassert(!pthread_mutex_destroy(&s->exec_lock));
+#ifdef BLINK_A64
+  unassert(!pthread_mutex_destroy(&s->arm_lock));
+#endif
   unassert(!pthread_mutex_destroy(&s->mmap_lock));
   // TODO(jart): Figure out why sig_lock sometimes fails to destroy
   (void)pthread_mutex_destroy(&s->sig_lock);
@@ -591,6 +597,13 @@ bool IsValidAddrSize(i64 virt, i64 size) {
 }
 
 void InvalidateSystem(struct System *s, bool tlb, bool icache) {
+#ifdef BLINK_A64
+  if (s->abi == A64OsAbi() && (tlb || icache)) {
+    LOCK(&s->arm_lock);
+    a64_flush_pages(icache);
+    UNLOCK(&s->arm_lock);
+  }
+#endif
 #ifdef HAVE_THREADS
   struct Dll *e;
   struct Machine *m;

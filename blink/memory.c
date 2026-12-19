@@ -387,15 +387,33 @@ bool IsValidMemory(struct Machine *m, i64 virt, i64 size, int prot) {
 int VirtualCopy(struct Machine *m, i64 v, char *r, u64 n, bool d) {
   u8 *p;
   u64 k;
+#ifdef BLINK_A64
+  bool arm = m->system->abi == A64OsAbi();
+  if (arm && n && ((u64)v >= 0x800000000000ull ||
+                   n > 0x800000000000ull - v ||
+                   !IsValidMemory(m, v, n, d ? PROT_READ : PROT_WRITE)))
+    return efault();
+#endif
   k = 4096 - (v & 4095);
   while (n) {
     k = MIN(k, n);
     if (!(p = LookupAddress(m, v))) return -1;
+#ifdef BLINK_A64
+    // Pin or fault the page before serializing the byte transfer. Neither
+    // allocation nor a suspending provider call belongs under arm_lock.
+    if (arm) LOCK(&m->system->arm_lock);
+#endif
     if (d) {
       memcpy(r, p, k);
     } else if (!IsRomAddress(m, p)) {
       memcpy(p, r, k);
     }
+#ifdef BLINK_A64
+    if (arm) {
+      if (!d) a64_invalidate(v, k);
+      UNLOCK(&m->system->arm_lock);
+    }
+#endif
     n -= k;
     r += k;
     v += k;
@@ -704,3 +722,38 @@ char **CopyStrList(struct Machine *m, i64 addr) {
     }
   }
 }
+
+static u64 PagedPermissions(int prot) {
+  u64 need = 0;
+  if (prot & PROT_READ) need |= PAGE_U;
+  if (prot & PROT_WRITE) need |= PAGE_RW;
+  return need;
+}
+
+static void* PagedView(struct Machine* m, i64 addr, size_t n, int prot) {
+  u64 need = PagedPermissions(prot);
+  return Schlep(m, addr, n, need, need);
+}
+
+static u8* PagedPin(struct Machine* m, i64 addr, int prot) {
+  u64 need = PagedPermissions(prot);
+  return LookupAddress2(m, addr, need, need);
+}
+
+static int PagedCopyOut(struct Machine* m, i64 addr, const void* src, u64 n) {
+  return CopyToUserWrite(m, addr, (void*)src, n);
+}
+
+const struct OsMemory kPagedMemory = {
+    .copyin = CopyFromUserRead,
+    .copyout = PagedCopyOut,
+    .store = CopyToUser,
+    .valid = IsValidMemory,
+    .read = SchlepR,
+    .write = SchlepW,
+    .readwrite = SchlepRW,
+    .string = LoadStr,
+    .view = PagedView,
+    .word = LookupAddress,
+    .pin = PagedPin,
+};

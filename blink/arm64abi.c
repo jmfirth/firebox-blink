@@ -1,0 +1,520 @@
+#ifdef BLINK_A64
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include "blink/assert.h"
+#include "blink/endian.h"
+#include "blink/errno.h"
+#include "blink/flag.h"
+#include "blink/machine.h"
+#include "blink/osmemory.h"
+#include "blink/signal.h"
+#include "blink/syscall.h"
+#include "blink/util.h"
+
+// Linux asm-generic LP64. Service IDs are private to the common dispatcher.
+static enum OsService Decode(u64 n) {
+  switch (n) {
+    case 17: return kOs_getcwd;
+    case 19: return kOs_eventfd2;
+    case 20: return kOs_epoll_create1;
+    case 21: return kOs_epoll_ctl;
+    case 22: return kOs_epoll_pwait;
+    case 23: return kOs_dup;
+    case 24: return kOs_dup3;
+    case 25: return kOs_fcntl;
+    case 29: return kOs_ioctl;
+    case 32: return kOs_flock;
+    case 33: return kOs_mknodat;
+    case 34: return kOs_mkdirat;
+    case 35: return kOs_unlinkat;
+    case 36: return kOs_symlinkat;
+    case 37: return kOs_linkat;
+    case 38: return kOs_renameat;
+    case 40: return kOs_mount;
+    case 43: return kOs_statfs;
+    case 44: return kOs_fstatfs;
+    case 45: return kOs_truncate;
+    case 46: return kOs_ftruncate;
+    case 48: return kOs_faccessat;
+    case 49: return kOs_chdir;
+    case 50: return kOs_fchdir;
+    case 51: return kOs_chroot;
+    case 52: return kOs_fchmod;
+    case 53: return kOs_fchmodat;
+    case 54: return kOs_fchownat;
+    case 55: return kOs_fchown;
+    case 56: return kOs_openat;
+    case 57: return kOs_close;
+    case 59: return kOs_pipe2;
+    case 61: return kOs_getdents;
+    case 62: return kOs_lseek;
+    case 63: return kOs_read;
+    case 64: return kOs_write;
+    case 65: return kOs_readv;
+    case 66: return kOs_writev;
+    case 67: return kOs_pread;
+    case 68: return kOs_pwrite;
+    case 69: return kOs_preadv;
+    case 70: return kOs_pwritev;
+    case 71: return kOs_sendfile;
+    case 72: return kOs_pselect6;
+    case 73: return kOs_ppoll;
+    case 74: return kOs_signalfd4;
+    case 78: return kOs_readlinkat;
+    case 79: return kOs_fstatat;
+    case 80: return kOs_fstat;
+    case 81: return kOs_sync;
+    case 82: return kOs_fsync;
+    case 83: return kOs_fdatasync;
+    case 85: return kOs_timerfd_create;
+    case 86: return kOs_timerfd_settime;
+    case 87: return kOs_timerfd_gettime;
+    case 88: return kOs_utimensat;
+    case 93: return kOs_exit;
+    case 94: return kOs_exit_group;
+    case 96: return kOs_set_tid_address;
+    case 97: return kOs_unshare;
+    case 98: return kOs_futex;
+    case 99: return kOs_set_robust_list;
+    case 100: return kOs_get_robust_list;
+    case 101: return kOs_nanosleep;
+    case 102: return kOs_getitimer;
+    case 103: return kOs_setitimer;
+    case 112: return kOs_clock_settime;
+    case 113: return kOs_clock_gettime;
+    case 114: return kOs_clock_getres;
+    case 115: return kOs_clock_nanosleep;
+    case 118: return kOs_sched_set_param;
+    case 119: return kOs_sched_set_scheduler;
+    case 120: return kOs_sched_get_scheduler;
+    case 121: return kOs_sched_get_param;
+    case 122: return kOs_sched_set_affinity;
+    case 123: return kOs_sched_get_affinity;
+    case 124: return kOs_sched_yield;
+    case 125: return kOs_sched_get_priority_max;
+    case 126: return kOs_sched_get_priority_min;
+    case 129: return kOs_kill;
+    case 130: return kOs_tkill;
+    case 131: return kOs_tgkill;
+    case 132: return kOs_sigaltstack;
+    case 133: return kOs_rt_sigsuspend;
+    case 134: return kOs_rt_sigaction;
+    case 135: return kOs_rt_sigprocmask;
+    case 136: return kOs_rt_sigpending;
+    case 137: return kOs_rt_sigtimedwait;
+    case 139: return kOs_rt_sigreturn;
+    case 140: return kOs_setpriority;
+    case 141: return kOs_getpriority;
+    case 143: return kOs_setregid;
+    case 144: return kOs_setgid;
+    case 145: return kOs_setreuid;
+    case 146: return kOs_setuid;
+    case 147: return kOs_setresuid;
+    case 148: return kOs_getresuid;
+    case 149: return kOs_setresgid;
+    case 150: return kOs_getresgid;
+    case 153: return kOs_times;
+    case 154: return kOs_setpgid;
+    case 155: return kOs_getpgid;
+    case 156: return kOs_getsid;
+    case 157: return kOs_setsid;
+    case 158: return kOs_getgroups;
+    case 159: return kOs_setgroups;
+    case 160: return kOs_uname;
+    case 163: return kOs_getrlimit;
+    case 164: return kOs_setrlimit;
+    case 165: return kOs_getrusage;
+    case 166: return kOs_umask;
+    case 167: return kOs_prctl;
+    case 169: return kOs_gettimeofday;
+    case 172: return kOs_getpid;
+    case 173: return kOs_getppid;
+    case 174: return kOs_getuid;
+    case 175: return kOs_geteuid;
+    case 176: return kOs_getgid;
+    case 177: return kOs_getegid;
+    case 178: return kOs_gettid;
+    case 179: return kOs_sysinfo;
+    case 198: return kOs_socket;
+    case 199: return kOs_socketpair;
+    case 200: return kOs_bind;
+    case 201: return kOs_listen;
+    case 202: return kOs_accept;
+    case 203: return kOs_connect;
+    case 204: return kOs_getsockname;
+    case 205: return kOs_getpeername;
+    case 206: return kOs_sendto;
+    case 207: return kOs_recvfrom;
+    case 208: return kOs_setsockopt;
+    case 209: return kOs_getsockopt;
+    case 210: return kOs_shutdown;
+    case 211: return kOs_sendmsg;
+    case 212: return kOs_recvmsg;
+    case 214: return kOs_brk;
+    case 215: return kOs_munmap;
+    case 216: return kOs_mremap;
+    case 220: return kOs_clone;
+    case 221: return kOs_execve;
+    case 222: return kOs_mmap;
+    case 223: return kOs_fadvise;
+    case 226: return kOs_mprotect;
+    case 227: return kOs_msync;
+    case 233: return kOs_madvise;
+    case 242: return kOs_accept4;
+    case 243: return kOs_recvmmsg;
+    case 260: return kOs_wait4;
+    case 261: return kOs_prlimit;
+    case 269: return kOs_sendmmsg;
+    case 276: return kOs_renameat2;
+    case 278: return kOs_getrandom;
+    case 281: return kOs_execveat;
+    case 285: return kOs_copy_file_range;
+    case 286: return kOs_preadv2;
+    case 287: return kOs_pwritev2;
+    case 291: return kOs_statx;
+    case 436: return kOs_close_range;
+    case 439: return kOs_faccessat2;
+    case 441: return kOs_epoll_pwait2;
+    case 444: return kOs_landlock_create_ruleset;
+    default: return kOs_unknown;
+  }
+}
+
+static void Result(struct Machine *m, u64 x) { a64_result(&m->arm, x); }
+static u64 Stack(struct Machine *m) { return m->arm.sp; }
+static void SetStack(struct Machine *m, u64 sp) { m->arm.sp = sp; }
+static void SetTls(struct Machine *m, u64 tls) { m->arm.tpidr_el0 = tls; }
+static void CloneArgs(u64 *ctid, u64 *tls) {
+  u64 tmp = *ctid;
+  *ctid = *tls;
+  *tls = tmp;
+}
+static void AfterFork(struct Machine *m) { a64_flush_pages(1); }
+static int Unsupported(struct Machine *m, int op, i64 arg) { return einval(); }
+
+static size_t Auxv(struct Machine *m, i64 *p) {
+  // Partial FP/SIMD coverage cannot justify either complete group.
+  if (p) {
+    p[0] = 16;
+    p[1] = 0;
+    p[2] = 26;
+    p[3] = 0;
+  }
+  return 2;
+}
+
+static void Entry(struct Machine *m, i64 prog) {
+  static void *cache;
+  const u32 restorer[] = {0xd2801168, 0xd4000001}; // mov x8,139; svc 0
+  if (!cache) unassert((cache = malloc(a64_cache_size())));
+  a64_set_cache(cache);
+  a64_flush_pages(1);
+  m->arm.pc = m->ip;
+  i64 addr = FindVirtual(m->system, 0x600000000000, 4096);
+  unassert(addr != -1);
+  unassert(ReserveVirtual(m->system, addr, 4096, PAGE_U, -1, 0, 0, 0) != -1);
+  u8 *page = LookupAddress(m, addr);
+  unassert(page);
+  memcpy(page, restorer, sizeof(restorer));
+  m->system->sigreturn_pc = addr;
+}
+
+// statfs shares the common LP64 layout. struct stat uses 32-bit
+// st_nlink and st_blksize and a pad word after st_rdev.
+static int PutStat(struct Machine *m, i64 addr, const struct stat *st) {
+  u8 buf[128] = {0};
+  Write64(buf, st->st_dev);
+  Write64(buf + 8, st->st_ino);
+  Write32(buf + 16, st->st_mode);
+  Write32(buf + 20, st->st_nlink);
+  Write32(buf + 24, st->st_uid);
+  Write32(buf + 28, st->st_gid);
+  Write64(buf + 32, st->st_rdev);
+  Write64(buf + 48, st->st_size);
+  Write32(buf + 56, st->st_blksize);
+  Write64(buf + 64, st->st_blocks);
+  Write64(buf + 72, st->st_atim.tv_sec);
+  Write64(buf + 80, st->st_atim.tv_nsec);
+  Write64(buf + 88, st->st_mtim.tv_sec);
+  Write64(buf + 96, st->st_mtim.tv_nsec);
+  Write64(buf + 104, st->st_ctim.tv_sec);
+  Write64(buf + 112, st->st_ctim.tv_nsec);
+  return OsCopyOut(m, addr, buf, sizeof(buf));
+}
+
+static int PeekStat(struct Machine *m, i64 addr, struct OsStat *st) {
+  const u8 *p = OsRead(m, addr, 128);
+  if (!p) return -1;
+  st->dev = Read64(p);
+  st->ino = Read64(p + 8);
+  st->mode = Read32(p + 16);
+  st->nlink = Read32(p + 20);
+  st->uid = Read32(p + 24);
+  st->gid = Read32(p + 28);
+  st->rdev = Read64(p + 32);
+  st->size = Read64(p + 48);
+  st->blksize = Read32(p + 56);
+  st->blocks = Read64(p + 64);
+  return 0;
+}
+
+static int GetAction(struct Machine *m, i64 addr, struct OsAction *a) {
+  u8 p[32];
+  if (OsCopyIn(m, p, addr, 32)) return -1;
+  a->handler = Read64(p);
+  a->flags = Read64(p + 8);
+  a->restorer = Read64(p + 16);
+  a->mask = Read64(p + 24);
+  return 0;
+}
+
+static int PutAction(struct Machine *m, i64 addr, const struct OsAction *a) {
+  u8 p[32];
+  Write64(p, a->handler);
+  Write64(p + 8, a->flags);
+  Write64(p + 16, a->restorer);
+  Write64(p + 24, a->mask);
+  return OsCopyOut(m, addr, p, 32);
+}
+
+static int Validate(struct Machine *m, const struct OsAction *a) {
+  return 0; // AArch64 defaults to the kernel-supplied trampoline.
+}
+
+static void Info(u8 *p, int sig, int code, int pid, int uid, int status) {
+  Write32(p, sig);
+  Write32(p + 8, code);
+  Write32(p + 16, pid);
+  Write32(p + 20, uid);
+  if (sig == SIGCHLD_LINUX) Write32(p + 24, status);
+}
+static int PutInfo(struct Machine *m, i64 addr, int sig, int code, int pid,
+                   int uid, int status) {
+  u8 info[128] = {0};
+  Info(info, sig, code, pid, uid, status);
+  return OsCopyOut(m, addr, info, sizeof(info));
+}
+
+// rt_sigframe = siginfo, ucontext (176 bytes before uc_mcontext),
+// sigcontext (288 before the aligned extension area), records, terminator.
+enum { Context = 128, Sc = Context + 176, Ext = Sc + 288, Frame = Ext + 4096 };
+static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
+                    int status) {
+  u8 frame[Frame] = {0};
+  A64State *s = &m->arm;
+  struct OsAction *a = &m->system->hands[sig - 1];
+  u64 sp = s->sp;
+  u64 base = Read64(m->sigaltstack.sp), size = Read64(m->sigaltstack.size);
+  u32 flags = Read32(m->sigaltstack.flags);
+  bool onstack = !(flags & SS_DISABLE_LINUX) && sp - base < size;
+  Info(frame, sig, code, pid, uid, status);
+  if (code > 0 && (sig == SIGILL_LINUX || sig == SIGSEGV_LINUX ||
+                   sig == SIGBUS_LINUX || sig == SIGTRAP_LINUX ||
+                   sig == SIGFPE_LINUX)) {
+    Write64(frame + 16, m->faultaddr);
+    Write64(frame + Sc, m->faultaddr);
+  }
+  memcpy(frame + Context + 16, &m->sigaltstack, 24);
+  if (onstack) Write32(frame + Context + 24, SS_ONSTACK_LINUX);
+  Write64(frame + Context + 40, m->sigmask);
+  memcpy(frame + Sc + 8, s->x, sizeof(s->x));
+  Write64(frame + Sc + 256, s->sp);
+  Write64(frame + Sc + 264, s->pc);
+  Write64(frame + Sc + 272, s->nzcv);
+  Write32(frame + Ext, 0x46508001);
+  Write32(frame + Ext + 4, 528);
+  Write32(frame + Ext + 8, s->fpsr);
+  Write32(frame + Ext + 12, s->fpcr);
+  memcpy(frame + Ext + 16, s->v, sizeof(s->v));
+  if (m->esr) {
+    Write32(frame + Ext + 528, 0x45535201);
+    Write32(frame + Ext + 532, 16);
+    Write64(frame + Ext + 536, m->esr);
+    m->esr = 0;
+  }
+  if ((a->flags & SA_ONSTACK_LINUX) && !(flags & SS_DISABLE_LINUX) && !onstack)
+    sp = base + size;
+  sp = (sp - Frame) & -16ull;
+  if (OsCopyOut(m, sp, frame, Frame))
+    TerminateSignal(m, SIGSEGV_LINUX, m->segvcode);
+  if (flags & SS_AUTODISARM_LINUX) Write32(m->sigaltstack.flags, SS_DISABLE_LINUX);
+  m->sigmask |= a->mask;
+  if (!(a->flags & SA_NODEFER_LINUX)) m->sigmask |= 1ull << (sig - 1);
+  s->x[0] = sig;
+  s->x[1] = s->sp = sp;
+  s->x[2] = sp + Context;
+  s->x[30] = a->flags & SA_RESTORER_LINUX ? a->restorer : m->system->sigreturn_pc;
+  s->pc = a->handler;
+}
+
+static void Restore(struct Machine *m) {
+  u8 frame[Frame];
+  A64State *s = &m->arm;
+  if ((s->sp & 15) || OsCopyIn(m, frame, s->sp, Frame) ||
+      Read32(frame + Ext) != 0x46508001 || Read32(frame + Ext + 4) != 528)
+    TerminateSignal(m, SIGSEGV_LINUX, 1);
+  memcpy(s->x, frame + Sc + 8, sizeof(s->x));
+  s->sp = Read64(frame + Sc + 256);
+  s->pc = Read64(frame + Sc + 264);
+  s->nzcv = Read64(frame + Sc + 272) & 0xf0000000;
+  s->fpsr = Read32(frame + Ext + 8);
+  s->fpcr = Read32(frame + Ext + 12);
+  memcpy(s->v, frame + Ext + 16, sizeof(s->v));
+  memcpy(&m->sigaltstack, frame + Context + 16, 24);
+  Write32(m->sigaltstack.flags, Read32(m->sigaltstack.flags) & ~SS_ONSTACK_LINUX);
+  m->sigmask = Read64(frame + Context + 40) & ~((1ull << 8) | (1ull << 18));
+  RouteSharedSignals(m);
+  m->restored = true;
+  atomic_store_explicit(&m->attention, true, memory_order_release);
+}
+
+// AArch64 swaps the two pairs of architecture-specific open bits.
+static u64 OpenFlags(u64 flags) {
+  return (flags & ~0x3c000ull) | ((flags & 0xc000) << 2) |
+         ((flags & 0x30000) >> 2);
+}
+
+static int Mincore(struct Machine *m, u64 addr, u64 len, u64 vec) {
+  u8 bytes[256];
+  if (addr & 4095) return -22;
+  if (addr >= 0x800000000000ull || len > 0x800000000000ull - addr) return -12;
+  u64 count = (len + 4095) >> 12;
+  while (count) {
+    unsigned n = count < sizeof(bytes) ? count : sizeof(bytes);
+    LOCK(&m->system->mmap_lock);
+    for (unsigned i = 0; i < n; i++, addr += 4096) {
+      u64 pte = LoadLeafPte(m->system, addr);
+      if (!(pte & PAGE_V)) {
+        UNLOCK(&m->system->mmap_lock);
+        return -12;
+      }
+      bytes[i] = !(pte & PAGE_RSRV);
+    }
+    int rc = OsCopyOut(m, vec, bytes, n);
+    UNLOCK(&m->system->mmap_lock);
+    if (rc) return -14;
+    vec += n;
+    count -= n;
+  }
+  return 0;
+}
+
+static void Service(struct Machine *m) {
+  A64State *s = &m->arm;
+  struct OsCall call = {.number = a64_sysno(s)};
+  for (int i = 0; i < 6; i++) call.args[i] = a64_arg(s, i);
+  if (call.number == 232)
+    return Result(m, Mincore(m, call.args[0], call.args[1], call.args[2]));
+  if (call.number == 435) { // clone3
+    u64 args[11] = {0};
+    size_t size = call.args[1];
+    if (call.args[1] < 64) return Result(m, -22);
+    if (call.args[1] > sizeof(args)) return Result(m, -7);
+    if (OsCopyIn(m, args, call.args[0], size)) return Result(m, -14);
+    if ((args[0] & 255) || args[4] > 64 || !!args[5] != !!args[6] ||
+        args[5] + args[6] < args[5]) return Result(m, -22);
+    if (args[9] || (args[0] >> 32)) return Result(m, -38);
+    call = (struct OsCall){220, {args[0] | args[4], args[5] + args[6],
+                                 args[3], args[7], args[2], 0}};
+  }
+  if (call.number == 56) call.args[2] = OpenFlags(call.args[2]);
+  if (call.number == 25 && call.args[1] == 4)
+    call.args[2] = OpenFlags(call.args[2]);
+  OsSyscall(m, &call, m->system->abi);
+  if (call.number == 25 && call.args[1] == 3 && (i64)s->x[0] >= 0)
+    s->x[0] = OpenFlags(s->x[0]);
+}
+
+// A miss is serviced here, never from the interpreter. The mmap mutex
+// serializes runners, page recycling and mapping changes. Drop it before
+// signal handling and blocking services, including a fork checkpoint.
+static bool Refill(struct Machine *m, A64Stop *stop) {
+  u64 va = stop->address & -4096ull;
+  u64 pte = va < 0x800000000000ull ? FindPageTableEntry(m, va) : 0;
+  unsigned prot = (pte & PAGE_U ? A64_READ : 0) |
+                  (pte & PAGE_RW ? A64_WRITE : 0) |
+                  (pte & PAGE_XD ? 0 : A64_EXEC);
+  if (!pte || !(prot & stop->access)) {
+    stop->si_code = pte ? 2 : 1;
+    return false;
+  }
+  u8 *page = GetPageAddress(m->system, pte, false);
+  if (!page) return false;
+  a64_bind_page(va, page, stop->access == A64_EXEC ? A64_EXEC
+                                                   : prot & (A64_READ | A64_WRITE));
+  return true;
+}
+
+static void Step(struct Machine *m) {
+  if (atomic_load_explicit(&m->attention, memory_order_acquire))
+    CheckForSignals(m);
+  LOCK(&m->system->mmap_lock);
+  LOCK(&m->system->arm_lock);
+  A64Stop stop = a64_run(&m->arm, 16384);
+  UNLOCK(&m->system->arm_lock);
+  if (stop.reason == A64_FAULT && stop.signo == 11 && stop.access &&
+      Refill(m, &stop)) stop.reason = A64_BUDGET;
+  UNLOCK(&m->system->mmap_lock);
+  m->ip = m->arm.pc;
+  if (stop.reason == A64_SVC) {
+    Service(m);
+  } else if (stop.reason == A64_FAULT) {
+    m->faultaddr = stop.address;
+    if (stop.signo == SIGSEGV_LINUX)
+      m->esr = (stop.access == A64_EXEC ? 0x82000000 : 0x92000000) |
+               (stop.access == A64_WRITE ? 64 : 0) |
+               (stop.si_code == 2 ? 15 : 7);
+    if (stop.signo == SIGBUS_LINUX && stop.si_code == 1)
+      m->esr = 0x92000021 | (stop.access == A64_WRITE ? 64 : 0);
+    if (FLAG_strace || stop.signo == SIGILL_LINUX)
+      fprintf(stderr, "a64 signal %d pc=%" PRIx64 " addr=%" PRIx64
+              " insn=%08x\n", stop.signo, stop.pc, stop.address, stop.instruction);
+    DeliverSignalToUser(m, stop.signo, stop.si_code);
+  }
+}
+
+static void Run(struct Machine *m) {
+  g_machine = m;
+  for (;;) Step(m);
+}
+
+static void RunHandler(struct Machine *m) {
+  while (!m->restored) Step(m);
+}
+
+const struct OsAbi kArm64Abi = {
+    .memory = &kPagedMemory,
+    .task_size = 0x7ffffffff000,
+    .decode = Decode,
+    .result = Result,
+    .stack = Stack,
+    .set_stack = SetStack,
+    .set_tls = SetTls,
+    .clone_args = CloneArgs,
+    .after_fork = AfterFork,
+    .run_thread = Run,
+    .run_handler = RunHandler,
+    .arch_prctl = Unsupported,
+    .cpu_prctl = Unsupported,
+    .machine = "aarch64",
+    .entry = Entry,
+    .auxv = Auxv,
+    .put_stat = PutStat,
+    .peek_stat = PeekStat,
+    .peek_action = GetAction,
+    .action_flags = SA_RESTORER_LINUX,
+    .action_size = 32,
+    .get_action = GetAction,
+    .put_action = PutAction,
+    .validate_handler = Validate,
+    .put_info = PutInfo,
+    .deliver = Deliver,
+    .restore = Restore,
+    .event_size = 16,
+    .event_data = 8,
+};
+#endif

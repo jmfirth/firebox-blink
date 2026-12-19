@@ -315,7 +315,17 @@ struct OsAction {
   u64 handler, flags, restorer, mask;
 };
 
+#ifdef BLINK_A64
+#include "os_iface.h"
+#endif
+
 struct System {
+#ifdef BLINK_A64
+  u64 auxv[48];
+  size_t auxv_size;
+  u64 sigreturn_pc;
+  pthread_mutex_t arm_lock;
+#endif
   struct XedMachineMode mode;
   bool dlab;
   bool isfork;
@@ -500,6 +510,10 @@ struct Machine {                         //
   i8 segvcode;                           //
   struct MachineTlb tlb[32];             //
   sigjmp_buf onhalt;                     //
+#ifdef BLINK_A64
+  A64State arm;
+  u64 esr;
+#endif
   struct sigaltstack_linux sigaltstack;  //
   i64 robust_list;                       //
   i64 ctid;                              //

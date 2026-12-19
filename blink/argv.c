@@ -112,6 +112,12 @@ void LoadArgv(struct Machine *m, char *execfn, char *prog, char **args,
     naux -= m->system->abi->auxv(m, p);
   }
   unassert(!naux);
+#ifdef BLINK_A64
+  if (m->system->abi == A64OsAbi()) {
+    m->system->auxv_size = (bloc + nall - p) * sizeof(*p);
+    memcpy(m->system->auxv, p, m->system->auxv_size);
+  }
+#endif
   for (*--p = 0, i = nenv; i--;) *--p = PushString(m, vars[i]);
   for (*--p = 0, i = narg; i--;) *--p = PushString(m, args[i]);
   *--p = narg;

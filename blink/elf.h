@@ -72,6 +72,7 @@
 #define EM_386_       3
 #define EM_S390_      22
 #define EM_ARM_       40
+#define EM_AARCH64_   183
 #define EM_NEXGEN32E_ 62
 #define EM_X86_64_    EM_NEXGEN32E
 #define EM_IA32E_     EM_NEXGEN32E

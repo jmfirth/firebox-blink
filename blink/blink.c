@@ -36,6 +36,7 @@
 #include "blink/loader.h"
 #include "blink/log.h"
 #include "blink/machine.h"
+#include "blink/osabi.h"
 #include "blink/macros.h"
 #include "blink/map.h"
 #include "blink/overlays.h"
@@ -139,6 +140,13 @@ static void OnSigSys(int sig) {
 }
 
 static void PrintDiagnostics(struct Machine *m) {
+#ifdef BLINK_A64
+  if (m->system->abi == A64OsAbi()) {
+    ERRF("pc=%#" PRIx64 " sp=%#" PRIx64 " lr=%#" PRIx64 "\n%s",
+         m->arm.pc, m->arm.sp, m->arm.x[30], FormatPml4t(m));
+    return;
+  }
+#endif
   ERRF("additional information\n"
        "\t%s\n"
        "%s\n"
@@ -156,7 +164,7 @@ void TerminateSignal(struct Machine *m, int sig, int code) {
 #endif
   if (IsSignalSerious(sig)) {
     ERRF("terminating due to %s ("
-         "rip=%#" PRIx64 " "
+         "pc=%#" PRIx64 " "
          "code=%d "
          "faultaddr=%#" PRIx64 ")",
          DescribeSignal(sig), m->ip, code, m->faultaddr);
@@ -245,7 +253,8 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
     // restore the signal mask we had before execve() was called
     unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
   }
-  Blink(m);
+  m->system->abi->run_thread(m);
+  __builtin_unreachable();
 }
 
 static void Print(int fd, const char *s) {

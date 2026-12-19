@@ -276,14 +276,16 @@ struct OsAbi {
   size_t event_data;
 };
 
+extern const struct OsMemory kPagedMemory;
 extern const struct OsAbi kX86Abi;
 // Pass the ABI installed on m->system. The call is a thread-local snapshot
 // that must survive recursive signal delivery and a fork rewind.
 void OsSyscall(struct Machine*, const struct OsCall*, const struct OsAbi*);
 
-// A64 registration stays unavailable until its driver and Linux ABI exist.
-static inline const struct OsAbi* A64OsAbi(void) {
-  return NULL;
-}
-
+#ifdef BLINK_A64
+extern const struct OsAbi kArm64Abi;
+static inline const struct OsAbi* A64OsAbi(void) { return &kArm64Abi; }
+#else
+static inline const struct OsAbi* A64OsAbi(void) { return NULL; }
+#endif
 #endif /* BLINK_OSABI_H_ */

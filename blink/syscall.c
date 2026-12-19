@@ -436,6 +436,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     LOCK(&m->system->exec_lock);
     LOCK(&m->system->sig_lock);
     LOCK(&m->system->mmap_lock);
+#ifdef BLINK_A64
+    LOCK(&m->system->arm_lock);
+#endif
     LOCK(&m->system->pagelocks_lock);
     LOCK(&m->system->fds.lock);
     LOCK(&m->system->machines_lock);
@@ -473,6 +476,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     UNLOCK(&m->system->machines_lock);
     UNLOCK(&m->system->fds.lock);
     UNLOCK(&m->system->pagelocks_lock);
+#ifdef BLINK_A64
+    UNLOCK(&m->system->arm_lock);
+#endif
     UNLOCK(&m->system->mmap_lock);
     UNLOCK(&m->system->sig_lock);
     UNLOCK(&m->system->exec_lock);

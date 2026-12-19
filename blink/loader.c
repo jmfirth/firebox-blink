@@ -30,6 +30,7 @@
 #include <unistd.h>
 
 #include "blink/assert.h"
+#include "blink/osabi.h"
 #include "blink/biosrom.h"
 #include "blink/builtin.h"
 #include "blink/end.h"
@@ -324,8 +325,9 @@ bool IsSupportedExecutable(const char *path, void *image, size_t size) {
       ExplainWhyItCantBeEmulated(path, "32-bit ELF not supported");
       return false;
     }
-    if (Read16(ehdr->machine) != EM_NEXGEN32E_) {
-      ExplainWhyItCantBeEmulated(path, "ELF is not AMD64");
+    if (Read16(ehdr->machine) != EM_NEXGEN32E_ &&
+        !(A64OsAbi() && Read16(ehdr->machine) == EM_AARCH64_)) {
+      ExplainWhyItCantBeEmulated(path, "unsupported ELF machine");
       return false;
     }
     if (IsFreebsdExecutable(ehdr, size)) {
@@ -402,6 +404,7 @@ static bool LoadElf(struct Machine *m,  //
   Elf64_Phdr_ *phdr;
   i64 end = INT64_MIN;
   bool execstack = true;
+  if (Read16(ehdr->machine) == EM_AARCH64_) m->system->abi = A64OsAbi();
   elf->aslr = ChooseAslr(ehdr, esize, m->system->brk, &elf->base);
   m->ip = elf->at_entry = elf->aslr + Read64(ehdr->entry);
   m->cs.sel = USER_CS_LINUX;
@@ -447,7 +450,8 @@ static bool LoadElf(struct Machine *m,  //
         (ehdri = (Elf64_Ehdr_ *)Mmap(0, st.st_size, PROT_READ | PROT_WRITE,
                                      MAP_PRIVATE, fd, 0, "loader")) ==
             MAP_FAILED ||
-        !IsSupportedExecutable(elf->interpreter, ehdri, st.st_size)) {
+        !IsSupportedExecutable(elf->interpreter, ehdri, st.st_size) ||
+        Read16(ehdri->machine) != Read16(ehdr->machine)) {
       WriteErrorString(elf->interpreter);
       WriteErrorString(": failed to load interpreter (errno ");
       FormatInt64(ibuf, errno);
@@ -841,7 +845,7 @@ error: unsupported executable; we need:\n\
              PAGE_FILE | PAGE_U | PAGE_RW | (execstack ? 0 : PAGE_XD), -1, 0, 0,
              0)) != -1) {
       unassert(AddFileMap(m->system, stack, kStackSize, "[stack]", -1));
-      Put64(m->sp, stack + kStackSize);
+      m->system->abi->set_stack(m, stack + kStackSize);
     } else {
       LOGF("failed to reserve stack memory");
       exit(127);

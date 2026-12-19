@@ -471,43 +471,8 @@ static void X86Restore(struct Machine* m) {
   atomic_store_explicit(&m->attention, true, memory_order_release);
 }
 
-static u64 X86Permissions(int prot) {
-  u64 need = 0;
-  if (prot & PROT_READ) need |= PAGE_U;
-  if (prot & PROT_WRITE) need |= PAGE_RW;
-  return need;
-}
-
-static void* X86View(struct Machine* m, i64 addr, size_t n, int prot) {
-  u64 need = X86Permissions(prot);
-  return Schlep(m, addr, n, need, need);
-}
-
-static u8* X86Pin(struct Machine* m, i64 addr, int prot) {
-  u64 need = X86Permissions(prot);
-  return LookupAddress2(m, addr, need, need);
-}
-
-static int X86CopyOut(struct Machine* m, i64 addr, const void* src, u64 n) {
-  return CopyToUserWrite(m, addr, (void*)src, n);
-}
-
-static const struct OsMemory kX86Memory = {
-    .copyin = CopyFromUserRead,
-    .copyout = X86CopyOut,
-    .store = CopyToUser,
-    .valid = IsValidMemory,
-    .read = SchlepR,
-    .write = SchlepW,
-    .readwrite = SchlepRW,
-    .string = LoadStr,
-    .view = X86View,
-    .word = LookupAddress,
-    .pin = X86Pin,
-};
-
 const struct OsAbi kX86Abi = {
-    .memory = &kX86Memory,
+    .memory = &kPagedMemory,
     .task_size = 0x7ffffffff000,
     .decode = X86Decode,
     .result = X86Result,

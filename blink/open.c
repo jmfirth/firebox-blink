@@ -105,6 +105,30 @@ static int SysTmpfile(struct Machine *m, i32 dirfildes, i64 pathaddr,
   return fildes;
 }
 
+#ifdef BLINK_A64
+// Anonymous seekable snapshots, reopened read-only so writes fail even
+// through dup. The auxv bytes are captured at exec, before guest edits.
+static int ProcSnapshot(struct Machine *m, const char *path, int flags) {
+  static const char cpu[] =
+      "processor\t: 0\nFeatures\t:\nCPU architecture: 8\n\n";
+  bool aux = !strcmp(path, "/proc/self/auxv");
+  const void *data = aux ? (const void *)m->system->auxv : (const void *)cpu;
+  size_t size = aux ? m->system->auxv_size : sizeof(cpu) - 1;
+  char name[] = "/tmp/.proc-XXXXXX";
+  if ((flags & O_ACCMODE) != O_RDONLY) return eacces();
+  int fd = mkstemp(name);
+  if (fd == -1) return -1;
+  int result = -1;
+  if (write(fd, data, size) == size)
+    result = open(name, O_RDONLY | (flags & O_CLOEXEC));
+  int err = errno;
+  unlink(name);
+  close(fd);
+  errno = err;
+  return result;
+}
+#endif
+
 int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
               i32 mode) {
   int lim;
@@ -123,7 +147,15 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   if (!(path = OsString(m, pathaddr))) return -1;
   if (!(oflags & O_NOFOLLOW_LINUX)) path = GuestExeAlias(m, path);  // #J1B
-  RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
+#ifdef BLINK_A64
+  if (m->system->abi == A64OsAbi() &&
+      (!strcmp(path, "/proc/cpuinfo") || !strcmp(path, "/proc/self/auxv"))) {
+    fildes = ProcSnapshot(m, path, sysflags);
+  } else
+#endif
+  {
+    RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
+  }
   if (fildes != -1) {
     if (fildes >= lim) {
       close(fildes);
