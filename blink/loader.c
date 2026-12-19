@@ -848,6 +848,7 @@ error: unsupported executable; we need:\n\
                 : kStackTop - kStackSize;
     if ((stack = ReserveVirtual(
              m->system, stack, kStackSize,
+             (m->system->abi == A64OsAbi() ? PAGE_STACK : 0) |
              PAGE_FILE | PAGE_U | PAGE_RW | (execstack ? 0 : PAGE_XD), -1, 0, 0,
              0)) != -1) {
       unassert(AddFileMap(m->system, stack, kStackSize, "[stack]", -1));

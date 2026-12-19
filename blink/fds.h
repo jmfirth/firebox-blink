@@ -30,7 +30,25 @@ struct FdCb {
   void (*dup)(int oldfd, int newfd);
 };
 
+#ifdef BLINK_A64
+#include "blink/atomic.h"
+#include "blink/buffer.h"
+
+// Shared by dup. The offset and partial record are protected by fds.lock.
+// Close drops its reference after unlinking the descriptor from that list.
+struct GuestProc {
+  _Atomic(int) refs;
+  const char *kind;
+  i64 pos;
+  struct Buffer record;
+};
+void DropGuestProc(struct GuestProc *);
+#endif
+
 struct Fd {
+#ifdef BLINK_A64
+  struct GuestProc *proc;
+#endif
   int fildes;      // file descriptor
   int oflags;      // host O_XXX constants
   int socktype;    // host SOCK_XXX constants

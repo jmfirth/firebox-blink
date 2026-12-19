@@ -193,7 +193,9 @@ void CollectPageLocks(struct Machine *m) {
 // @raise EFAULT if a valid 4096 page didn't exist at address
 // @raise ENOMEM if memory couldn't be allocated internally
 // @raise EAGAIN if too many locks are held on a page
-u64 FindPageTableEntry(struct Machine *m, u64 page) {
+// Keep the requested access through translation. A private anonymous read
+// can use Linux's zero page, and a private file read is not yet a COW.
+static u64 WalkForAccess(struct Machine *m, u64 page, u64 mask, u64 need) {
   u8 *pslot;
   i64 table;
   u64 entry;
@@ -206,6 +208,11 @@ u64 FindPageTableEntry(struct Machine *m, u64 page) {
   tlbkey = (page >> 12) & (ARRAYLEN(m->tlb) - 1);
   if (LIKELY(m->tlb[tlbkey].page == page &&
              ((entry = m->tlb[tlbkey].entry) & PAGE_V))) {
+#ifdef BLINK_A64
+    if (!m->metal && ((entry & PAGE_COLD) ||
+        ((need & PAGE_RW) && (entry & (PAGE_DISK | PAGE_COW | PAGE_MUG)) == PAGE_DISK)))
+      goto TryAgain;
+#endif
     STATISTIC(++tlb_hits);
     return entry;
   }
@@ -244,6 +251,33 @@ TryAgain:
   if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
     return 0;
   }
+#ifdef BLINK_A64
+  if (!m->metal && (entry & (PAGE_COLD | PAGE_DISK)) &&
+      (entry & mask) == need && !m->nofault) {
+    bool write = need & PAGE_RW;
+    bool cow = write && (entry & (PAGE_DISK | PAGE_MUG)) == PAGE_DISK;
+    u64 charged = entry;
+    if (write || (entry & (PAGE_DISK | PAGE_MUG))) charged &= ~PAGE_COLD;
+    if (cow) charged |= PAGE_COW;
+    if (charged != entry) {
+      // The successful leaf transition owns the charge. Keep the count and
+      // leaf in the same copying-fork critical section as the page fault.
+#if !CAN_64BIT && defined(__wasm_atomics__)
+      LOCK(&g_ptelock);
+#endif
+      bool changed = CasPte(pslot, entry, charged);
+      if (changed) {
+        if (!(entry & PAGE_COLD)) --m->system->resident[ResidentKind(entry)];
+        ++m->system->resident[ResidentKind(charged)];
+      }
+#if !CAN_64BIT && defined(__wasm_atomics__)
+      UNLOCK(&g_ptelock);
+#endif
+      if (!changed) goto TryAgain;
+      entry = charged;
+    }
+  }
+#endif
   // system calls lock the pages they access
   // this prevents race conditions w/ munmap
   if (m->insyscall && !m->nofault && !HasPageLock(m, page)) {
@@ -275,12 +309,22 @@ MapError:
   return (uintptr_t)efault0();
 }
 
+u64 FindPageTableEntry(struct Machine *m, u64 page) {
+  return WalkForAccess(m, page, 0, 0);
+}
+
+#ifdef BLINK_A64
+u64 FindGuestPage(struct Machine *m, u64 page, u64 mask, u64 need) {
+  return WalkForAccess(m, page, mask, need);
+}
+#endif
+
 u8 *LookupAddress2(struct Machine *m, i64 virt, u64 mask, u64 need) {
   u8 *host;
   u64 entry;
   if (!m->metal || m->mode.omode == XED_MODE_LONG ||
       (m->mode.genmode != XED_GEN_MODE_REAL && (m->system->cr0 & CR0_PG))) {
-    if (!(entry = FindPageTableEntry(m, virt & -4096))) {
+    if (!(entry = WalkForAccess(m, virt & -4096, mask, need))) {
       return 0;
     }
   } else if (virt >= 0 && virt <= 0xffffffff &&
@@ -387,7 +431,7 @@ bool IsValidMemory(struct Machine *m, i64 virt, i64 size, int prot) {
     return false;
   }
   for (p = virt; p < pe; p += 4096) {
-    if (!(pte = FindPageTableEntry(m, p))) {
+    if (!(pte = WalkForAccess(m, p, mask, need))) {
       return false;
     }
     if ((pte & mask) != need) {

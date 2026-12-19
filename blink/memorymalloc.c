@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "blink/assert.h"
@@ -28,6 +29,7 @@
 #include "blink/bitscan.h"
 #include "blink/builtin.h"
 #include "blink/bus.h"
+#include "blink/buffer.h"
 #include "blink/debug.h"
 #include "blink/errno.h"
 #include "blink/fds.h"
@@ -726,6 +728,23 @@ static void WaitForPageToNotBeLocked(struct System *s, i64 virt, u8 *pte) {
   UNLOCK(&s->pagelocks_lock);
 }
 
+#ifdef BLINK_A64
+static void AccountVma(struct System *s, u64 pt, long n) {
+  if (pt & PAGE_STACK) s->vm_stack += n;
+  else if (!(pt & (PAGE_XD | PAGE_RW))) s->vm_exec += n;
+  else if ((pt & (PAGE_RW | PAGE_MUG)) == PAGE_RW) s->vm_data += n;
+}
+
+static void DiscardResident(struct System *s, u8 *slot) {
+  u64 pt;
+  do {
+    pt = LoadPte(slot);
+    if (pt & PAGE_COLD) return;
+  } while (!CasPte(slot, pt, (pt | PAGE_COLD) & ~PAGE_COW));
+  --s->resident[ResidentKind(pt)];
+}
+#endif
+
 static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
                      bool *executable_code_was_made_non_executable,
                      long *rss_delta) {
@@ -733,6 +752,12 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
   long pagesize;
   uintptr_t real, mug;
   unassert(entry & PAGE_V);
+#ifdef BLINK_A64
+  if (s->abi == A64OsAbi()) {
+    AccountVma(s, entry, -1);
+    if (!(entry & PAGE_COLD)) --s->resident[ResidentKind(entry)];
+  }
+#endif
   if (entry & PAGE_FILE) UnmarkFilePage(s, virt);
   if (!(entry & PAGE_XD) && !(entry & PAGE_RSRV)) {
     *executable_code_was_made_non_executable = true;
@@ -1096,6 +1121,14 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     s->memstat.reserved += pages;
   }
 
+#ifdef BLINK_A64
+  // A pooled file page is filled eagerly on wasm. It becomes guest
+  // resident only when accessed, just like a demand-paged mapping.
+  if (s->abi == A64OsAbi()) {
+    flags |= PAGE_COLD | (fd != -1 ? PAGE_DISK : 0);
+    AccountVma(s, flags, pages);
+  }
+#endif
   MEM_LOGF("reserving virtual [%#" PRIx64 ",%#" PRIx64 ") w/ %" PRId64 " kb",
            virt, virt + size, size / 1024);
 
@@ -1104,6 +1137,17 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     flags |= PAGE_FILE;
     AddFileMapViaMap(s, virt, size, fd, offset);
   }
+
+#ifdef BLINK_A64
+  if (fd != -1 && s->abi == A64OsAbi()) {
+    struct FileMap *fm = GetFileMap(s, virt);
+    struct stat st;
+    if (fm && !VfsFstat(fd, &st)) {
+      fm->device = st.st_dev;
+      fm->inode = st.st_ino;
+    }
+  }
+#endif
 
   // add pml4t entries ensuring intermediary tables exist
   for (result = virt, end = virt + size;;) {
@@ -1188,6 +1232,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
         if ((virt += 4096) >= end) {
           s->rss += rss_delta;
           s->vss += vss_delta;
+#ifdef BLINK_A64
+          if (s->vss > s->vm_peak) s->vm_peak = s->vss;
+#endif
 #ifndef DISABLE_JIT
           if (HasLinearMapping() && !IsJitDisabled(&s->jit)) {
             result = ProtectRwxMemory(s, result, result, size, pagesize, prot);
@@ -1285,6 +1332,61 @@ static u8 *FindLeafPte(struct System *s, i64 virt, i64 *next) {
     }
   }
 }
+
+#ifdef BLINK_A64
+// Only smaps needs a per-VMA walk. Skip holes at the highest missing
+// level, and never fault pages in to answer a query. Caller holds mmap_lock.
+void GuestSmaps(struct System *s, struct Buffer *out) {
+  const u64 same = PAGE_U | PAGE_RW | PAGE_XD | PAGE_MUG | PAGE_FILE |
+                   PAGE_DISK | PAGE_STACK | PAGE_WIPE | PAGE_NOFORK;
+  i64 v = 0, next;
+  while (v < 0x800000000000) {
+    u8 *slot = FindLeafPte(s, v, &next);
+    if (!slot) {
+      v = next;
+      continue;
+    }
+    u64 pt = LoadPte(slot);
+    if (!(pt & PAGE_V)) {
+      v += 4096;
+      continue;
+    }
+    i64 start = v;
+    struct FileMap *fm = pt & PAGE_FILE ? GetFileMap(s, v) : 0;
+    u64 off = fm && fm->offset >= 0 ? fm->offset + v - fm->virt : 0;
+    long rss = 0, anon = 0;
+    u64 page = pt;
+    do {
+      if (!(page & PAGE_COLD)) {
+        rss += 4;
+        if (!ResidentKind(page)) anon += 4;
+      }
+      v += 4096;
+      if (v >= 0x800000000000 || !(slot = FindLeafPte(s, v, &next))) break;
+      page = LoadPte(slot);
+    } while ((page & PAGE_V) && !((page ^ pt) & same) &&
+             (!(page & PAGE_FILE) || GetFileMap(s, v) == fm));
+    u64 dev = fm ? fm->device : 0;
+    AppendFmt(out, "%08" PRIx64 "-%08" PRIx64 " %c%c%c%c %08" PRIx64
+                   " %02x:%02x %" PRIu64 " ",
+              (u64)start, (u64)v, pt & PAGE_U ? 'r' : '-',
+              pt & PAGE_RW ? 'w' : '-', pt & PAGE_XD ? '-' : 'x',
+              pt & PAGE_MUG ? 's' : 'p', off,
+              (unsigned)(((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfffu)),
+              (unsigned)((dev & 0xff) | ((dev >> 12) & ~0xffu)),
+              fm ? fm->inode : (u64)0);
+    if (fm && fm->path) {
+      for (char *c = fm->path; *c; ++c) {
+        if (*c == '\n') AppendStr(out, "\\012");
+        else AppendChar(out, *c);
+      }
+    }
+    AppendFmt(out, "\nSize: %16" PRId64 " kB\nKernelPageSize:        4 kB\n"
+                   "MMUPageSize:           4 kB\nRss: %17ld kB\nAnonymous: %11ld kB\n",
+              (v - start) >> 10, rss, anon);
+  }
+}
+#endif
 
 // Pooled pages that were shared by MAP_SHARED are host mappings (PAGE_MUG);
 // a private file mapping and private anonymous memory are pooled copies.
@@ -1442,6 +1544,9 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
         if (CasPte(slot, pt, (pt & ~clear) | set)) break;
       } else {
         if (DiscardPage(s, v, pt, &fd, &fdmap, &code) == -1) rc = -1;
+#ifdef BLINK_A64
+        else if (s->abi == A64OsAbi()) DiscardResident(s, slot);
+#endif
         break;
       }
     }
@@ -1450,7 +1555,8 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
   if (fd != -1) VfsClose(fd);
   if (set) s->forkadvised = true;
   // a decoded copy of code that was just zeroed must not run again
-  if (code) InvalidateSystem(s, false, true);
+  if (!(set | clear) && s->abi == A64OsAbi()) InvalidateSystem(s, true, code);
+  else if (code) InvalidateSystem(s, false, true);
   if (rc == -1) return -1;
   return hole ? enomem() : 0;
 }
@@ -1483,6 +1589,9 @@ void ApplyForkAdvice(struct Machine *m) {
       if ((pt & PAGE_V) && (pt & PAGE_WIPE) && !(pt & PAGE_RSRV)) {
         if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
           ClearPage((u8 *)(uintptr_t)(pt & PAGE_TA));
+#ifdef BLINK_A64
+          if (s->abi == A64OsAbi()) DiscardResident(s, slot);
+#endif
         } else if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
                    (PAGE_HOST | PAGE_MAP)) {
           ClearPage(ToHost(v));  // linear mode
@@ -1568,6 +1677,7 @@ static u8 *MakeLeafPte(struct System *s, i64 virt) {
 }
 
 struct FileRun {
+  u64 device, inode;
   char *path;
   i64 virt, size, offset;
 };
@@ -1576,7 +1686,11 @@ static void FlushFileRun(struct System *s, struct FileRun *fr) {
   struct FileMap *fm;
   if (!fr->path) return;
   fm = AddFileMap(s, fr->virt, fr->size, fr->path, fr->offset);
-  if (fm && s->dis && s->onfilemap) s->onfilemap(s, fm);
+  if (fm) {
+    fm->device = fr->device;
+    fm->inode = fr->inode;
+    if (s->dis && s->onfilemap) s->onfilemap(s, fm);
+  }
   free(fr->path);
   fr->path = 0;
 }
@@ -1602,6 +1716,9 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
                            PAGE_WIPE)) |
                         PAGE_RSRV | PAGE_V
                   : 0;
+#ifdef BLINK_A64
+      if (keep && s->abi == A64OsAbi()) left |= PAGE_COLD;
+#endif
       if (pt & PAGE_LOCKS) {
         WaitForPageToNotBeLocked(s, v, src);
       } else if (CasPte(src, pt, left)) {
@@ -1612,10 +1729,13 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
       if ((fm = GetFileMap(s, v)) && fm->offset != -1) {
         off = fm->offset + (v - fm->virt);
         if (fr.path && fr.virt + fr.size == d && fr.offset + fr.size == off &&
+            fr.device == fm->device && fr.inode == fm->inode &&
             !strcmp(fr.path, fm->path)) {
           fr.size += 4096;
         } else {
           FlushFileRun(s, &fr);
+          fr.device = fm->device;
+          fr.inode = fm->inode;
           fr.path = strdup(fm->path);
           fr.virt = d;
           fr.size = 4096;
@@ -1632,11 +1752,17 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
       if (!IsJitDisabled(&s->jit)) ResetJitPage(&s->jit, v);
 #endif
     }
+#ifdef BLINK_A64
+    if (keep && s->abi == A64OsAbi()) AccountVma(s, left, 1);
+#endif
     StorePte(MakeLeafPte(s, d), pt & ~PAGE_LOCKS);
   }
   FlushFileRun(s, &fr);
   if (keep) {
     s->vss += size / 4096;
+#ifdef BLINK_A64
+    if (s->vss > s->vm_peak) s->vm_peak = s->vss;
+#endif
     s->memstat.reserved += size / 4096;
   }
   InvalidateSystem(s, true, code);
@@ -1809,6 +1935,12 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
               goto MemoryDisappeared;
             }
           }
+#ifdef BLINK_A64
+          if (s->abi == A64OsAbi()) {
+            AccountVma(s, pt, -1);
+            AccountVma(s, pt2, 1);
+          }
+#endif
           // check for exec -> non-exec
           if (!(pt & PAGE_XD) && (pt2 & PAGE_XD) && !(pt & PAGE_RSRV)) {
             executable_code_was_made_non_executable = true;

@@ -500,6 +500,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     // a vfork child shares its parent's memory on Linux, so the advice
     // about what a child inherits applies only to a real fork
     if (!(flags & CLONE_VM_LINUX)) ApplyForkAdvice(m);
+#ifdef BLINK_A64
+    m->system->vm_peak = m->system->vss;
+#endif
     m->system->abi->after_fork(m);
     if ((flags & (CLONE_CHILD_SETTID_LINUX | CLONE_CHILD_CLEARTID_LINUX)) &&
         !(ctid & (sizeof(i32) - 1)) &&
@@ -2888,12 +2891,18 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   int oflags;
   struct Fd *fd;
   struct Iovs iv;
+#ifdef BLINK_A64
+  struct GuestProc *proc = 0;
+#endif
   ssize_t (*readv_impl)(int, const struct iovec *, int);
   if (size > NUMERIC_MAX(size_t)) return eoverflow();
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
     unassert(readv_impl = fd->cb->readv);
+#ifdef BLINK_A64
+    if ((proc = fd->proc)) ++proc->refs;
+#endif
     oflags = fd->oflags;
   } else {
     readv_impl = 0;
@@ -2902,6 +2911,9 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   UNLOCK(&m->system->fds.lock);
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
+#ifdef BLINK_A64
+  if (proc) return ReadGuestProc(m, proc, addr, size, -1, false);
+#endif
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
@@ -2975,6 +2987,14 @@ static i64 SysPread(struct Machine *m, i32 fildes, i64 addr, u64 size,
   struct Iovs iv;
   if (size > NUMERIC_MAX(size_t)) return eoverflow();
   if (CheckFdAccess(m, fildes, false, EBADF) == -1) return -1;
+#ifdef BLINK_A64
+  LOCK(&m->system->fds.lock);
+  struct Fd *fd = GetFd(&m->system->fds, fildes);
+  struct GuestProc *proc = fd ? fd->proc : 0;
+  if (proc) ++proc->refs;
+  UNLOCK(&m->system->fds.lock);
+  if (proc) return ReadGuestProc(m, proc, addr, size, (i64)offset < 0 ? -2 : (i64)offset, false);
+#endif
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
@@ -3013,6 +3033,9 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   int oflags;
   struct Fd *fd;
   struct Iovs iv;
+#ifdef BLINK_A64
+  struct GuestProc *proc = 0;
+#endif
   ssize_t (*readv_impl)(int, const struct iovec *, int);
   if (flags) {
     LOGF("%s flags not supported yet: %#" PRIx32, "preadv2", flags);
@@ -3023,6 +3046,9 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
     unassert(readv_impl = fd->cb->readv);
+#ifdef BLINK_A64
+    if ((proc = fd->proc)) ++proc->refs;
+#endif
     oflags = fd->oflags;
   } else {
     readv_impl = 0;
@@ -3031,6 +3057,9 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   UNLOCK(&m->system->fds.lock);
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
+#ifdef BLINK_A64
+  if (proc) return ReadGuestProc(m, proc, iovaddr, iovlen, offset, true);
+#endif
   if (iovlen) {
     InitIovs(&iv);
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
@@ -3287,6 +3316,18 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
   struct Fd *fd;
   if (offset > NUMERIC_MAX(off_t)) return eoverflow();
   if (offset < -NUMERIC_MAX(off_t) - 1) return eoverflow();
+#ifdef BLINK_A64
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, fildes)) && fd->proc) {
+    if (whence == SEEK_CUR_LINUX && offset <= INT64_MAX - fd->proc->pos)
+      offset += fd->proc->pos;
+    else if (whence != SEEK_SET_LINUX) offset = -1;
+    if (offset >= 0) fd->proc->pos = offset;
+    UNLOCK(&m->system->fds.lock);
+    return offset < 0 ? einval() : offset;
+  }
+  UNLOCK(&m->system->fds.lock);
+#endif
   if (!(fd = GetAndLockFd(m, fildes))) return -1;
   if (!fd->dirstream) {
     rc = VfsSeek(fd->fildes, offset, XlatWhence(whence));

@@ -92,6 +92,12 @@
 #define PAGE_TA    0x0000fffffffff000  // bits used for host, or real address
 #define PAGE_NOFORK 0x0001000000000000  // madvise(MADV_DONTFORK): absent in a fork child
 #define PAGE_WIPE   0x0002000000000000  // madvise(MADV_WIPEONFORK): zero in a fork child
+// Software MMU leaf metadata for arm64 procfs. PAGE_FILE alone also
+// describes named anonymous mappings such as the initial stack.
+#define PAGE_COLD  0x0004000000000000  // no resident guest page
+#define PAGE_DISK  0x0008000000000000  // file-backed VMA
+#define PAGE_COW   0x0000000000000008  // private file page written
+#define PAGE_STACK 0x0000000000000010  // main stack
 #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
 #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually
 #define PAGE_FILE  0x0040000000000000  // page has tracking bit in s->filemap
@@ -174,6 +180,7 @@ struct PageLocks {
 };
 
 struct FileMap {
+  u64 device, inode;
   i64 virt;         // start address of map
   i64 size;         // bytes originally mapped
   u64 pages;        // population count of present
@@ -325,6 +332,8 @@ struct System {
   size_t auxv_size;
   u64 sigreturn_pc;
   pthread_mutex_t arm_lock;
+  long vm_data, vm_stack, vm_exec, vm_peak;  // mmap_lock, in guest pages
+  _Atomic(long) resident[3];  // anonymous, file, shared anonymous
 #endif
   struct XedMachineMode mode;
   bool dlab;
@@ -578,6 +587,15 @@ u64 AllocatePageTable(struct System *);
 u64 AllocateAnonymousPage(struct System *);
 void FreeAnonymousPage(struct System *, u8 *);
 u64 FindPageTableEntry(struct Machine *, u64);
+#ifdef BLINK_A64
+u64 FindGuestPage(struct Machine *, u64, u64, u64);
+static inline int ResidentKind(u64 pt) {
+  if (pt & PAGE_DISK) return (pt & PAGE_COW) ? 0 : 1;
+  return pt & PAGE_MUG ? 2 : 0;
+}
+struct Buffer;
+void GuestSmaps(struct System *, struct Buffer *);
+#endif
 bool CheckMemoryInvariants(struct System *) nosideeffect dontdiscard;
 i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);
 char *FormatPml4t(struct Machine *);

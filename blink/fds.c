@@ -66,6 +66,9 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
       // firebox#7KG: a duplicate is the same kind of descriptor (an epoll
       // instance, a signalfd), not a plain host descriptor
       fd2->cb = fd->cb;
+#ifdef BLINK_A64
+      if ((fd2->proc = fd->proc)) ++fd2->proc->refs;
+#endif
       if (fd->cb->dup) fd->cb->dup(fd->fildes, fildes);
       fd2->path = fd->path ? strdup(fd->path) : 0;
       fd2->socktype = fd->socktype;
@@ -113,9 +116,21 @@ int CountFds(struct Fds *fds) {
   return n;
 }
 
+#ifdef BLINK_A64
+void DropGuestProc(struct GuestProc *proc) {
+  if (proc && !--proc->refs) {
+    free(proc->record.p);
+    free(proc);
+  }
+}
+#endif
+
 void FreeFd(struct Fd *fd) {
   if (fd) {
     unassert(!pthread_mutex_destroy(&fd->lock));
+#ifdef BLINK_A64
+    DropGuestProc(fd->proc);
+#endif
     free(fd->path);
     free(fd);
   }

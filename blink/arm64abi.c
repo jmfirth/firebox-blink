@@ -434,7 +434,10 @@ static void Service(struct Machine *m) {
 // signal handling and blocking services, including a fork checkpoint.
 static bool Refill(struct Machine *m, A64Stop *stop) {
   u64 va = stop->address & -4096ull;
-  u64 pte = va < 0x800000000000ull ? FindPageTableEntry(m, va) : 0;
+  u64 mask = stop->access == A64_EXEC ? PAGE_XD :
+             stop->access == A64_WRITE ? PAGE_RW : PAGE_U;
+  u64 pte = va < 0x800000000000ull
+                ? FindGuestPage(m, va, mask, mask & ~PAGE_XD) : 0;
   unsigned prot = (pte & PAGE_U ? A64_READ : 0) |
                   (pte & PAGE_RW ? A64_WRITE : 0) |
                   (pte & PAGE_XD ? 0 : A64_EXEC);
@@ -444,6 +447,9 @@ static bool Refill(struct Machine *m, A64Stop *stop) {
   }
   u8 *page = GetPageAddress(m->system, pte, false);
   if (!page) return false;
+  // Bind reads alone until the first write charges a zero or COW page.
+  if ((pte & PAGE_COLD) || (pte & (PAGE_DISK | PAGE_MUG | PAGE_COW)) == PAGE_DISK)
+    prot &= ~A64_WRITE;
   a64_bind_page(va, page, stop->access == A64_EXEC ? A64_EXEC
                                                    : prot & (A64_READ | A64_WRITE));
   return true;
