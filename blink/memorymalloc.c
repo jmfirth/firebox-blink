@@ -53,6 +53,7 @@
 struct Allocator {
   pthread_mutex_t_ lock;
   struct HostPage *pages GUARDED_BY(lock);
+  struct HostPage *dirty GUARDED_BY(lock);
 } g_allocator = {
     PTHREAD_MUTEX_INITIALIZER_,
 };
@@ -86,14 +87,23 @@ void UnlockHostPages(void) {
   UNLOCK(&g_allocator.lock);
 }
 
-void FreeAnonymousPage(struct System *s, u8 *page) {
+// Keep retired guest bytes out of allocator metadata. In particular a
+// fork child doing exec should not have to dirty every private page it
+// inherited just to recycle the address space.
+static void RecyclePage(u8 *page, bool dirty) {
   struct HostPage *h;
   unassert((h = NewHostPage()));
   LOCK(&g_allocator.lock);
   h->page = page;
-  h->next = g_allocator.pages;
-  g_allocator.pages = h;
+  struct HostPage **list = dirty ? &g_allocator.dirty : &g_allocator.pages;
+  h->next = *list;
+  *list = h;
   UNLOCK(&g_allocator.lock);
+}
+
+// Unused fault allocations and empty tables already contain zeros.
+void FreeAnonymousPage(struct System *s, u8 *page) {
+  RecyclePage(page, false);
 }
 
 static size_t GetBigSize(size_t n) {
@@ -551,11 +561,16 @@ u64 AllocateAnonymousPage(struct System *s) {
   uintptr_t real;
   struct HostPage *h;
   LOCK(&g_allocator.lock);
-  if ((h = g_allocator.pages)) {
-    g_allocator.pages = h->next;
+  bool dirty = !g_allocator.pages;
+  struct HostPage **list = dirty ? &g_allocator.dirty : &g_allocator.pages;
+  if ((h = *list)) {
+    *list = h->next;
     UNLOCK(&g_allocator.lock);
     page = h->page;
     FreeHostPage(h);
+    // The pop grants exclusive ownership. Clear before returning to any
+    // caller, including page tables and partial file reads at EOF.
+    if (dirty) ClearPage(page);
     goto Finished;
   } else {
     UNLOCK(&g_allocator.lock);
@@ -770,8 +785,8 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
   if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
     unassert(~entry & PAGE_RSRV);
     s->memstat.committed -= 1;
-    ClearPage((page = (u8 *)(uintptr_t)(entry & PAGE_TA)));
-    FreeAnonymousPage(s, page);
+    page = (u8 *)(uintptr_t)(entry & PAGE_TA);
+    RecyclePage(page, true);
     --*rss_delta;
     return false;
   } else if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
