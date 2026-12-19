@@ -301,6 +301,7 @@ static u8 *GetVectorAddress(P, size_t n) {
   } else {
     v = ComputeAddress(A);
     SetReadAddr(m, v, n);
+    if (n == 16 && (v & 15)) HaltMachine(m, kMachineAlignmentFault);
     if ((v & (n - 1)) || !(p = LookupAddress(m, v))) {
       ThrowSegmentationFault(m, v);
     }

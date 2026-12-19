@@ -732,6 +732,22 @@ static int xed_decode_instruction_length(struct XedDecodedInst *x) {
   if ((e = xed_vex_scanner(x, &imm_width, &vexvalid))) return e;
 #endif
   if (!vexvalid && (e = xed_opcode_scanner(x, &imm_width))) return e;
+  // The VEX decoder also handles scalar BMI2. Reject the vector encodings
+  // of AES and PCLMUL here, before they can reach their legacy SSE handlers.
+  switch (Mopcode(x->op.rde)) {
+    case 0x2db:  // aesimc
+    case 0x2dc:  // aesenc
+    case 0x2dd:  // aesenclast
+    case 0x2de:  // aesdec
+    case 0x2df:  // aesdeclast
+    case 0x344:  // pclmulqdq
+    case 0x3df:  // aeskeygenassist
+      if (vexvalid || !Osz(x->op.rde) || Rep(x->op.rde) ||
+          (x->op.rde & 020000000000)) {  // LOCK, even without HAVE_THREADS
+        return XED_ERROR_GENERAL_ERROR;
+      }
+      break;
+  }
   if ((e = xed_modrm_scanner(x, &disp_width, &has_sib))) return e;
   if (has_sib && (e = xed_sib_scanner(x, &disp_width))) return e;
   if ((e = xed_disp_scanner(x, disp_width))) return e;

@@ -45,6 +45,7 @@
 #define kMachineSimdException        -9
 #define kMachineExitTrap             -10
 #define kMachineFatalSystemSignal    -11
+#define kMachineAlignmentFault      -12
 
 #define CR0_PE 0x01        // protected mode enabled
 #define CR0_MP 0x02        // monitor coprocessor
@@ -783,6 +784,12 @@ void OpRet(P);
 void OpRetf(P);
 void OpRetIw(P);
 void OpSsePclmulqdq(P);
+void OpAesimc(P);
+void OpAesenc(P);
+void OpAesenclast(P);
+void OpAesdec(P);
+void OpAesdeclast(P);
+void OpAeskeygenassist(P);
 void OpXaddEbGb(P);
 void OpXaddEvqpGvqp(P);
 void OpXchgGbEb(P);

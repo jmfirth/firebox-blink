@@ -90,11 +90,11 @@ void OpCpuid(P) {
       break;
     case 1:
       cx |= 1 << 0;    // sse3
-      cx |= 1 << 1;    // pclmulqdq
+      cx |= 1 << 1;    // pclmulqdq (clmul.c)
       cx |= 1 << 9;    // ssse3
       cx |= 1 << 23;   // popcnt
       cx |= 1 << 30;   // rdrnd
-      cx |= 0 << 25;   // aes
+      cx |= 1 << 25;   // aes (all six legacy instructions in aes.c, #JZY)
       cx |= 1 << 13;   // cmpxchg16b
       cx |= 1u << 31;  // hypervisor
       dx |= 1 << 4;    // tsc

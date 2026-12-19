@@ -2705,6 +2705,7 @@ static bool OnHalt(int interrupt) {
       return false;
     case kMachineEscape:
       return true;
+    case kMachineAlignmentFault:
     case kMachineSegmentationFault:
       OnSegmentationFault();
       return true;

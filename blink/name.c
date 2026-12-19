@@ -552,7 +552,13 @@ const char *DescribeMopcode(int code) {
     XLAT(0x22a, "OpMovntdqaVdqMdq");
     XLAT(0x240, "OpSsePmulld");
     XLAT(0x30f, "OpSsePalignr");
+    XLAT(0x2db, "OpAesimc");
+    XLAT(0x2dc, "OpAesenc");
+    XLAT(0x2dd, "OpAesenclast");
+    XLAT(0x2de, "OpAesdec");
+    XLAT(0x2df, "OpAesdeclast");
     XLAT(0x344, "OpSsePclmulqdq");
+    XLAT(0x3df, "OpAeskeygenassist");
     default:
       return "UNKNOWN";
   }

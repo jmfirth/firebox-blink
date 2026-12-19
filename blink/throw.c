@@ -86,6 +86,11 @@ void HaltMachine(struct Machine *m, int code) {
       m->faultaddr = m->ip;
       DeliverSignalToUser(m, SIGILL_LINUX, ILL_PRVOPC_LINUX);
       break;
+    case kMachineAlignmentFault:
+      RestoreIp(m);
+      m->faultaddr = 0;
+      DeliverSignalToUser(m, SIGSEGV_LINUX, SI_KERNEL_LINUX);
+      break;
     case kMachineSegmentationFault:
       RestoreIp(m);
       DeliverSignalToUser(m, SIGSEGV_LINUX,

@@ -2142,7 +2142,13 @@ nexgen32e_f GetOp(long op) {
       XLAT(0x2f6, Op2f6);
       XLAT(0x2f7, OpShx);
       XLAT(0x30f, OpSsePalignr);
+      XLAT(0x2db, OpAesimc);
+      XLAT(0x2dc, OpAesenc);
+      XLAT(0x2dd, OpAesenclast);
+      XLAT(0x2de, OpAesdec);
+      XLAT(0x2df, OpAesdeclast);
       XLAT(0x344, OpSsePclmulqdq);
+      XLAT(0x3df, OpAeskeygenassist);
       XLAT(0x3f0, OpRorx);
       /* firebox#HS7: SSE4.1 and SSE4.2 (upstream blink 525d1d9, 9bd4e4e) */
       XLAT(0x210, OpSsePblendvb);
