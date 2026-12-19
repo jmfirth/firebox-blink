@@ -311,6 +311,10 @@ struct OpCache {
   u64 icache[512][kInstructionBytes / 8];
 };
 
+struct OsAction {
+  u64 handler, flags, restorer, mask;
+};
+
 struct System {
   struct XedMachineMode mode;
   bool dlab;
@@ -352,7 +356,7 @@ struct System {
   struct Elf elf;
   struct FbxThunks thunks;  /* Firebox Phase-1 libc thunk routing (see thunks.h) */
   sigset_t exec_sigmask;
-  struct sigaction_linux hands[64];
+  struct OsAction hands[64];
   u64 blinksigs;  // signals blink itself handles
   struct rlimit_linux rlim[RLIM_NLIMITS_LINUX];
   u64 dflcaught;    // SIG_DFL signals the host hands to Blink (sig_lock)
@@ -372,6 +376,7 @@ struct System {
   void (*onromwriteattempt)(struct Machine *, u8 *);
   int (*exec)(char *, char *, char **, char **);
   void (*redraw)(bool);
+  const struct OsAbi *abi;
 };
 
 // Default segment selector values in non-metal mode, per Linux 5.9
@@ -533,7 +538,6 @@ extern const nexgen32e_f kSax[3];
 
 struct System *NewSystem(struct XedMachineMode);
 void FreeSystem(struct System *);
-void SignalActor(struct Machine *);
 void SetMachineMode(struct Machine *, struct XedMachineMode);
 struct Machine *NewMachine(struct System *, struct Machine *);
 i64 AreAllPagesUnlocked(struct System *) nosideeffect;

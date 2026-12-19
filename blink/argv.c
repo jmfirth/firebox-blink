@@ -21,6 +21,7 @@
 #include <unistd.h>
 
 #include "blink/assert.h"
+#include "blink/osmemory.h"
 #include "blink/endian.h"
 #include "blink/flag.h"
 #include "blink/linux.h"
@@ -44,9 +45,9 @@ static size_t GetArgListLen(char **p) {
 }
 
 static i64 PushBuffer(struct Machine *m, void *s, size_t n) {
-  i64 sp = Get64(m->sp) - n;
-  Put64(m->sp, sp);
-  unassert(!CopyToUser(m, sp, s, n));
+  i64 sp = m->system->abi->stack(m) - n;
+  m->system->abi->set_stack(m, sp);
+  unassert(!OsStore(m, sp, s, n));
   return sp;
 }
 
@@ -70,10 +71,11 @@ void LoadArgv(struct Machine *m, char *execfn, char *prog, char **args,
               char **vars, u8 rng[16]) {
   u8 *bytes;
   struct Elf *elf;
-  i64 sp, dx, *p, *bloc;
+  i64 sp, progaddr, *p, *bloc;
   size_t i, narg, nenv, naux, nall;
   elf = &m->system->elf;
-  naux = 10;
+  size_t extra = m->system->abi->auxv(m, NULL);
+  naux = 10 + extra;
   if (elf->at_entry) {
     naux += 4;
     if (elf->at_base != -1) {
@@ -85,7 +87,7 @@ void LoadArgv(struct Machine *m, char *execfn, char *prog, char **args,
   nall = 1 + narg + 1 + nenv + 1 + naux * 2;
   bloc = (i64 *)malloc(sizeof(i64) * nall);
   p = bloc + nall;
-  dx = PushString(m, prog);
+  progaddr = PushString(m, prog);
   PUSH_AUXV(0, 0);
   PUSH_AUXV(AT_UID_LINUX, getuid());
   PUSH_AUXV(AT_EUID_LINUX, geteuid());
@@ -105,40 +107,24 @@ void LoadArgv(struct Machine *m, char *execfn, char *prog, char **args,
       PUSH_AUXV(AT_BASE_LINUX, elf->at_base);
     }
   }
+  if (extra) {
+    p -= extra * 2;
+    naux -= m->system->abi->auxv(m, p);
+  }
   unassert(!naux);
   for (*--p = 0, i = nenv; i--;) *--p = PushString(m, vars[i]);
   for (*--p = 0, i = narg; i--;) *--p = PushString(m, args[i]);
   *--p = narg;
-  sp = Read64(m->sp);
+  sp = m->system->abi->stack(m);
   while ((sp - nall * sizeof(i64)) & (STACKALIGN - 1)) --sp;
   sp -= nall * sizeof(i64);
-  Write64(m->sp, sp);
-  /* FIREBOX-535: Linux entry ABI requires %rdx=0 for static binaries
-   * (kernel zeros it; ld.so sets it to rtld_fini only for dynamic).
-   * Cosmopolitan libc instead reads __program_executable_name from %rdx
-   * (Justine's `f96cdbe` 2024-01: "Pass __program_executable_name to
-   * cosmo libc"). Blink unconditionally storing dx=&prog_string broke
-   * EVERY glibc-static binary's atexit chain: glibc's _start saves rdx
-   * to r9, __libc_start_main treats r9 as rtld_fini, and the non-NULL
-   * pointer is registered via __cxa_atexit -> on exit, the mangled
-   * function pointer demangles to the argv[0] string address, and
-   * `call *%rax` faults on the `das` byte of the path. Repro:
-   * `echo 'int main(){return 0;}' > t.c && gcc -static -o t t.c &&
-   *  firebox run rust -- bash -c '/t; echo $?'` -> EXIT=139.
-   * Gate on iscosmo so the Cosmo extension keeps working for APE
-   * binaries (MZqFpD/jartsr) while plain ELFs (glibc/musl static) get
-   * the Linux-correct ABI. See work/tasks/535-*. */
-  if (m->system->iscosmo) {
-    Write64(m->dx, dx);
-  } else {
-    Write64(m->dx, 0);
-  }
-  Write64(m->di, 0); /* or ape detects freebsd */
+  m->system->abi->set_stack(m, sp);
+  m->system->abi->entry(m, progaddr);
   bytes = (u8 *)malloc(nall * 8);
   for (i = 0; i < nall; ++i) {
     Write64(bytes + i * 8, bloc[i]);
   }
-  unassert(!CopyToUser(m, sp, bytes, nall * 8));
+  unassert(!OsStore(m, sp, bytes, nall * 8));
   free(bytes);
   free(bloc);
 }

@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/iovs.h"
+#include "blink/osmemory.h"
 
 #include <limits.h>
 #include <stdlib.h>
@@ -91,20 +92,10 @@ int AppendIovsReal(struct Machine *m, struct Iovs *ib, i64 addr, u64 size,
                    int prot) {
   void *real;
   unsigned got;
-  u64 have, mask, need;
+  u64 have;
   if (size > NUMERIC_MAX(ssize_t)) return einval();
-  need = 0;
-  mask = 0;
-  if (prot & PROT_READ) {
-    mask |= PAGE_U;
-    need |= PAGE_U;
-  }
-  if (prot & PROT_WRITE) {
-    mask |= PAGE_RW;
-    need |= PAGE_RW;
-  }
   while (size && ib->i < GetIovMax()) {
-    if (!(real = LookupAddress2(m, addr, mask, need))) return efault();
+    if (!(real = m->system->abi->memory->pin(m, addr, prot))) return efault();
     have = 4096 - (addr & 4095);
     got = MIN(size, have);
     if (AppendIovs(ib, real, got) == -1) return -1;
@@ -121,7 +112,7 @@ int AppendIovsGuest(struct Machine *m, struct Iovs *iv, i64 iovaddr, int iovlen,
   const struct iovec_linux *guestiovs;
   if (iovlen > IOV_MAX_LINUX) return einval();
   iovsize = iovlen * sizeof(struct iovec_linux);
-  if ((guestiovs = (const struct iovec_linux *)SchlepR(m, iovaddr, iovsize))) {
+  if ((guestiovs = (const struct iovec_linux *)OsRead(m, iovaddr, iovsize))) {
     for (rc = i = 0; i < iovlen && iv->i < GetIovMax(); ++i) {
       if (AppendIovsReal(m, iv, Read64(guestiovs[i].base),
                          Read64(guestiovs[i].len), prot) == -1) {

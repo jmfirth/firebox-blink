@@ -44,7 +44,7 @@ void DeliverSignalToUser(struct Machine *m, int sig, int code) {
     TerminateSignal(m, sig, code);
   }
   LOCK(&m->system->sig_lock);
-  switch (Read64(m->system->hands[sig - 1].handler)) {
+  switch (m->system->hands[sig - 1].handler) {
     case SIG_IGN_LINUX:
     case SIG_DFL_LINUX:
       UNLOCK(&m->system->sig_lock);

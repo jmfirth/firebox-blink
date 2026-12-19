@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/syscall.h"
+#include "blink/osmemory.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -79,7 +80,6 @@
 #include "blink/strace.h"
 #include "blink/swap.h"
 #include "blink/thread.h"
-#include "blink/threadedcode.h"
 #include "blink/timespec.h"
 #include "blink/util.h"
 #include "blink/vfs.h"
@@ -117,22 +117,22 @@
 #endif
 
 #define SYSARGS0
-#define SYSARGS1 , di
-#define SYSARGS2 , di, si
-#define SYSARGS3 , di, si, dx
-#define SYSARGS4 , di, si, dx, r0
-#define SYSARGS5 , di, si, dx, r0, r8
-#define SYSARGS6 , di, si, dx, r0, r8, r9
+#define SYSARGS1 , args[0]
+#define SYSARGS2 , args[0], args[1]
+#define SYSARGS3 , args[0], args[1], args[2]
+#define SYSARGS4 , args[0], args[1], args[2], args[3]
+#define SYSARGS5 , args[0], args[1], args[2], args[3], args[4]
+#define SYSARGS6 , args[0], args[1], args[2], args[3], args[4], args[5]
 
-#define SYSCALL(arity, ordinal, name, func, signature)            \
-  case ordinal:                                                   \
-    if (STRACE && FLAG_strace >= (signature)[0]) {                \
-      Strace(m, name, true, &(signature)[1] SYSARGS##arity);      \
-    }                                                             \
-    ax = func(m SYSARGS##arity);                                  \
-    if (STRACE && FLAG_strace) {                                  \
-      Strace(m, name, false, &(signature)[1], ax SYSARGS##arity); \
-    }                                                             \
+#define SYSCALL(arity, name, func, signature)                          \
+  case kOs_##name:                                                    \
+    if (STRACE && FLAG_strace >= (signature)[0]) {                    \
+      Strace(m, #name, true, &(signature)[1] SYSARGS##arity);          \
+    }                                                                 \
+    result = func(m SYSARGS##arity);                                  \
+    if (STRACE && FLAG_strace) {                                      \
+      Strace(m, #name, false, &(signature)[1], result SYSARGS##arity); \
+    }                                                                 \
     break
 
 char *g_blink_path;
@@ -222,17 +222,6 @@ const char *GetDirFildesPath(struct System *s, int fildes) {
   return 0;
 }
 
-void SignalActor(struct Machine *m) {
-  for (;;) {
-    STATISTIC(++interps);
-    JitlessDispatch(DISPATCH_NOTHING);
-    if (atomic_load_explicit(&m->attention, memory_order_acquire)) {
-      if (m->restored) break;
-      CheckForSignals(m);
-    }
-  }
-}
-
 bool DeliverSignalRecursively(struct Machine *m, int sig) {
   bool issigsuspend;
   sigset_t unblock, oldmask;
@@ -262,7 +251,7 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
   unassert(!pthread_sigmask(SIG_SETMASK, &unblock, &oldmask));
   m->restored = false;
   m->insyscall = false;
-  SignalActor(m);
+  m->system->abi->run_handler(m);
   m->insyscall = true;
   m->restored = false;
   unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
@@ -287,7 +276,7 @@ bool CheckInterrupt(struct Machine *m, bool restartable) {
   // SIGKILLed while holding a guest page lock, and the exiting thread then
   // died on that lock in FreeSystem: exit status 139 instead of the guest's.
   if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
-    Put64(m->ax, -EINTR_LINUX);
+    m->system->abi->result(m, -EINTR_LINUX);
     errno = EINTR;
     m->interrupted = true;
     return true;
@@ -296,7 +285,7 @@ bool CheckInterrupt(struct Machine *m, bool restartable) {
   // an actual i/o call just received EINTR from the kernel
 HandleSomeMoreInterrupts:
   // determine if there's any signals pending for our guest
-  Put64(m->ax, -EINTR_LINUX);
+  m->system->abi->result(m, -EINTR_LINUX);
   if ((sig = ConsumeSignal(m, &delivered, &restart))) {
     TerminateSignal(m, sig, 0);
   }
@@ -373,7 +362,7 @@ static void ClearChildTid(struct Machine *m) {
   _Atomic(int) *ctid;
   if (m->ctid) {
     THR_LOGF("ClearChildTid(%#" PRIx64 ")", m->ctid);
-    if ((ctid = (_Atomic(int) *)LookupAddress(m, m->ctid))) {
+    if ((ctid = (_Atomic(int) *)OsWord(m, m->ctid))) {
       atomic_store_explicit(ctid, 0, memory_order_seq_cst);
     } else {
       THR_LOGF("invalid clear child tid address %#" PRIx64, m->ctid);
@@ -491,7 +480,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
   if (!pid) {
     newpid = getpid();
     if (stack) {
-      Put64(m->sp, stack);
+      m->system->abi->set_stack(m, stack);
     }
 #ifndef HAVE_PTHREAD_PROCESS_SHARED
     InitBus();
@@ -505,22 +494,10 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     // a vfork child shares its parent's memory on Linux, so the advice
     // about what a child inherits applies only to a real fork
     if (!(flags & CLONE_VM_LINUX)) ApplyForkAdvice(m);
-    /* firebox#FSZ: this Machine's Tier-2 translations are funcrefs in the
-     * PARENT instance's `fbx_t2_table`.  A fork child is a new instance: under
-     * a static link wasmer regrows the table and firebox refills it with
-     * bailout stubs (#7MX), but under a dynamic link (Route C) the linker
-     * rebuilds the child from scratch and the table comes back EMPTY, so an
-     * inherited index traps out of bounds.  Drop the map; hot blocks simply
-     * re-escalate in the child against its own table. */
-    FbxT2StateFree(m);
-#ifdef __CYGWIN__
-    // Cygwin doesn't seem to properly set the PROT_EXEC
-    // protection for JIT blocks after forking.
-    FixJitProtection(&m->system->jit);
-#endif
+    m->system->abi->after_fork(m);
     if ((flags & (CLONE_CHILD_SETTID_LINUX | CLONE_CHILD_CLEARTID_LINUX)) &&
         !(ctid & (sizeof(i32) - 1)) &&
-        (ctid_ptr = (_Atomic(i32) *)LookupAddress(m, ctid))) {
+        (ctid_ptr = (_Atomic(i32) *)OsWord(m, ctid))) {
       if (flags & CLONE_CHILD_SETTID_LINUX) {
         atomic_store_explicit(ctid_ptr, Little32(newpid), memory_order_release);
       }
@@ -552,7 +529,8 @@ static void *OnSpawn(void *arg) {
   } else if (rc == kMachineFatalSystemSignal) {
     HandleFatalSystemSignal(m, &g_siginfo);
   }
-  Blink(m);
+  m->system->abi->run_thread(m);
+  return NULL;
 }
 
 #ifdef HAVE_THREADS
@@ -595,12 +573,12 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
   }
   if (((flags & CLONE_PARENT_SETTID_LINUX) &&
        ((ptid & (sizeof(int) - 1)) ||
-        !IsValidMemory(m, ptid, 4, PROT_READ | PROT_WRITE) ||
-        !(ptid_ptr = (_Atomic(int) *)LookupAddress(m, ptid)))) ||
+        !OsValid(m, ptid, 4, PROT_READ | PROT_WRITE) ||
+        !(ptid_ptr = (_Atomic(int) *)OsWord(m, ptid)))) ||
       ((flags & CLONE_CHILD_SETTID_LINUX) &&
        ((ctid & (sizeof(int) - 1)) ||
-        !IsValidMemory(m, ctid, 4, PROT_READ | PROT_WRITE) ||
-        !(ctid_ptr = (_Atomic(int) *)LookupAddress(m, ctid))))) {
+        !OsValid(m, ctid, 4, PROT_READ | PROT_WRITE) ||
+        !(ctid_ptr = (_Atomic(int) *)OsWord(m, ctid))))) {
     LOGF("bad clone() ptid / ctid pointers: %#" PRIx64, flags);
     return efault();
   }
@@ -613,7 +591,7 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
   unassert(!pthread_sigmask(SIG_SETMASK, &ss, &oldss));
   tid = m2->tid;
   if (flags & CLONE_SETTLS_LINUX) {
-    m2->fs.base = tls;
+    m->system->abi->set_tls(m2, tls);
   }
   if (flags & CLONE_CHILD_CLEARTID_LINUX) {
     m2->ctid = ctid;
@@ -621,8 +599,8 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
   if (flags & CLONE_CHILD_SETTID_LINUX) {
     atomic_store_explicit(ctid_ptr, Little32(tid), memory_order_release);
   }
-  Put64(m2->ax, 0);
-  Put64(m2->sp, stack);
+  m->system->abi->result(m2, 0);
+  m->system->abi->set_stack(m2, stack);
   m2->spawn_sigmask = oldss;
   unassert(!pthread_attr_init(&attr));
   unassert(!pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED));
@@ -650,6 +628,7 @@ static bool IsForkOrVfork(u64 flags) {
 
 static int SysClone(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
                     u64 tls, u64 func) {
+  m->system->abi->clone_args(&ctid, &tls);
   if (IsForkOrVfork(flags)) {
 #ifdef HAVE_FORK
     return Fork(m, flags, stack, ctid);
@@ -695,10 +674,10 @@ static void PutFutexLocked(struct Futex *f) {
 }
 
 static int LoadTimespec(struct Machine *m, i64 addr, struct timespec *ts,
-                        u64 mask, u64 need) {
+                        int prot) {
   const struct timespec_linux *gt;
-  if ((gt = (const struct timespec_linux *)Schlep(m, addr, sizeof(*gt), mask,
-                                                  need))) {
+  if ((gt = (const struct timespec_linux *)m->system->abi->memory->view(
+           m, addr, sizeof(*gt), prot))) {
     ts->tv_sec = Read64(gt->sec);
     ts->tv_nsec = Read64(gt->nsec);
     if (0 <= ts->tv_sec && (0 <= ts->tv_nsec && ts->tv_nsec < 1000000000)) {
@@ -712,11 +691,11 @@ static int LoadTimespec(struct Machine *m, i64 addr, struct timespec *ts,
 }
 
 static int LoadTimespecR(struct Machine *m, i64 addr, struct timespec *ts) {
-  return LoadTimespec(m, addr, ts, PAGE_U, PAGE_U);
+  return LoadTimespec(m, addr, ts, PROT_READ);
 }
 
 static int LoadTimespecRW(struct Machine *m, i64 addr, struct timespec *ts) {
-  return LoadTimespec(m, addr, ts, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW);
+  return LoadTimespec(m, addr, ts, PROT_READ | PROT_WRITE);
 }
 
 static int SysFutexWait(struct Machine *m,  //
@@ -734,7 +713,7 @@ static int SysFutexWait(struct Machine *m,  //
   struct timespec now, tick, timeout, deadline;
   now = tick = GetTime();
   if (timeout_addr) {
-    if (!(gtimeout = (const struct timespec_linux *)SchlepR(
+    if (!(gtimeout = (const struct timespec_linux *)OsRead(
               m, timeout_addr, sizeof(*gtimeout)))) {
       return -1;
     }
@@ -766,7 +745,7 @@ static int SysFutexWait(struct Machine *m,  //
   } else {
     deadline = GetMaxTime();
   }
-  if (!(mem = LookupAddress(m, uaddr))) return -1;
+  if (!(mem = OsWord(m, uaddr))) return -1;
   LOCK(&g_bus->futexes.lock);
   if (Load32(mem) != expect) {
     UNLOCK(&g_bus->futexes.lock);
@@ -817,7 +796,7 @@ static int SysFutexWait(struct Machine *m,  //
     if (w->woken) {
       rc = 0;
     } else if (!w->requeued && !(op & FUTEX_PRIVATE_FLAG_LINUX) &&
-               (!(mem = LookupAddress(m, uaddr)) || Load32(mem) != expect)) {
+               (!(mem = OsWord(m, uaddr)) || Load32(mem) != expect)) {
       // A shared wait also ends when the word changes, which covers a waker
       // Blink cannot see (another process mapping the word elsewhere). A
       // private wait has no such waker and ends only on a wake, as on Linux,
@@ -863,7 +842,7 @@ static int SysFutexRequeue(struct Machine *m, i64 uaddr, int nwake, int nmove,
   struct FutexWaiter *w;
   if (nwake < 0 || nmove < 0) return einval();
   if (uaddr2 & 3) return einval();
-  if (cmp && !(mem = LookupAddress(m, uaddr))) return -1;
+  if (cmp && !(mem = OsWord(m, uaddr))) return -1;
   LOCK(&g_bus->futexes.lock);
   if (cmp && Load32(mem) != val3) {
     UNLOCK(&g_bus->futexes.lock);
@@ -942,7 +921,7 @@ static int SysFutexWakeOp(struct Machine *m, i64 uaddr, int nwake, int nwake2,
   if (encoded & 0x80000000u) {  // FUTEX_OP_OPARG_SHIFT
     oparg = (int)(1u << (oparg & 31));
   }
-  if (!(mem = LookupAddress2(m, uaddr2, PAGE_U | PAGE_RW, PAGE_U | PAGE_RW))) {
+  if (!(mem = m->system->abi->memory->pin(m, uaddr2, PROT_READ | PROT_WRITE))) {
     return -1;
   }
   if (op > 4) return enosys();
@@ -1068,7 +1047,7 @@ static void UnlockRobustFutex(struct Machine *m, u64 futex_addr,
     LOGF("robust futex isn't aligned");
     return;
   }
-  if (!(futex = (_Atomic(u32) *)SchlepR(m, futex_addr, 4))) {
+  if (!(futex = (_Atomic(u32) *)OsRead(m, futex_addr, 4))) {
     LOGF("encountered efault in robust futex list");
     return;
   }
@@ -1111,7 +1090,7 @@ void UnlockRobustFutexes(struct Machine *m) {
   m->robust_list = 0;
   pending = 0;
   do {
-    if (!(data = (struct robust_list_linux *)SchlepR(m, item, sizeof(*data)))) {
+    if (!(data = (struct robust_list_linux *)OsRead(m, item, sizeof(*data)))) {
       LOGF("encountered efault in robust futex list");
       break;
     }
@@ -1134,7 +1113,7 @@ void UnlockRobustFutexes(struct Machine *m) {
   } while (item != list);
   if (!pending) return;
   if (!(data =
-            (struct robust_list_linux *)SchlepR(m, pending, sizeof(*data)))) {
+            (struct robust_list_linux *)OsRead(m, pending, sizeof(*data)))) {
     LOGF("encountered efault in robust futex list");
     return;
   }
@@ -1149,9 +1128,9 @@ static i32 ReturnRobustList(struct Machine *m, i64 head_ptr_addr,
                             i64 len_ptr_addr) {
   u8 buf[8];
   Write64(buf, m->robust_list);
-  CopyToUserWrite(m, head_ptr_addr, buf, sizeof(buf));
+  OsCopyOut(m, head_ptr_addr, buf, sizeof(buf));
   Write64(buf, sizeof(struct robust_list_linux));
-  CopyToUserWrite(m, len_ptr_addr, buf, sizeof(buf));
+  OsCopyOut(m, len_ptr_addr, buf, sizeof(buf));
   return 0;
 }
 
@@ -1181,7 +1160,7 @@ static i32 SysGetRobustList(struct Machine *m, int pid, i64 head_ptr_addr,
 
 static i32 SysSetRobustList(struct Machine *m, i64 head_addr, u64 len) {
   if (len != sizeof(struct robust_list_linux)) return einval();
-  if (!IsValidMemory(m, head_addr, len, PROT_READ | PROT_WRITE)) return -1;
+  if (!OsValid(m, head_addr, len, PROT_READ | PROT_WRITE)) return -1;
   m->robust_list = head_addr;
   return 0;
 }
@@ -1204,7 +1183,7 @@ static int SysSchedSetaffinity(struct Machine *m,  //
   GetCpuCount();  // call for effect
   n = MIN(cpusetsize, CPU_SETSIZE / 8) * 8;
   if (!(mask = (u8 *)AddToFreeList(m, malloc(n / 8)))) return -1;
-  if (CopyFromUserRead(m, mask, maskaddr, n / 8) == -1) return -1;
+  if (OsCopyIn(m, mask, maskaddr, n / 8) == -1) return -1;
   CPU_ZERO(&sysmask);
   for (i = 0; i < n; ++i) {
     if (mask[i / 8] & (1 << (i % 8))) {
@@ -1239,7 +1218,7 @@ static int SysSchedGetaffinity(struct Machine *m,  //
         mask[i / 8] |= 1 << (i % 8);
       }
     }
-    if (CopyToUserWrite(m, maskaddr, mask, n / 8) == -1) rc = -1;
+    if (OsCopyOut(m, maskaddr, mask, n / 8) == -1) rc = -1;
   }
   return rc;
 #else
@@ -1253,28 +1232,9 @@ static int SysSchedGetaffinity(struct Machine *m,  //
   for (i = 0; i < count; ++i) {
     mask[i / 8] |= 1 << (i % 8);
   }
-  if (CopyToUserWrite(m, maskaddr, mask, rc) == -1) rc = -1;
+  if (OsCopyOut(m, maskaddr, mask, rc) == -1) rc = -1;
   return rc;
 #endif
-}
-
-static int SysPrctlGetTsc(struct Machine *m, i64 arg2) {
-  u8 word[4];
-  Write32(word, m->traprdtsc ? PR_TSC_SIGSEGV_LINUX : PR_TSC_ENABLE_LINUX);
-  return CopyToUserWrite(m, arg2, word, sizeof(word));
-}
-
-static int SysPrctlSetTsc(struct Machine *m, i64 arg2) {
-  switch (arg2) {
-    case PR_TSC_ENABLE_LINUX:
-      m->traprdtsc = false;
-      return 0;
-    case PR_TSC_SIGSEGV_LINUX:
-      m->traprdtsc = true;
-      return 0;
-    default:
-      return einval();
-  }
 }
 
 // PR_SET_NAME reads at most 15 bytes, stopping at a NUL, as Linux's
@@ -1283,7 +1243,7 @@ static int SysPrctlSetName(struct Machine *m, i64 addr) {
   int i;
   char comm[16] = {0};
   for (i = 0; i < 15; ++i) {
-    if (CopyFromUserRead(m, comm + i, addr + i, 1) == -1) return -1;
+    if (OsCopyIn(m, comm + i, addr + i, 1) == -1) return -1;
     if (!comm[i]) break;
   }
   memcpy(m->comm, comm, sizeof(comm));
@@ -1303,11 +1263,11 @@ static int SysPrctlHost(struct Machine *m, int op, i64 arg2, i64 arg3,
       return prctl(PR_SET_PDEATHSIG_LINUX, arg2 ? sig : 0, 0, 0, 0);
     case PR_GET_PDEATHSIG_LINUX:
     case PR_GET_CHILD_SUBREAPER_LINUX:
-      if (!IsValidMemory(m, arg2, sizeof(word), PROT_WRITE)) return efault();
+      if (!OsValid(m, arg2, sizeof(word), PROT_WRITE)) return efault();
       if (prctl(op, &sig, 0, 0, 0) == -1) return -1;
       if (op == PR_GET_PDEATHSIG_LINUX && sig) sig = UnXlatSignal(sig);
       Write32(word, sig);
-      return CopyToUserWrite(m, arg2, word, sizeof(word));
+      return OsCopyOut(m, arg2, word, sizeof(word));
     default:  // no_new_privs, dumpable, child_subreaper: the host checks the
               // arguments as Linux does
       return prctl(op, (unsigned long)arg2, (unsigned long)arg3,
@@ -1327,7 +1287,7 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
     case PR_SET_NAME_LINUX:
       return SysPrctlSetName(m, arg2);
     case PR_GET_NAME_LINUX:
-      return CopyToUserWrite(m, arg2, m->comm, sizeof(m->comm));
+      return OsCopyOut(m, arg2, m->comm, sizeof(m->comm));
     // firebox#DBN: the parent-death signal, no_new_privs, the dumpable flag
     // and child-subreaper belong to the process the host runs, which an exec
     // may hand to another instance, so Blink keeps no copy and asks the
@@ -1342,10 +1302,6 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
     case PR_SET_NO_NEW_PRIVS_LINUX:
     case PR_GET_NO_NEW_PRIVS_LINUX:
       return SysPrctlHost(m, op, arg2, arg3, arg4, arg5);
-    case PR_GET_TSC_LINUX:
-      return SysPrctlGetTsc(m, arg2);
-    case PR_SET_TSC_LINUX:
-      return SysPrctlSetTsc(m, arg2);
 #ifdef PR_CAPBSET_DROP
     case PR_CAPBSET_DROP_LINUX:
       return prctl(PR_CAPBSET_DROP, arg2, arg3, arg4, arg5);
@@ -1360,8 +1316,7 @@ static int SysPrctl(struct Machine *m, int op, i64 arg2, i64 arg3, i64 arg4,
       return einval();
     default:
     DefaultCase:
-      LOGF("unsupported %s op %#x", "prctl", op);
-      return einval();
+      return m->system->abi->cpu_prctl(m, op, arg2);
   }
 }
 
@@ -1400,36 +1355,6 @@ static int SysUnshare(struct Machine *m, u64 flags) {
   }
   if (flags & ns) return eperm();
   return 0;
-}
-
-static int SysArchPrctl(struct Machine *m, int op, i64 addr) {
-#ifndef DISABLE_NONPOSIX
-  u8 buf[8];
-#endif
-  switch (op) {
-    case ARCH_SET_FS_LINUX:
-      m->fs.base = addr;
-      return 0;
-#ifndef DISABLE_NONPOSIX
-    case ARCH_SET_GS_LINUX:
-      m->gs.base = addr;
-      return 0;
-    case ARCH_GET_FS_LINUX:
-      Write64(buf, m->fs.base);
-      return CopyToUserWrite(m, addr, buf, 8);
-    case ARCH_GET_GS_LINUX:
-      Write64(buf, m->gs.base);
-      return CopyToUserWrite(m, addr, buf, 8);
-    case ARCH_GET_CPUID_LINUX:
-      return !m->trapcpuid;
-    case ARCH_SET_CPUID_LINUX:
-      m->trapcpuid = !addr;
-      return 0;
-#endif
-    default:
-      LOGF("unsupported %s op %#x", "arch_prctl", op);
-      return einval();
-  }
 }
 
 static u64 Prot2Page(int prot) {
@@ -1712,8 +1637,6 @@ static i64 SysMmap(struct Machine *m, i64 virt, u64 size, int prot, int flags,
 // mode (the guest page is a host page at a fixed address). MREMAP_DONTUNMAP
 // of a file or shared mapping is EINVAL, as on Linux before 5.13.
 
-#define kTaskSize 0x7ffffffff000  // x86-64 TASK_SIZE_MAX
-
 static i64 MremapNewAddress(struct System *s, i64 hint, i64 size) {
   i64 virt, newautomap;
   if (hint && IsValidAddrSize(hint, size) && IsFullyUnmapped(s, hint, size)) {
@@ -1773,11 +1696,11 @@ static i64 MremapImpl(struct Machine *m, i64 addr, u64 old_size, u64 new_size,
   old_size = ROUNDUP(old_size, 4096);  // a size within a page of 2^64 is 0
   new_size = ROUNDUP(new_size, 4096);
   if (!new_size) return einval();
-  if (new_size > kTaskSize) return einval();
+  if (new_size > s->abi->task_size) return einval();
   dontunmap = !!(flags & MREMAP_DONTUNMAP_LINUX);
   newaddr = !!(flags & (MREMAP_FIXED_LINUX | MREMAP_DONTUNMAP_LINUX));
   if (newaddr) {
-    if ((u64)new_addr > kTaskSize - new_size) return einval();
+    if ((u64)new_addr > s->abi->task_size - new_size) return einval();
     if (new_addr & 4095) return einval();
     if (!(flags & MREMAP_MAYMOVE_LINUX)) return einval();
     if (dontunmap && old_size != new_size) return einval();
@@ -1786,12 +1709,12 @@ static i64 MremapImpl(struct Machine *m, i64 addr, u64 old_size, u64 new_size,
       return einval();
     }
   }
-  if ((u64)addr >= kTaskSize) return efault();
+  if ((u64)addr >= s->abi->task_size) return efault();
   // remap_move(): a same-size MREMAP_FIXED move may span several mappings
   // and the holes between them, as long as the range starts mapped
   if ((flags & MREMAP_FIXED_LINUX) && old_size == new_size) {
     if ((kind = GetVmaKind(s, addr)) == kVmaNone) return efault();
-    end = MIN((u64)addr + old_size, kTaskSize);
+    end = MIN((u64)addr + old_size, s->abi->task_size);
     for (v = addr; v < end; v = GetVmaEnd(s, v, end)) {
       while (v < end && GetVmaKind(s, v) == kVmaNone) v += 4096;
       if (v < end && MremapCanMove(GetVmaKind(s, v), 1, 1, dontunmap)) {
@@ -1808,7 +1731,8 @@ static i64 MremapImpl(struct Machine *m, i64 addr, u64 old_size, u64 new_size,
     if (!old_size && kind != kVmaShared) return einval();
     // a shrink may cross into other mappings; what stays may not
     limit = MIN(old_size, new_size);
-    if (limit > kTaskSize - addr || GetVmaEnd(s, addr, addr + limit) != addr + limit) {
+    if (limit > s->abi->task_size - addr ||
+        GetVmaEnd(s, addr, addr + limit) != addr + limit) {
       return efault();
     }
     if (new_size > old_size &&
@@ -1852,7 +1776,7 @@ static i64 MremapImpl(struct Machine *m, i64 addr, u64 old_size, u64 new_size,
   // expand_vma(): in place, if [addr, addr + old_size) is the end of its
   // mapping and nothing is mapped after it
   if (GetVmaEnd(s, addr, addr + old_size + 4096) == addr + old_size &&
-      new_size <= kTaskSize - addr &&
+      new_size <= s->abi->task_size - addr &&
       IsFullyUnmapped(s, addr + old_size, new_size - old_size)) {
     if (kind != kVmaAnon && MremapCanMove(kind, old_size, new_size, false)) {
       return -1;
@@ -2073,15 +1997,13 @@ static void FixupSock(int fd, int flags) {
 #endif
 
 static int SysUname(struct Machine *m, i64 utsaddr) {
-  // glibc binaries won't run unless we report blink as a
-  // modern linux kernel on top of genuine intel hardware
   struct utsname_linux uts;
   union {
     char host[sizeof(uts.nodename)];
     char domain[sizeof(uts.domainname)];
   } u;
   memset(&uts, 0, sizeof(uts));
-  strcpy(uts.machine, "x86_64");
+  strcpy(uts.machine, m->system->abi->machine);
   strcpy(uts.sysname, "Linux");
   strcpy(uts.release, LINUX_VERSION "-blink-" BLINK_VERSION);
   strcpy(uts.version, "#" BLINK_COMMITS " " BLINK_UNAME_V " " BUILD_TIMESTAMP);
@@ -2096,7 +2018,7 @@ static int SysUname(struct Machine *m, i64 utsaddr) {
     strcpy(u.domain, "(none)");
   }
   strcpy(uts.domainname, u.domain);
-  return CopyToUser(m, utsaddr, &uts, sizeof(uts));
+  return OsStore(m, utsaddr, &uts, sizeof(uts));
 }
 
 static int SysSocket(struct Machine *m, i32 family, i32 type, i32 protocol) {
@@ -2137,7 +2059,7 @@ static int SysSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
   if ((type = XlatSocketType(type)) == -1) return -1;
   if ((family = XlatSocketFamily(family)) == -1) return -1;
   if ((protocol = XlatSocketProtocol(protocol)) == -1) return -1;
-  if (!IsValidMemory(m, pipefds_addr, sizeof(fds_linux), PROT_WRITE)) return -1;
+  if (!OsValid(m, pipefds_addr, sizeof(fds_linux), PROT_WRITE)) return -1;
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   if (flags) LOCK(&m->system->exec_lock);
   if ((rc = VfsSocketpair(family, type, protocol, fds)) != -1) {
@@ -2159,7 +2081,7 @@ static int SysSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
       UNLOCK(&m->system->fds.lock);
       Write32(fds_linux[0], fds[0]);
       Write32(fds_linux[1], fds[1]);
-      unassert(!CopyToUserWrite(m, pipefds_addr, fds_linux, sizeof(fds_linux)));
+      unassert(!OsCopyOut(m, pipefds_addr, fds_linux, sizeof(fds_linux)));
     }
   }
   if (flags) UNLOCK(&m->system->exec_lock);
@@ -2168,7 +2090,7 @@ static int SysSocketpair(struct Machine *m, i32 family, i32 type, i32 protocol,
 
 static u32 LoadAddrSize(struct Machine *m, i64 asa) {
   const u8 *p;
-  if (asa && (p = (const u8 *)SchlepR(m, asa, 4))) {
+  if (asa && (p = (const u8 *)OsRead(m, asa, 4))) {
     return Read32(p);
   } else {
     return 0;
@@ -2179,13 +2101,13 @@ static int StoreAddrSize(struct Machine *m, i64 asa, socklen_t len) {
   u8 buf[4];
   if (!asa) return 0;
   Write32(buf, len);
-  return CopyToUserWrite(m, asa, buf, sizeof(buf));
+  return OsCopyOut(m, asa, buf, sizeof(buf));
 }
 
 static int LoadSockaddr(struct Machine *m, i64 sockaddr_addr, u32 sockaddr_size,
                         struct sockaddr_storage *out_sockaddr) {
   const struct sockaddr_linux *sockaddr_linux;
-  if ((sockaddr_linux = (const struct sockaddr_linux *)SchlepR(
+  if ((sockaddr_linux = (const struct sockaddr_linux *)OsRead(
            m, sockaddr_addr, sockaddr_size))) {
     return XlatSockaddrToHost(out_sockaddr, sockaddr_linux, sockaddr_size);
   } else {
@@ -2197,7 +2119,7 @@ static int CheckSockaddr(struct Machine *m, i64 sockaddr_addr,
                          i64 sockaddr_size_addr) {
   const u8 *size;
   if (!sockaddr_size_addr) return 0;
-  if (!(size = (const u8 *)SchlepRW(m, sockaddr_size_addr, 4))) return -1;
+  if (!(size = (const u8 *)OsReadWrite(m, sockaddr_size_addr, 4))) return -1;
   if ((i32)Read32(size) < 0) return einval();
   return 0;
 }
@@ -2213,7 +2135,7 @@ static int StoreSockaddr(struct Machine *m, i64 sockaddr_addr,
   avail = LoadAddrSize(m, sockaddr_size_addr);
   if ((got = XlatSockaddrToLinux(&ss, sa, salen)) == -1) return -1;
   if (StoreAddrSize(m, sockaddr_size_addr, got) == -1) return -1;
-  return CopyToUserWrite(m, sockaddr_addr, &ss, MIN(got, avail));
+  return OsCopyOut(m, sockaddr_addr, &ss, MIN(got, avail));
 }
 
 static int SysSocketName(struct Machine *m, i32 fildes, i64 sockaddr_addr,
@@ -2420,7 +2342,7 @@ static i64 HandleSigpipe(struct Machine *m, i64 rc, int flags) {
       !((flags & MSG_NOSIGNAL_LINUX) ||
         (m->sigmask & ((u64)1 << (SIGPIPE_LINUX - 1))))) {
     LOCK(&m->system->sig_lock);
-    switch (Read64(m->system->hands[SIGPIPE_LINUX - 1].handler)) {
+    switch (m->system->hands[SIGPIPE_LINUX - 1].handler) {
       case SIG_IGN_LINUX:
         break;
       case SIG_DFL_LINUX:
@@ -2429,7 +2351,7 @@ static i64 HandleSigpipe(struct Machine *m, i64 rc, int flags) {
         break;
       default:
         m->interrupted = true;
-        Put64(m->ax, -EPIPE_LINUX);
+        m->system->abi->result(m, -EPIPE_LINUX);
         // Linux sends it as the writer itself would (SI_USER, our pid)
         DeliverSignalInfo(m, SIGPIPE_LINUX, SI_USER_LINUX, m->system->pid,
                           getuid(), 0);
@@ -2587,7 +2509,7 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   UNLOCK(&m->system->fds.lock);
   if (!fd) return ebadf();
   if ((flags = XlatSendFlags(flags, socktype)) == -1) return -1;
-  if (!(gm = (const struct msghdr_linux *)SchlepR(m, msgaddr, sizeof(*gm)))) {
+  if (!(gm = (const struct msghdr_linux *)OsRead(m, msgaddr, sizeof(*gm)))) {
     return -1;
   }
   memset(&msg, 0, sizeof(msg));
@@ -2636,7 +2558,7 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   struct sockaddr_storage addr;
   if ((flags = XlatRecvFlags(flags)) == -1) return -1;
   if (GetNoRestart(m, fildes, &norestart) == -1) return -1;
-  if (CopyFromUserRead(m, &gm, msgaddr, sizeof(gm)) == -1) return -1;
+  if (OsCopyIn(m, &gm, msgaddr, sizeof(gm)) == -1) return -1;
   memset(&msg, 0, sizeof(msg));
   iovaddr = Read64(gm.iov);
   iovlen = Read64(gm.iovlen);
@@ -2665,7 +2587,7 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(fildes, &msg, flags));
     if (rc != -1) {
       Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags));
-      unassert(CopyToUserWrite(m, msgaddr, &gm, sizeof(gm)) != -1);
+      unassert(OsCopyOut(m, msgaddr, &gm, sizeof(gm)) != -1);
 #ifndef DISABLE_ANCILLARY
       if (ReceiveAncillary(m, &gm, &msg, flags) == -1) {
         return -1;
@@ -2688,7 +2610,7 @@ static i64 SysSendmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
   i64 rc;
   u8 word[4];
   const struct mmsghdr_linux *msgs;
-  if (!(msgs = (const struct mmsghdr_linux *)SchlepRW(
+  if (!(msgs = (const struct mmsghdr_linux *)OsReadWrite(
             m, msgsaddr, msgcnt * sizeof(*msgs)))) {
     return -1;
   }
@@ -2696,7 +2618,7 @@ static i64 SysSendmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
     if ((rc = SysSendmsg(m, fildes, msgsaddr + i * sizeof(*msgs), flags)) !=
         -1) {
       Write32(word, rc);
-      unassert(CopyToUserWrite(m,
+      unassert(OsCopyOut(m,
                                msgsaddr + i * sizeof(*msgs) +
                                    offsetof(struct mmsghdr_linux, len),
                                word, 4) != -1);
@@ -2720,7 +2642,7 @@ static i64 SysRecvmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
   struct timespec_linux gt;
   const struct mmsghdr_linux *msgs;
   struct timespec ts, now, remain, deadline = {0};
-  if (!(msgs = (const struct mmsghdr_linux *)SchlepRW(
+  if (!(msgs = (const struct mmsghdr_linux *)OsReadWrite(
             m, msgsaddr, msgcnt * sizeof(*msgs)))) {
     return -1;
   }
@@ -2736,7 +2658,7 @@ static i64 SysRecvmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
     if ((rc = SysRecvmsg(m, fildes, msgsaddr + i * sizeof(*msgs), flags2)) !=
         -1) {
       Write32(word, rc);
-      unassert(CopyToUserWrite(m,
+      unassert(OsCopyOut(m,
                                msgsaddr + i * sizeof(*msgs) +
                                    offsetof(struct mmsghdr_linux, len),
                                word, 4) != -1);
@@ -2772,7 +2694,7 @@ static i64 SysRecvmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
     }
     Write64(gt.sec, remain.tv_sec);
     Write64(gt.nsec, remain.tv_nsec);
-    CopyToUserWrite(m, timeoutaddr, &gt, sizeof(gt));
+    OsCopyOut(m, timeoutaddr, &gt, sizeof(gt));
   }
   return i;
 }
@@ -2828,14 +2750,14 @@ static int GetsockoptInt32(struct Machine *m, i32 fd, int level, int optname,
   int rc, val;
   socklen_t optvalsize;
   u32 optvalsize_linux;
-  if (!(psize = (u8 *)SchlepRW(m, optvalsizeaddr, 4))) return -1;
+  if (!(psize = (u8 *)OsReadWrite(m, optvalsizeaddr, 4))) return -1;
   optvalsize_linux = Read32(psize);
-  if (!IsValidMemory(m, optvaladdr, optvalsize_linux, PROT_WRITE)) return -1;
+  if (!OsValid(m, optvaladdr, optvalsize_linux, PROT_WRITE)) return -1;
   optvalsize = sizeof(val);
   if ((rc = VfsGetsockopt(fd, level, optname, &val, &optvalsize)) != -1) {
     if ((val = xlat(val)) == -1) return -1;
     Write32(gval, val);
-    CopyToUserWrite(m, optvaladdr, &gval, MIN(sizeof(gval), optvalsize_linux));
+    OsCopyOut(m, optvaladdr, &gval, MIN(sizeof(gval), optvalsize_linux));
     Write32(psize, sizeof(gval));
   }
   return rc;
@@ -2847,7 +2769,7 @@ static int SetsockoptLinger(struct Machine *m, i32 fildes, i64 optvaladdr,
   const struct linger_linux *gl;
   if (optvalsize < sizeof(*gl)) return einval();
   if (!(gl =
-            (const struct linger_linux *)SchlepR(m, optvaladdr, sizeof(*gl)))) {
+            (const struct linger_linux *)OsRead(m, optvaladdr, sizeof(*gl)))) {
     return -1;
   }
   hl.l_onoff = (i32)Read32(gl->onoff);
@@ -2863,15 +2785,15 @@ static int GetsockoptLinger(struct Machine *m, i32 fd, i64 optvaladdr,
   socklen_t optvalsize;
   u32 optvalsize_linux;
   struct linger_linux gl;
-  if (!(psize = (u8 *)SchlepRW(m, optvalsizeaddr, 4))) return -1;
+  if (!(psize = (u8 *)OsReadWrite(m, optvalsizeaddr, 4))) return -1;
   optvalsize_linux = Read32(psize);
-  if (!IsValidMemory(m, optvaladdr, optvalsize_linux, PROT_WRITE)) return -1;
+  if (!OsValid(m, optvaladdr, optvalsize_linux, PROT_WRITE)) return -1;
   optvalsize = sizeof(hl);
   if ((rc = VfsGetsockopt(fd, SOL_SOCKET, SO_LINGER_, &hl, &optvalsize)) !=
       -1) {
     Write32(gl.onoff, hl.l_onoff);
     Write32(gl.linger, hl.l_linger);
-    CopyToUserWrite(m, optvaladdr, &gl, MIN(sizeof(gl), optvalsize_linux));
+    OsCopyOut(m, optvaladdr, &gl, MIN(sizeof(gl), optvalsize_linux));
     Write32(psize, sizeof(gl));
   }
   return rc;
@@ -2898,7 +2820,7 @@ static int SysSetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   if (optvalsize > 256) return einval();
   if (XlatSocketLevel(level, &syslevel) == -1) return -1;
   if ((sysoptname = XlatSocketOptname(level, optname)) == -1) return -1;
-  if (!(optval = SchlepR(m, optvaladdr, optvalsize))) return -1;
+  if (!(optval = OsRead(m, optvaladdr, optvalsize))) return -1;
   rc = VfsSetsockopt(fildes, syslevel, sysoptname, optval, optvalsize);
   if (rc != -1 &&                      //
       level == SOL_SOCKET_LINUX &&     //
@@ -2940,7 +2862,7 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   }
   if (XlatSocketLevel(level, &syslevel) == -1) return -1;
   if ((sysoptname = XlatSocketOptname(level, optname)) == -1) return -1;
-  if (CopyFromUserRead(m, optvalsize_linux, optvalsizeaddr,
+  if (OsCopyIn(m, optvalsize_linux, optvalsizeaddr,
                        sizeof(optvalsize_linux)) == -1) {
     return -1;
   }
@@ -2949,8 +2871,8 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   if (!(optval = AddToFreeList(m, calloc(1, optvalsize)))) return -1;
   rc = VfsGetsockopt(fildes, syslevel, sysoptname, optval, &optvalsize);
   Write32(optvalsize_linux, optvalsize);
-  CopyToUserWrite(m, optvaladdr, optval, optvalsize);
-  CopyToUserWrite(m, optvalsizeaddr, optvalsize_linux,
+  OsCopyOut(m, optvaladdr, optval, optvalsize);
+  OsCopyOut(m, optvalsizeaddr, optvalsize_linux,
                   sizeof(optvalsize_linux));
   return rc;
 }
@@ -3204,7 +3126,7 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
   size_t chunk, maxchunk = 16384;
   if (CheckFdAccess(m, out_fd, true, EBADF) == -1) return -1;
   if (CheckFdAccess(m, in_fd, false, EBADF) == -1) return -1;
-  if (offsetaddr && !(offsetp = (u8 *)SchlepRW(m, offsetaddr, 8))) return -1;
+  if (offsetaddr && !(offsetp = (u8 *)OsReadWrite(m, offsetaddr, 8))) return -1;
   if (!(buf = (u8 *)AddToFreeList(m, malloc(maxchunk)))) return -1;
   if (offsetp) {
     offset = Read64(offsetp);
@@ -3271,7 +3193,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
   struct dirent_linux rec;
   if (size < sizeof(rec) - sizeof(rec.name)) return einval();
   if ((fd->oflags & O_DIRECTORY) != O_DIRECTORY) return enotdir();
-  if (!IsValidMemory(m, addr, size, PROT_WRITE)) return -1;
+  if (!OsValid(m, addr, size, PROT_WRITE)) return -1;
   if (VfsFstat(fildes, &st) || !st.st_nlink) return enoent();
   if (!fd->dirstream && !(fd->dirstream = VfsOpendir(fd->fildes))) {
     return -1;
@@ -3330,7 +3252,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
     Write16(rec.reclen, reclen);
     Write8(rec.type, type);
     strcpy(rec.name, ent->d_name);
-    CopyToUserWrite(m, addr + i, &rec, reclen);
+    OsCopyOut(m, addr + i, &rec, reclen);
   }
   return i;
 }
@@ -3432,7 +3354,7 @@ const char *GuestExeAlias(struct Machine *m, const char *path) {
 static int SysFaccessat2(struct Machine *m, i32 dirfd, i64 path, i32 mode,
                          i32 flags) {
   const char *s;
-  if (!(s = LoadStr(m, path))) return -1;
+  if (!(s = OsString(m, path))) return -1;
   if (!(flags & AT_SYMLINK_NOFOLLOW_LINUX)) s = GuestExeAlias(m, s);
   return VfsAccess(GetDirFildes(dirfd), s, XlatAccess(mode),
                    XlatFaccessatFlags(flags));
@@ -3445,10 +3367,8 @@ static int SysFaccessat(struct Machine *m, i32 dirfd, i64 path, i32 mode) {
 static int SysFstat(struct Machine *m, i32 fd, i64 staddr) {
   int rc;
   struct stat st;
-  struct stat_linux gst;
   if ((rc = VfsFstat(fd, &st)) != -1) {
-    XlatStatToLinux(&gst, &st);
-    if (CopyToUserWrite(m, staddr, &gst, sizeof(gst)) == -1) rc = -1;
+    if (m->system->abi->put_stat(m, staddr, &st) == -1) rc = -1;
   }
   return rc;
 }
@@ -3482,8 +3402,7 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
   int rc;
   struct stat st;
   const char *path;
-  struct stat_linux gst;
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
 #ifndef DISABLE_NONPOSIX
   if (flags & AT_EMPTY_PATH_LINUX) {
     flags &= ~AT_EMPTY_PATH_LINUX;
@@ -3499,8 +3418,7 @@ static int SysFstatat(struct Machine *m, i32 dirfd, i64 pathaddr, i64 staddr,
   if (!(flags & AT_SYMLINK_NOFOLLOW_LINUX)) path = GuestExeAlias(m, path);
   if ((rc = VfsStat(GetDirFildes(dirfd), path, &st, XlatFstatatFlags(flags))) !=
       -1) {
-    XlatStatToLinux(&gst, &st);
-    if (CopyToUserWrite(m, staddr, &gst, sizeof(gst)) == -1) rc = -1;
+    if (m->system->abi->put_stat(m, staddr, &st) == -1) rc = -1;
   }
   return rc;
 }
@@ -3516,7 +3434,6 @@ static int SysStatx(struct Machine *m, i32 dirfd, i64 pathaddr, i32 flags,
   u64 dev, rdev;
   struct stat st;
   const char *path;
-  struct stat_linux g;
   const int kSyncType = 0x6000;  // AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC
   if (flags & ~(AT_SYMLINK_NOFOLLOW_LINUX | AT_NO_AUTOMOUNT_LINUX |
                 AT_EMPTY_PATH_LINUX | kSyncType)) {
@@ -3524,7 +3441,7 @@ static int SysStatx(struct Machine *m, i32 dirfd, i64 pathaddr, i32 flags,
   }
   if ((flags & kSyncType) == kSyncType) return einval();
   if (mask & 0x80000000u) return einval();  // STATX__RESERVED
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
   if (!*path) {
     if (!(flags & AT_EMPTY_PATH_LINUX)) return enoent();
     if (dirfd == AT_FDCWD_LINUX) {
@@ -3539,34 +3456,33 @@ static int SysStatx(struct Machine *m, i32 dirfd, i64 pathaddr, i32 flags,
       return -1;
     }
   }
-  XlatStatToLinux(&g, &st);
-  dev = Read64(g.dev);
-  rdev = Read64(g.rdev);
+  dev = st.st_dev;
+  rdev = st.st_rdev;
   memset(b, 0, sizeof(b));
   // STATX_BASIC_STATS, with MTIME and CTIME only when asked for, as Linux
   // answers on the filesystems with fine-grained timestamps (tmpfs, ext4,
   // xfs, btrfs); the fields are filled either way
   Write32(b + 0, 0x73f | (mask & 0xc0));
-  Write32(b + 4, Read64(g.blksize));
-  Write32(b + 16, Read64(g.nlink));
-  Write32(b + 20, Read32(g.uid));
-  Write32(b + 24, Read32(g.gid));
-  Write16(b + 28, Read32(g.mode));
-  Write64(b + 32, Read64(g.ino));
-  Write64(b + 40, Read64(g.size));
-  Write64(b + 48, Read64(g.blocks));
-  Write64(b + 64, Read64(g.atim.sec));
-  Write32(b + 72, Read64(g.atim.nsec));
-  Write64(b + 96, Read64(g.ctim.sec));
-  Write32(b + 104, Read64(g.ctim.nsec));
-  Write64(b + 112, Read64(g.mtim.sec));
-  Write32(b + 120, Read64(g.mtim.nsec));
+  Write32(b + 4, st.st_blksize);
+  Write32(b + 16, st.st_nlink);
+  Write32(b + 20, st.st_uid);
+  Write32(b + 24, st.st_gid);
+  Write16(b + 28, st.st_mode);
+  Write64(b + 32, st.st_ino);
+  Write64(b + 40, st.st_size);
+  Write64(b + 48, st.st_blocks);
+  Write64(b + 64, st.st_atim.tv_sec);
+  Write32(b + 72, st.st_atim.tv_nsec);
+  Write64(b + 96, st.st_ctim.tv_sec);
+  Write32(b + 104, st.st_ctim.tv_nsec);
+  Write64(b + 112, st.st_mtim.tv_sec);
+  Write32(b + 120, st.st_mtim.tv_nsec);
   // Linux's huge_encode_dev split, as glibc's major() and minor() read it
   Write32(b + 128, ((rdev >> 8) & 0xfff) | ((rdev >> 32) & ~0xfffu));
   Write32(b + 132, (rdev & 0xff) | ((rdev >> 12) & ~0xffu));
   Write32(b + 136, ((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfffu));
   Write32(b + 140, (dev & 0xff) | ((dev >> 12) & ~0xffu));
-  return CopyToUserWrite(m, bufaddr, b, sizeof(b));
+  return OsCopyOut(m, bufaddr, b, sizeof(b));
 }
 
 static int XlatFchownatFlags(int x) {
@@ -3600,7 +3516,7 @@ static int SysFchown(struct Machine *m, i32 fildes, u32 uid, u32 gid) {
 static int SysFchownat(struct Machine *m, i32 dirfd, i64 pathaddr, u32 uid,
                        u32 gid, i32 flags) {
   const char *path;
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
 #ifndef DISABLE_NONPOSIX
   if (flags & AT_EMPTY_PATH_LINUX) {
     flags &= AT_EMPTY_PATH_LINUX;
@@ -3628,11 +3544,11 @@ static int SysLchown(struct Machine *m, i64 pathaddr, u32 uid, u32 gid) {
 
 #if !defined(DISABLE_OVERLAYS)
 static int SysChroot(struct Machine *m, i64 path) {
-  return SetOverlays(LoadStr(m, path), false);
+  return SetOverlays(OsString(m, path), false);
 }
 #elif !defined(DISABLE_VFS)
 static int SysChroot(struct Machine *m, i64 path) {
-  return VfsChroot(LoadStr(m, path));
+  return VfsChroot(OsString(m, path));
 }
 #endif
 
@@ -3640,7 +3556,7 @@ static int SysChroot(struct Machine *m, i64 path) {
 static int SysMount(struct Machine *m, i64 source, i64 target, i64 fstype,
                     i64 mountflags, i64 data) {
   // No xlat, the VFS system will handle raw Linux options.
-  return VfsMount(LoadStr(m, source), LoadStr(m, target), LoadStr(m, fstype),
+  return VfsMount(OsString(m, source), OsString(m, target), OsString(m, fstype),
                   mountflags, (void *)data);
 }
 #endif
@@ -3738,7 +3654,7 @@ static int SysFdatasync(struct Machine *m, i32 fildes) {
 }
 
 static int SysChdir(struct Machine *m, i64 path) {
-  return VfsChdir(LoadStr(m, path));
+  return VfsChdir(OsString(m, path));
 }
 
 static int SysFchdir(struct Machine *m, i32 fildes) {
@@ -3777,7 +3693,7 @@ static int SysListen(struct Machine *m, i32 fd, i32 backlog) {
 }
 
 static int SysMkdirat(struct Machine *m, i32 dirfd, i64 path, i32 mode) {
-  return VfsMkdir(GetDirFildes(dirfd), LoadStr(m, path), mode);
+  return VfsMkdir(GetDirFildes(dirfd), OsString(m, path), mode);
 }
 
 static int SysMkdir(struct Machine *m, i64 path, i32 mode) {
@@ -3789,7 +3705,7 @@ static int SysFchmod(struct Machine *m, i32 fd, u32 mode) {
 }
 
 static int SysFchmodat(struct Machine *m, i32 dirfd, i64 path, u32 mode) {
-  return VfsChmod(GetDirFildes(dirfd), LoadStr(m, path), mode, 0);
+  return VfsChmod(GetDirFildes(dirfd), OsString(m, path), mode, 0);
 }
 
 static int SysFcntlLock(struct Machine *m, int systemfd, int cmd, i64 arg) {
@@ -3798,7 +3714,7 @@ static int SysFcntlLock(struct Machine *m, int systemfd, int cmd, i64 arg) {
   int syscmd;
   struct flock flock;
   struct flock_linux flock_linux;
-  if (CopyFromUserRead(m, &flock_linux, arg, sizeof(flock_linux))) {
+  if (OsCopyIn(m, &flock_linux, arg, sizeof(flock_linux))) {
     return -1;
   }
   if (cmd == F_SETLK_LINUX) {
@@ -3841,7 +3757,7 @@ static int SysFcntlLock(struct Machine *m, int systemfd, int cmd, i64 arg) {
     Write64(flock_linux.start, flock.l_start);
     Write64(flock_linux.len, flock.l_len);
     Write32(flock_linux.pid, flock.l_pid);
-    CopyToUserWrite(m, arg, &flock_linux, sizeof(flock_linux));
+    OsCopyOut(m, arg, &flock_linux, sizeof(flock_linux));
   }
   return rc;
 }
@@ -3859,7 +3775,7 @@ static int UnxlatFownerType(int type) {
 #ifdef F_SETOWN
 static int SysFcntlSetownEx(struct Machine *m, i32 fildes, i64 addr) {
   const struct f_owner_ex_linux *gowner;
-  if (!(gowner = (const struct f_owner_ex_linux *)SchlepR(m, addr,
+  if (!(gowner = (const struct f_owner_ex_linux *)OsRead(m, addr,
                                                           sizeof(*gowner)))) {
     return -1;
   }
@@ -3911,7 +3827,7 @@ static int SysFcntlSetownEx(struct Machine *m, i32 fildes, i64 addr) {
 static int SysFcntlGetownEx(struct Machine *m, i32 fildes, i64 addr) {
   int rc;
   struct f_owner_ex_linux gowner;
-  if (!IsValidMemory(m, addr, sizeof(gowner), PROT_WRITE)) return -1;
+  if (!OsValid(m, addr, sizeof(gowner), PROT_WRITE)) return -1;
 #ifdef HAVE_F_GETOWN_EX
   int type;
   struct f_owner_ex howner;
@@ -3919,7 +3835,7 @@ static int SysFcntlGetownEx(struct Machine *m, i32 fildes, i64 addr) {
     if ((type = UnxlatFownerType(howner.type)) != -1) {
       Write32(gowner.type, type);
       Write32(gowner.pid, howner.pid);
-      CopyToUserWrite(m, addr, &gowner, sizeof(gowner));
+      OsCopyOut(m, addr, &gowner, sizeof(gowner));
     } else {
       rc = -1;
     }
@@ -3933,7 +3849,7 @@ static int SysFcntlGetownEx(struct Machine *m, i32 fildes, i64 addr) {
       Write32(gowner.type, F_OWNER_PGRP_LINUX);
       Write32(gowner.pid, -rc);
     }
-    CopyToUserWrite(m, addr, &gowner, sizeof(gowner));
+    OsCopyOut(m, addr, &gowner, sizeof(gowner));
   }
 #endif
   return rc;
@@ -4015,16 +3931,16 @@ static ssize_t SysReadlinkat(struct Machine *m, int dirfd, i64 path,
   // ──Quoth the Linux Programmer's Manual § readlink(2). Some libc
   // implementations (e.g. Musl) consider it to be posixly incorrect.
   if (bufsiz <= 0) return einval();
-  if (!(s = LoadStr(m, path))) return -1;
+  if (!(s = OsString(m, path))) return -1;
   if ((exe = GuestExeAlias(m, s)) != s) {  // firebox#J1B
     rc = MIN((i64)strlen(exe), bufsiz);   // truncated, unterminated
-    if (CopyToUserWrite(m, bufaddr, exe, rc) == -1) rc = -1;
+    if (OsCopyOut(m, bufaddr, exe, rc) == -1) rc = -1;
     return rc;
   }
   if (!(buf = (char *)AddToFreeList(m, malloc(bufsiz)))) return -1;
   if ((rc = VfsReadlink(GetDirFildes(dirfd), s, buf, bufsiz)) !=
       -1) {
-    if (CopyToUserWrite(m, bufaddr, buf, rc) == -1) rc = -1;
+    if (OsCopyOut(m, bufaddr, buf, rc) == -1) rc = -1;
   }
   return rc;
 }
@@ -4038,7 +3954,7 @@ static int SysTruncate(struct Machine *m, i64 pathaddr, i64 length) {
   const char *path;
   if (length < 0) return einval();
   if (length > NUMERIC_MAX(off_t)) return eoverflow();
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
   RESTARTABLE(fd = VfsOpen(AT_FDCWD, path, O_RDWR | O_CLOEXEC, 0));
   if (fd == -1) return -1;
   rc = VfsFtruncate(fd, length);
@@ -4048,8 +3964,8 @@ static int SysTruncate(struct Machine *m, i64 pathaddr, i64 length) {
 
 static int SysSymlinkat(struct Machine *m, i64 targetpath, i32 newdirfd,
                         i64 linkpath) {
-  return VfsSymlink(LoadStr(m, targetpath), GetDirFildes(newdirfd),
-                    LoadStr(m, linkpath));
+  return VfsSymlink(OsString(m, targetpath), GetDirFildes(newdirfd),
+                    OsString(m, linkpath));
 }
 
 static int SysSymlink(struct Machine *m, i64 targetpath, i64 linkpath) {
@@ -4071,7 +3987,7 @@ static int SysMknodat(struct Machine *m, i32 dirfd, i64 path, i32 mode,
   _Static_assert(S_IFSOCK == 0140000, "");  // socket
   _Static_assert(S_IFMT == 0170000, "");    // mask of file types above
   if ((mode & S_IFMT) == S_IFIFO) {
-    return VfsMkfifo(GetDirFildes(dirfd), LoadStr(m, path), mode & ~S_IFMT);
+    return VfsMkfifo(GetDirFildes(dirfd), OsString(m, path), mode & ~S_IFMT);
   } else {
     LOGF("mknod mode %#o not supported yet", mode);
     return enosys();
@@ -4122,7 +4038,7 @@ static int SysUnlinkat(struct Machine *m, i32 dirfd, i64 pathaddr, i32 flags) {
   const char *path;
   dirfd = GetDirFildes(dirfd);
   if ((flags = XlatUnlinkatFlags(flags)) == -1) return -1;
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
   rc = VfsUnlink(dirfd, path, flags);
 #ifndef __linux
   // POSIX.1 says unlink(directory) raises EPERM but on Linux
@@ -4157,14 +4073,14 @@ static int SysRenameat2(struct Machine *m, int srcdirfd, i64 srcpath,
     LOGF("%s flags not supported yet: %#" PRIx32, "renameat2", unsupported);
     return einval();
   }
-  if (!(dstpath = LoadStr(m, dstpathaddr))) return -1;
+  if (!(dstpath = OsString(m, dstpathaddr))) return -1;
   // TODO: check for renameat2 in configure script
   if ((flags & RENAME_NOREPLACE_LINUX) &&
       !VfsStat(GetDirFildes(dstdirfd), dstpath, &st, AT_SYMLINK_NOFOLLOW)) {
     errno = EEXIST;
     return -1;
   }
-  return VfsRename(GetDirFildes(srcdirfd), LoadStr(m, srcpath),
+  return VfsRename(GetDirFildes(srcdirfd), OsString(m, srcpath),
                    GetDirFildes(dstdirfd), dstpath);
 }
 
@@ -4206,8 +4122,8 @@ static i32 SysLinkat(struct Machine *m,  //
                      i32 flags) {
   int hostflags;
   if ((hostflags = XlatLinkatFlags(flags)) == -1) return -1;
-  return VfsLink(GetDirFildes(olddirfd), LoadStr(m, oldpath),
-                 GetDirFildes(newdirfd), LoadStr(m, newpath), hostflags);
+  return VfsLink(GetDirFildes(olddirfd), OsString(m, oldpath),
+                 GetDirFildes(newdirfd), OsString(m, newpath), hostflags);
 }
 
 static int SysLink(struct Machine *m, i64 existingpath, i64 newpath) {
@@ -4231,10 +4147,10 @@ static void ResetSignalDispositions(struct System *s) {
   LOCK(&s->sig_lock);
   for (sig = 1; sig <= 64; ++sig) {
     if (!IsBlinkSig(s, sig) &&
-        Read64(s->hands[sig - 1].handler) != SIG_IGN_LINUX &&
-        Read64(s->hands[sig - 1].handler) != SIG_DFL_LINUX &&
+        s->hands[sig - 1].handler != SIG_IGN_LINUX &&
+        s->hands[sig - 1].handler != SIG_DFL_LINUX &&
         (syssig = XlatSignal(sig)) != -1) {
-      Write64(s->hands[sig - 1].handler, SIG_DFL_LINUX);
+      s->hands[sig - 1].handler = SIG_DFL_LINUX;
       SyncHostSignal(s, sig);
     }
   }
@@ -4457,10 +4373,10 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
   struct rusage hrusage;
   struct rusage_linux grusage;
   if ((options = XlatWait(options)) == -1) return -1;
-  if ((opt_out_wstatus_addr && !IsValidMemory(m, opt_out_wstatus_addr,
+  if ((opt_out_wstatus_addr && !OsValid(m, opt_out_wstatus_addr,
                                               sizeof(gwstatusb), PROT_WRITE)) ||
       (opt_out_rusage_addr &&
-       !IsValidMemory(m, opt_out_rusage_addr, sizeof(grusage), PROT_WRITE))) {
+       !OsValid(m, opt_out_rusage_addr, sizeof(grusage), PROT_WRITE))) {
     return -1;
   }
 #ifdef HAVE_WAIT4
@@ -4500,11 +4416,11 @@ static int SysWait4(struct Machine *m, int pid, i64 opt_out_wstatus_addr,
         gwstatus = termsig & 127;
       }
       Write32(gwstatusb, gwstatus);
-      CopyToUserWrite(m, opt_out_wstatus_addr, gwstatusb, sizeof(gwstatusb));
+      OsCopyOut(m, opt_out_wstatus_addr, gwstatusb, sizeof(gwstatusb));
     }
     if (opt_out_rusage_addr) {
       XlatRusageToLinux(&grusage, &hrusage);
-      CopyToUserWrite(m, opt_out_rusage_addr, &grusage, sizeof(grusage));
+      OsCopyOut(m, opt_out_rusage_addr, &grusage, sizeof(grusage));
     }
   }
   return rc;
@@ -4516,7 +4432,7 @@ static int SysGetrusage(struct Machine *m, i32 resource, i64 rusageaddr) {
   struct rusage_linux grusage;
   if ((rc = getrusage(XlatRusage(resource), &hrusage)) != -1) {
     XlatRusageToLinux(&grusage, &hrusage);
-    if (CopyToUserWrite(m, rusageaddr, &grusage, sizeof(grusage)) == -1) {
+    if (OsCopyOut(m, rusageaddr, &grusage, sizeof(grusage)) == -1) {
       rc = -1;
     }
   }
@@ -4557,11 +4473,11 @@ static int SysGetrlimit(struct Machine *m, i32 resource, i64 rlimitaddr) {
   struct rlimit_linux lux;
   if (IsSupportedResourceLimit(resource)) {
     GetResourceLimit_(m, resource, &lux);
-    return CopyToUserWrite(m, rlimitaddr, &lux, sizeof(lux));
+    return OsCopyOut(m, rlimitaddr, &lux, sizeof(lux));
   }
   if ((rc = getrlimit(XlatResource(resource), &rlim)) != -1) {
     XlatRlimitToLinux(&lux, &rlim);
-    if (CopyToUserWrite(m, rlimitaddr, &lux, sizeof(lux)) == -1) rc = -1;
+    if (OsCopyOut(m, rlimitaddr, &lux, sizeof(lux)) == -1) rc = -1;
   }
   return rc;
 }
@@ -4570,7 +4486,7 @@ static int SysSetrlimit(struct Machine *m, i32 resource, i64 rlimitaddr) {
   int sysresource;
   struct rlimit rlim;
   const struct rlimit_linux *lux;
-  if (!(lux = (const struct rlimit_linux *)SchlepR(m, rlimitaddr,
+  if (!(lux = (const struct rlimit_linux *)OsRead(m, rlimitaddr,
                                                    sizeof(*lux)))) {
     return -1;
   }
@@ -4589,10 +4505,10 @@ static int SysPrlimit(struct Machine *m, i32 pid, i32 resource,
   }
 #ifndef TINY
   if ((old_rlimit_addr &&
-       !IsValidMemory(m, old_rlimit_addr, sizeof(struct rlimit_linux),
+       !OsValid(m, old_rlimit_addr, sizeof(struct rlimit_linux),
                       PROT_WRITE)) &&
       (new_rlimit_addr &&
-       !IsValidMemory(m, new_rlimit_addr, sizeof(struct rlimit_linux),
+       !OsValid(m, new_rlimit_addr, sizeof(struct rlimit_linux),
                       PROT_READ))) {
     return -1;
   }
@@ -4607,7 +4523,7 @@ static int SysPrlimit(struct Machine *m, i32 pid, i32 resource,
 static int SysSysinfo(struct Machine *m, i64 siaddr) {
   struct sysinfo_linux si;
   if (sysinfo_linux(&si) == -1) return -1;
-  CopyToUserWrite(m, siaddr, &si, sizeof(si));
+  OsCopyOut(m, siaddr, &si, sizeof(si));
   return 0;
 }
 
@@ -4620,7 +4536,7 @@ static i64 SysGetcwd(struct Machine *m, i64 bufaddr, i64 size) {
     n = strlen(buf) + 1;
     if (size < n) {
       res = erange();
-    } else if (CopyToUserWrite(m, bufaddr, buf, n) != -1) {
+    } else if (OsCopyOut(m, bufaddr, buf, n) != -1) {
       res = n;
     } else {
       res = -1;
@@ -4652,7 +4568,7 @@ static ssize_t SysGetrandom(struct Machine *m, i64 a, size_t n, int f) {
     if (!(p = (char *)AddToFreeList(m, malloc(n)))) return -1;
     RESTARTABLE(rc = GetRandom(p, n, f));
     if (rc != -1) {
-      if (CopyToUserWrite(m, a, p, rc) == -1) {
+      if (OsCopyOut(m, a, p, rc) == -1) {
         rc = -1;
       }
     }
@@ -4707,7 +4623,7 @@ static void CatchBlockedDefaults(struct Machine *m, u64 set) {
   s->dflcaught |= want;
   for (sig = 1; sig <= 64; ++sig) {
     if ((want & ((u64)1 << (sig - 1))) &&
-        Read64(s->hands[sig - 1].handler) == SIG_DFL_LINUX) {
+        s->hands[sig - 1].handler == SIG_DFL_LINUX) {
       SyncHostSignal(s, sig);
     }
   }
@@ -4720,8 +4636,8 @@ void SyncHostSignal(struct System *s, int sig) {
   i64 handler;
   struct sigaction syshand;
   if (IsBlinkSig(s, sig) || (syssig = XlatSignal(sig)) == -1) return;
-  handler = Read64(s->hands[sig - 1].handler);
-  flags = Read64(s->hands[sig - 1].flags);
+  handler = s->hands[sig - 1].handler;
+  flags = s->hands[sig - 1].flags;
   if (handler == SIG_IGN_LINUX) flags &= ~SA_NOCLDWAIT_LINUX;
   memset(&syshand, 0, sizeof(syshand));
   sigfillset(&syshand.sa_mask);
@@ -4749,12 +4665,12 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
   u64 flags = 0;
   i64 handler = 0;
   bool isignored = false;
-  struct sigaction_linux hand;
+  struct OsAction hand;
   u32 supported = SA_SIGINFO_LINUX |    //
                   SA_RESTART_LINUX |    //
                   SA_ONSTACK_LINUX |    //
                   SA_NODEFER_LINUX |    //
-                  SA_RESTORER_LINUX |   //
+                  m->system->abi->action_flags |  //
                   SA_RESETHAND_LINUX |  //
 #ifdef SA_NOCLDWAIT
                   SA_NOCLDWAIT_LINUX |  //
@@ -4763,12 +4679,14 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
   if (sigsetsize != 8) return einval();
   if (!(1 <= sig && sig <= 64)) return einval();
   if (sig == SIGKILL_LINUX || sig == SIGSTOP_LINUX) return einval();
-  if (old && !IsValidMemory(m, old, sizeof(hand), PROT_WRITE)) return -1;
+  if (old && !OsValid(m, old, m->system->abi->action_size, PROT_WRITE)) {
+    return -1;
+  }
   memset(&hand, 0, sizeof(hand));
   if (act) {
-    if (CopyFromUserRead(m, &hand, act, sizeof(hand)) == -1) return -1;
-    flags = Read64(hand.flags);
-    handler = Read64(hand.handler);
+    if (m->system->abi->get_action(m, act, &hand) == -1) return -1;
+    flags = hand.flags;
+    handler = hand.handler;
     if (handler == SIG_IGN_LINUX) {
       flags &= ~SA_NOCLDWAIT_LINUX;
     }
@@ -4784,21 +4702,13 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
         isignored = true;
         break;
       default:
-        if (!(flags & SA_RESTORER_LINUX)) {
-          LOGF("sigaction() flags missing SA_RESTORER");
-          return einval();
-        }
-        if (!IsValidMemory(m, Read64(hand.restorer), 1, PROT_EXEC)) {
-          LOGF("sigaction() SA_RESTORER at %" PRIx64 " isn't executable",
-               Read64(hand.restorer));
-          return -1;
-        }
+        if (m->system->abi->validate_handler(m, &hand) == -1) return -1;
         break;
     }
   }
   LOCK(&m->system->sig_lock);
   if (old) {
-    CopyToUserWrite(m, old, &m->system->hands[sig - 1], sizeof(hand));
+    m->system->abi->put_action(m, old, &m->system->hands[sig - 1]);
   }
   if (act) {
     m->system->hands[sig - 1] = hand;
@@ -4817,7 +4727,7 @@ static int SysGetitimer(struct Machine *m, int which, i64 curvaladdr) {
   struct itimerval_linux git;
   if ((rc = getitimer(UnXlatItimer(which), &it)) != -1) {
     XlatItimervalToLinux(&git, &it);
-    CopyToUserWrite(m, curvaladdr, &git, sizeof(git));
+    OsCopyOut(m, curvaladdr, &git, sizeof(git));
   }
   return rc;
 }
@@ -4828,9 +4738,9 @@ static int SysSetitimer(struct Machine *m, int which, i64 neuaddr,
   struct itimerval_linux gold;
   struct itimerval neu, *neup, old;
   const struct itimerval_linux *git = 0;
-  if ((neuaddr && !(git = (const struct itimerval_linux *)SchlepR(
+  if ((neuaddr && !(git = (const struct itimerval_linux *)OsRead(
                         m, neuaddr, sizeof(*git)))) ||
-      (oldaddr && !IsValidMemory(m, oldaddr, sizeof(gold), PROT_WRITE))) {
+      (oldaddr && !OsValid(m, oldaddr, sizeof(gold), PROT_WRITE))) {
     return -1;
   }
   if (git) {
@@ -4842,7 +4752,7 @@ static int SysSetitimer(struct Machine *m, int which, i64 neuaddr,
   if ((rc = setitimer(UnXlatItimer(which), neup, &old)) != -1) {
     if (oldaddr) {
       XlatItimervalToLinux(&gold, &old);
-      CopyToUserWrite(m, oldaddr, &gold, sizeof(gold));
+      OsCopyOut(m, oldaddr, &gold, sizeof(gold));
     }
   }
   return rc;
@@ -4853,8 +4763,8 @@ static int SysNanosleep(struct Machine *m, i64 req, i64 rem) {
   const struct timespec_linux *gtp;
   struct timespec ts, now, deadline;
   now = GetTime();
-  if ((rem && !IsValidMemory(m, rem, sizeof(gtp), PROT_WRITE)) ||
-      !(gtp = (const struct timespec_linux *)SchlepR(m, req, sizeof(*gtp)))) {
+  if ((rem && !OsValid(m, rem, sizeof(gtp), PROT_WRITE)) ||
+      !(gtp = (const struct timespec_linux *)OsRead(m, req, sizeof(*gtp)))) {
     return -1;
   }
   ts.tv_sec = Read64(gtp->sec);
@@ -4880,7 +4790,7 @@ static int SysNanosleep(struct Machine *m, i64 req, i64 rem) {
           }
           Write64(gt.sec, ts.tv_sec);
           Write64(gt.nsec, ts.tv_nsec);
-          CopyToUserWrite(m, rem, &gt, sizeof(gt));
+          OsCopyOut(m, rem, &gt, sizeof(gt));
         }
         return -1;
       }
@@ -4915,7 +4825,7 @@ static int SysClockNanosleep(struct Machine *m, int clock, int flags,
       break;
   }
   flags &= TIMER_ABSTIME_LINUX;  // Linux ignores the other bits
-  if (CopyFromUserRead(m, &gtimespec, reqaddr, sizeof(gtimespec)) == -1) {
+  if (OsCopyIn(m, &gtimespec, reqaddr, sizeof(gtimespec)) == -1) {
     return -1;
   }
   req.tv_sec = Read64(gtimespec.sec);
@@ -4968,7 +4878,7 @@ TryAgain:
       if (!flags && remaddr) {
         Write64(gtimespec.sec, rem.tv_sec);
         Write64(gtimespec.nsec, rem.tv_nsec);
-        CopyToUserWrite(m, remaddr, &gtimespec, sizeof(gtimespec));
+        OsCopyOut(m, remaddr, &gtimespec, sizeof(gtimespec));
       }
     } else {
       if (!flags) {
@@ -5030,7 +4940,7 @@ static int SigsuspendPolyfill(struct Machine *m, u64 mask) {
 static int SysSigsuspend(struct Machine *m, i64 maskaddr, i64 sigsetsize) {
   u8 word[8];
   if (sigsetsize != 8) return einval();
-  if (CopyFromUserRead(m, word, maskaddr, 8) == -1) return -1;
+  if (OsCopyIn(m, word, maskaddr, 8) == -1) return -1;
 #ifdef __EMSCRIPTEN__
   return SigsuspendPolyfill(m, Read64(word));
 #else
@@ -5065,11 +4975,11 @@ static int TakeWaitedSignal(struct Machine *m, u64 set) {
 static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
                            i64 tsaddr, u64 sigsetsize) {
   u64 set;
-  u8 word[8], si[128];
+  u8 word[8];
   int sig, code, pid, uid, status;
   struct timespec ts, now, wait, deadline;
   if (sigsetsize != 8) return einval();
-  if (CopyFromUserRead(m, word, setaddr, 8) == -1) return -1;
+  if (OsCopyIn(m, word, setaddr, 8) == -1) return -1;
   set = Read64(word) & ~(((u64)1 << (SIGKILL_LINUX - 1)) |
                          ((u64)1 << (SIGSTOP_LINUX - 1)));
   if (tsaddr) {
@@ -5090,13 +5000,8 @@ static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
   }
   GetSignalSender(sig, &code, &pid, &uid, &status);  // taken with the signal
   if (infoaddr) {
-    memset(si, 0, sizeof(si));
-    Write32(si + 0, sig);       // si_signo
-    Write32(si + 8, code);      // si_code
-    Write32(si + 16, pid);      // si_pid
-    Write32(si + 20, uid);      // si_uid
-    Write32(si + 24, status);   // si_status (SIGCHLD)
-    if (CopyToUserWrite(m, infoaddr, si, sizeof(si)) == -1) return -1;
+    if (m->system->abi->put_info(m, infoaddr, sig, code, pid, uid, status) == -1)
+      return -1;
   }
   return sig;
 }
@@ -5108,14 +5013,14 @@ static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
   supported = SS_ONSTACK_LINUX | SS_DISABLE_LINUX | SS_AUTODISARM_LINUX;
   isonstack =
       (~Read32(m->sigaltstack.flags) & SS_DISABLE_LINUX) &&
-      Read64(m->sp) >= Read64(m->sigaltstack.sp) &&
-      Read64(m->sp) <= Read64(m->sigaltstack.sp) + Read64(m->sigaltstack.size);
+      m->system->abi->stack(m) >= Read64(m->sigaltstack.sp) &&
+      m->system->abi->stack(m) <= Read64(m->sigaltstack.sp) + Read64(m->sigaltstack.size);
   if (newaddr) {
     if (isonstack) {
       LOGF("can't change sigaltstack whilst on sigaltstack");
       return eperm();
     }
-    if (!(ss = (const struct sigaltstack_linux *)SchlepR(m, newaddr,
+    if (!(ss = (const struct sigaltstack_linux *)OsRead(m, newaddr,
                                                          sizeof(*ss)))) {
       LOGF("couldn't schlep new sigaltstack: %#" PRIx64, newaddr);
       return -1;
@@ -5130,7 +5035,7 @@ static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
              Read64(ss->size), MINSIGSTKSZ_LINUX);
         return enomem();
       }
-      if (!IsValidMemory(m, Read64(ss->sp), Read64(ss->size),
+      if (!OsValid(m, Read64(ss->sp), Read64(ss->size),
                          PROT_READ | PROT_WRITE)) {
         LOGF("sigaltstack ss_sp=%#" PRIx64 " ss_size=%#" PRIx64
              " didn't exist with read+write permission",
@@ -5146,7 +5051,7 @@ static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
       Write32(m->sigaltstack.flags,
               Read32(m->sigaltstack.flags) | SS_ONSTACK_LINUX);
     }
-    CopyToUserWrite(m, oldaddr, &m->sigaltstack, sizeof(m->sigaltstack));
+    OsCopyOut(m, oldaddr, &m->sigaltstack, sizeof(m->sigaltstack));
   }
   if (ss) {
     memcpy(&m->sigaltstack, ss, sizeof(*ss));
@@ -5168,7 +5073,7 @@ static int SysClockGettime(struct Machine *m, int clock, i64 ts) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
       Write64(gtimespec.nsec, htimespec.tv_nsec);
-      CopyToUserWrite(m, ts, &gtimespec, sizeof(gtimespec));
+      OsCopyOut(m, ts, &gtimespec, sizeof(gtimespec));
     }
   }
   return rc;
@@ -5180,7 +5085,7 @@ static int SysClockSettime(struct Machine *m, int clock, i64 ts) {
   struct timespec ht;
   const struct timespec_linux *gt;
   if (XlatClock(clock, &sysclock) == -1) return -1;
-  if ((gt = (const struct timespec_linux *)SchlepR(m, ts, sizeof(*gt)))) {
+  if ((gt = (const struct timespec_linux *)OsRead(m, ts, sizeof(*gt)))) {
     ht.tv_sec = Read64(gt->sec);
     ht.tv_nsec = Read64(gt->nsec);
   }
@@ -5198,7 +5103,7 @@ static int SysClockGetres(struct Machine *m, int clock, i64 ts) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
       Write64(gtimespec.nsec, htimespec.tv_nsec);
-      CopyToUserWrite(m, ts, &gtimespec, sizeof(gtimespec));
+      OsCopyOut(m, ts, &gtimespec, sizeof(gtimespec));
     }
   }
   return rc;
@@ -5220,7 +5125,7 @@ static int SysGettimeofday(struct Machine *m, i64 tv, i64 tz) {
   if ((rc = gettimeofday(&htimeval, htimezonep)) != -1) {
     Write64(gtimeval.sec, htimeval.tv_sec);
     Write64(gtimeval.usec, htimeval.tv_usec);
-    if (CopyToUserWrite(m, tv, &gtimeval, sizeof(gtimeval)) == -1) {
+    if (OsCopyOut(m, tv, &gtimeval, sizeof(gtimeval)) == -1) {
       return -1;
     }
     // "If tzp is not a null pointer, the behavior is unspecified."
@@ -5229,7 +5134,7 @@ static int SysGettimeofday(struct Machine *m, i64 tv, i64 tz) {
 #ifdef HAVE_STRUCT_TIMEZONE
       Write32(gtimezone.minuteswest, htimezone.tz_minuteswest);
       Write32(gtimezone.dsttime, htimezone.tz_dsttime);
-      if (CopyToUserWrite(m, tz, &gtimezone, sizeof(gtimezone)) == -1) {
+      if (OsCopyOut(m, tz, &gtimezone, sizeof(gtimezone)) == -1) {
         return -1;
       }
 #else
@@ -5246,7 +5151,7 @@ static i64 SysTime(struct Machine *m, i64 addr) {
   if ((secs = time(0)) == (time_t)-1) return -1;
   if (addr) {
     Write64(buf, secs);
-    if (CopyToUserWrite(m, addr, buf, sizeof(buf)) == -1) return -1;
+    if (OsCopyOut(m, addr, buf, sizeof(buf)) == -1) return -1;
   }
   return secs;
 }
@@ -5261,7 +5166,7 @@ static i64 SysTimes(struct Machine *m, i64 bufaddr) {
   Write64(gtms.stime, tms.tms_stime);
   Write64(gtms.cutime, tms.tms_cutime);
   Write64(gtms.cstime, tms.tms_cstime);
-  if (CopyToUserWrite(m, bufaddr, &gtms, sizeof(gtms)) == -1) return -1;
+  if (OsCopyOut(m, bufaddr, &gtms, sizeof(gtms)) == -1) return -1;
   return res;
 }
 
@@ -5340,9 +5245,9 @@ static int SysUtime(struct Machine *m, i64 pathaddr, i64 timesaddr) {
   const char *path;
   struct timespec ts[2];
   const struct utimbuf_linux *t;
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
   if (!timesaddr) return VfsUtime(AT_FDCWD, path, 0, 0);
-  if ((t = (const struct utimbuf_linux *)SchlepR(m, timesaddr, sizeof(*t)))) {
+  if ((t = (const struct utimbuf_linux *)OsRead(m, timesaddr, sizeof(*t)))) {
     ts[0].tv_sec = Read64(t->actime);
     ts[0].tv_nsec = 0;
     ts[1].tv_sec = Read64(t->modtime);
@@ -5357,9 +5262,9 @@ static int SysUtimes(struct Machine *m, i64 pathaddr, i64 tvsaddr) {
   const char *path;
   struct timespec ts[2];
   const struct timeval_linux *tv;
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
   if (!tvsaddr) return VfsUtime(AT_FDCWD, path, 0, 0);
-  if ((tv = (const struct timeval_linux *)SchlepR(
+  if ((tv = (const struct timeval_linux *)OsRead(
            m, tvsaddr, sizeof(struct timeval_linux) * 2))) {
     ConvertUtimeTimevals(ts, tv);
     return VfsUtime(AT_FDCWD, path, ts, 0);
@@ -5373,9 +5278,9 @@ static int SysFutimesat(struct Machine *m, i32 dirfd, i64 pathaddr,
   const char *path;
   struct timespec ts[2];
   const struct timeval_linux *tv;
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
   if (!tvsaddr) return VfsUtime(GetDirFildes(dirfd), path, 0, 0);
-  if ((tv = (const struct timeval_linux *)SchlepR(
+  if ((tv = (const struct timeval_linux *)OsRead(
            m, tvsaddr, sizeof(struct timeval_linux) * 2))) {
     ConvertUtimeTimevals(ts, tv);
     return VfsUtime(GetDirFildes(dirfd), path, ts, 0);
@@ -5391,11 +5296,11 @@ static int SysUtimensat(struct Machine *m, i32 fd, i64 pathaddr, i64 tvsaddr,
   const struct timespec_linux *tv;
   if (!pathaddr) {
     path = 0;
-  } else if (!(path = LoadStr(m, pathaddr))) {
+  } else if (!(path = OsString(m, pathaddr))) {
     return -1;
   }
   if (tvsaddr) {
-    if ((tv = (const struct timespec_linux *)SchlepR(
+    if ((tv = (const struct timespec_linux *)OsRead(
              m, tvsaddr, sizeof(struct timespec_linux) * 2))) {
       ConvertUtimeTimespecs(ts, tv);
       tsp = ts;
@@ -5422,7 +5327,7 @@ static int LoadFdSet(struct Machine *m, int nfds, fd_set *fds, i64 addr) {
   int fd;
   unsigned o;
   const u64 *p;
-  if ((p = (const u64 *)SchlepRW(m, addr, FD_SETSIZE_LINUX / 8))) {
+  if ((p = (const u64 *)OsReadWrite(m, addr, FD_SETSIZE_LINUX / 8))) {
     FD_ZERO(fds);
     for (fd = 0; fd < nfds; fd += 64) {
       w = p[fd >> 6];
@@ -5448,7 +5353,7 @@ static int SaveFdSet(struct Machine *m, int nfds, const fd_set *fds, i64 addr) {
       p[fd >> 3] |= 1 << (fd & 7);
     }
   }
-  return CopyToUserWrite(m, addr, p, FD_SETSIZE_LINUX / 8);
+  return OsCopyOut(m, addr, p, FD_SETSIZE_LINUX / 8);
 }
 
 static i32 Select(struct Machine *m,          //
@@ -5616,7 +5521,7 @@ static i32 SysSelect(struct Machine *m, i32 nfds, i64 readfds_addr,
 #endif
   const struct timeval_linux *timeoutp_linux;
   if (timeout_addr) {
-    if ((timeoutp_linux = (const struct timeval_linux *)SchlepRW(
+    if ((timeoutp_linux = (const struct timeval_linux *)OsReadWrite(
              m, timeout_addr, sizeof(*timeoutp_linux)))) {
       timeout.tv_sec = Read64(timeoutp_linux->sec);
       timeout.tv_nsec = Read64(timeoutp_linux->usec);
@@ -5640,7 +5545,7 @@ static i32 SysSelect(struct Machine *m, i32 nfds, i64 readfds_addr,
   if (timeout_addr) {
     Write64(timeout_linux.sec, timeout.tv_sec);
     Write64(timeout_linux.usec, (timeout.tv_nsec + 999) / 1000);
-    CopyToUserWrite(m, timeout_addr, &timeout_linux, sizeof(timeout_linux));
+    OsCopyOut(m, timeout_addr, &timeout_linux, sizeof(timeout_linux));
   }
 #endif
   return rc;
@@ -5665,11 +5570,11 @@ static i32 SysPselect(struct Machine *m, i32 nfds, i64 readfds_addr,
     memset(&timeout, 0, sizeof(timeout));
   }
   if (pselect6_addr) {
-    if ((ps = (const struct pselect6_linux *)SchlepR(m, pselect6_addr,
+    if ((ps = (const struct pselect6_linux *)OsRead(m, pselect6_addr,
                                                      sizeof(*ps)))) {
       if (Read64(ps->sigmaskaddr)) {
         if (Read64(ps->sigmasksize) == 8) {
-          if ((sm = (const struct sigset_linux *)SchlepR(
+          if ((sm = (const struct sigset_linux *)OsRead(
                    m, Read64(ps->sigmaskaddr), sizeof(*sm)))) {
             sigmask = Read64(sm->sigmask);
             sigmaskp = &sigmask;
@@ -5694,7 +5599,7 @@ static i32 SysPselect(struct Machine *m, i32 nfds, i64 readfds_addr,
   if (timeout_addr) {
     Write64(timeout_linux.sec, timeout.tv_sec);
     Write64(timeout_linux.nsec, timeout.tv_nsec);
-    CopyToUserWrite(m, timeout_addr, &timeout_linux, sizeof(timeout_linux));
+    OsCopyOut(m, timeout_addr, &timeout_linux, sizeof(timeout_linux));
   }
 #endif
   return rc;
@@ -5714,7 +5619,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
       gfdssize <= 0x7ffff000) {
     if ((gfds = (struct pollfd_linux *)AddToFreeList(m, malloc(gfdssize)))) {
       rc = 0;
-      CopyFromUserRead(m, gfds, fdsaddr, gfdssize);
+      OsCopyIn(m, gfds, fdsaddr, gfdssize);
       for (;;) {
         for (i = 0; i < nfds; ++i) {
         TryAgain:
@@ -5778,7 +5683,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
         nanosleep(&wait, 0);
       }
       if (rc != -1) {
-        CopyToUserWrite(m, fdsaddr, gfds, nfds * sizeof(*gfds));
+        OsCopyOut(m, fdsaddr, gfds, nfds * sizeof(*gfds));
       }
     } else {
       rc = enomem();
@@ -5808,7 +5713,7 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
   struct timespec now, timeout, remain, deadline;
   if (sigmaskaddr) {
     if (sigsetsize != 8) return einval();
-    if ((sm = (const struct sigset_linux *)SchlepR(m, sigmaskaddr,
+    if ((sm = (const struct sigset_linux *)OsRead(m, sigmaskaddr,
                                                    sizeof(*sm)))) {
       oldmask = m->sigmask;
       m->sigmask = Read64(sm->sigmask);
@@ -5830,7 +5735,7 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
       }
       Write64(timeout_linux.sec, remain.tv_sec);
       Write64(timeout_linux.nsec, remain.tv_nsec);
-      CopyToUserWrite(m, timeoutaddr, &timeout_linux, sizeof(timeout_linux));
+      OsCopyOut(m, timeoutaddr, &timeout_linux, sizeof(timeout_linux));
     } else {
       rc = Poll(m, fdsaddr, nfds, GetMaxTime());
     }
@@ -5860,7 +5765,7 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
     return einval();
   }
   if (setaddr) {
-    if (!(neu = (const u8 *)SchlepR(m, setaddr, 8))) {
+    if (!(neu = (const u8 *)OsRead(m, setaddr, 8))) {
       return -1;
     }
   } else {
@@ -5869,7 +5774,7 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
   if (oldsetaddr) {
     SIG_LOGF("sigmask read %" PRIx64, m->sigmask);
     Write64(word, m->sigmask);
-    if (CopyToUserWrite(m, oldsetaddr, word, 8) == -1) {
+    if (OsCopyOut(m, oldsetaddr, word, 8) == -1) {
       return -1;
     }
   }
@@ -5891,7 +5796,7 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
     CatchBlockedDefaults(m, m->sigmask);  // firebox#PME
     RouteSharedSignals(m);  // firebox#MQ8: a shared pending one may be ours now
   }
-  Put64(m->ax, 0);
+  m->system->abi->result(m, 0);
   do {
     if ((sig = ConsumeSignal(m, &delivered, 0))) {
       TerminateSignal(m, sig, 0);
@@ -5904,7 +5809,7 @@ static int SysSigpending(struct Machine *m, i64 setaddr) {
   u8 word[8];
   // the thread's own pending signals and the process's (firebox#MQ8)
   Write64(word, m->signals | SharedPendingSignals());
-  return CopyToUserWrite(m, setaddr, word, 8);
+  return OsCopyOut(m, setaddr, word, 8);
 }
 
 static int SendSignalToThread(struct Machine *, int, int, int);
@@ -5992,7 +5897,7 @@ static int SendSignalToThread(struct Machine *m, int tid, int sig, int code) {
       return raise(XlatSignal(sig));
     } else if (~m->sigmask & ((u64)1 << (sig - 1))) {
       LOCK(&m->system->sig_lock);
-      switch (Read64(m->system->hands[sig - 1].handler)) {
+      switch (m->system->hands[sig - 1].handler) {
         case SIG_DFL_LINUX:
           if (!IsSignalIgnoredByDefault(sig)) {
             UNLOCK(&m->system->sig_lock);
@@ -6005,7 +5910,7 @@ static int SendSignalToThread(struct Machine *m, int tid, int sig, int code) {
           rc = 0;
           break;
         default:
-          Put64(m->ax, 0);
+          m->system->abi->result(m, 0);
           m->interrupted = true;
           DeliverPendingSignal(m, sig);
           rc = -1;
@@ -6135,14 +6040,14 @@ static i32 SysGetgroups(struct Machine *m, i32 size, i64 addr) {
     ngroups_max = sysconf(_SC_NGROUPS_MAX);
 #endif
     size = MIN(size, ngroups_max);
-    if (!IsValidMemory(m, addr, (size_t)size * 4, PROT_WRITE)) return -1;
+    if (!OsValid(m, addr, (size_t)size * 4, PROT_WRITE)) return -1;
     if (!(group = (gid_t *)AddToFreeList(m, malloc(size * sizeof(gid_t))))) {
       return -1;
     }
     if ((ngroups = getgroups(size, group)) != -1) {
       for (i = 0; i < ngroups; ++i) {
         Write32(i32buf, group[i]);
-        CopyToUserWrite(m, addr + (size_t)i * 4, i32buf, 4);
+        OsCopyOut(m, addr + (size_t)i * 4, i32buf, 4);
       }
     }
     return ngroups;
@@ -6154,7 +6059,7 @@ static i32 SysSetgroups(struct Machine *m, i32 size, i64 addr) {
   int i;
   gid_t *group;
   const u8 *group_linux;
-  if (!(group_linux = (const u8 *)SchlepR(m, addr, (size_t)size * 4)) ||
+  if (!(group_linux = (const u8 *)OsRead(m, addr, (size_t)size * 4)) ||
       !(group = (gid_t *)AddToFreeList(m, malloc(size * sizeof(gid_t))))) {
     return -1;
   }
@@ -6243,9 +6148,9 @@ static i32 SysGetresuid(struct Machine *m,  //
   u8 *saved = 0;
   u8 *effective = 0;
   uid_t uid, euid, suid;
-  if ((realaddr && !(real = (u8 *)SchlepW(m, realaddr, 4))) ||
-      (savedaddr && !(saved = (u8 *)SchlepW(m, savedaddr, 4))) ||
-      (effectiveaddr && !(effective = (u8 *)SchlepW(m, effectiveaddr, 4)))) {
+  if ((realaddr && !(real = (u8 *)OsWrite(m, realaddr, 4))) ||
+      (savedaddr && !(saved = (u8 *)OsWrite(m, savedaddr, 4))) ||
+      (effectiveaddr && !(effective = (u8 *)OsWrite(m, effectiveaddr, 4)))) {
     return -1;
   }
 #ifdef HAVE_SETRESUID
@@ -6269,9 +6174,9 @@ static i32 SysGetresgid(struct Machine *m,  //
   u8 *saved = 0;
   u8 *effective = 0;
   gid_t gid, egid, sgid;
-  if ((realaddr && !(real = (u8 *)SchlepW(m, realaddr, 4))) ||
-      (savedaddr && !(saved = (u8 *)SchlepW(m, savedaddr, 4))) ||
-      (effectiveaddr && !(effective = (u8 *)SchlepW(m, effectiveaddr, 4)))) {
+  if ((realaddr && !(real = (u8 *)OsWrite(m, realaddr, 4))) ||
+      (savedaddr && !(saved = (u8 *)OsWrite(m, savedaddr, 4))) ||
+      (effectiveaddr && !(effective = (u8 *)OsWrite(m, effectiveaddr, 4)))) {
     return -1;
   }
 #ifdef HAVE_SETRESUID
@@ -6357,7 +6262,7 @@ static int SysSchedGetparam(struct Machine *m, int pid, i64 paramaddr) {
   u8 param[8];
   if (pid < 0 || !paramaddr) return einval();
   Write32(param, 0);
-  CopyToUserWrite(m, paramaddr, param, 8);
+  OsCopyOut(m, paramaddr, param, 8);
   return 0;
 }
 
@@ -6429,18 +6334,18 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd,
   bool had;
   u64 old;
   struct epoll_event epe, *pepe;
-  const struct epoll_event_linux *gepe = 0;
+  const struct OsAbi *abi = m->system->abi;
+  const u8 *gepe = 0;
   switch (op) {
     case EPOLL_CTL_DEL_LINUX:
       pepe = 0;
       break;
     case EPOLL_CTL_ADD_LINUX:
     case EPOLL_CTL_MOD_LINUX:
-      if (!(gepe = (const struct epoll_event_linux *)SchlepR(m, eventaddr,
-                                                             sizeof(*gepe)))) {
+      if (!(gepe = (const u8 *)OsRead(m, eventaddr, abi->event_size))) {
         return -1;
       }
-      epe.events = Read32(gepe->events);
+      epe.events = Read32(gepe);
       // the host carries the descriptor; the guest's data stays here
       memset(&epe.data, 0, sizeof(epe.data));
       epe.data.fd = fd;
@@ -6452,7 +6357,8 @@ static i32 SysEpollCtl(struct Machine *m, i32 epfd, i32 op, i32 fd,
   // firebox#CDX: the data is recorded before the host can report the
   // descriptor to a thread already in epoll_wait, and a DEL leaves it in
   // place for an event harvested just before (see EpollRemember).
-  if (pepe && !EpollRemember(epfd, fd, Read64(gepe->data), &had, &old)) {
+  if (pepe && !EpollRemember(epfd, fd, Read64(gepe + abi->event_data),
+                             &had, &old)) {
     return -1;
   }
   if (epoll_ctl(epfd, op, fd, pepe) == -1) {
@@ -6470,23 +6376,24 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
   sigset_t block, oldmask;
   struct epoll_event *events;
   struct timespec now, waitfor;
-  struct epoll_event_linux *gevents;
+  const struct OsAbi *abi = m->system->abi;
+  u8 *gevents;
   const struct sigset_linux *sigmaskp_guest = 0;
   if (maxevents <= 0) return einval();
   if (sigmaskaddr) {
     if (sigsetsize != 8) return einval();
-    if (!(sigmaskp_guest = (const struct sigset_linux *)SchlepR(
+    if (!(sigmaskp_guest = (const struct sigset_linux *)OsRead(
               m, sigmaskaddr, sizeof(*sigmaskp_guest)))) {
       return -1;
     }
   }
-  if (!IsValidMemory(m, eventsaddr,
-                     maxevents * sizeof(struct epoll_event_linux),
+  if (!OsValid(m, eventsaddr,
+                     maxevents * abi->event_size,
                      PROT_WRITE) ||
       !(events = (struct epoll_event *)AddToFreeList(
             m, calloc(maxevents, sizeof(struct epoll_event)))) ||
-      !(gevents = (struct epoll_event_linux *)AddToFreeList(
-            m, calloc(maxevents, sizeof(struct epoll_event_linux))))) {
+      !(gevents = (u8 *)AddToFreeList(
+            m, calloc(maxevents, abi->event_size)))) {
     return -1;
   }
   unassert(!sigfillset(&block));
@@ -6528,11 +6435,12 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
   unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
   if (rc != -1) {
     for (i = 0; i < rc; ++i) {
-      Write32(gevents[i].events, events[i].events);
-      Write64(gevents[i].data, EpollRecall(epfd, events[i].data.fd));
+      u8 *event = gevents + i * abi->event_size;
+      Write32(event, events[i].events);
+      Write64(event + abi->event_data, EpollRecall(epfd, events[i].data.fd));
     }
-    unassert(!CopyToUserWrite(m, eventsaddr, gevents,
-                              rc * sizeof(struct epoll_event_linux)));
+    unassert(!OsCopyOut(m, eventsaddr, gevents,
+                              rc * abi->event_size));
   }
   return rc;
 }
@@ -6571,18 +6479,21 @@ static int SysEpollWait(struct Machine *m, i32 epfd, i64 eventsaddr,
 
 #endif /* HAVE_EPOLL_PWAIT1 */
 
-void OpSyscall(P) {
+void OsSyscall(struct Machine *m, const struct OsCall *call,
+               const struct OsAbi *abi) {
   size_t mark;
-  u64 ax, di, si, dx, r0, r8, r9;
+  u64 result;
+  const u64 *args = call->args;
+  enum OsService service = abi->decode(call->number);
   unassert(!m->nofault);
-  if (Get64(m->ax) == 0xE4) {
+  if (service == kOs_clock_gettime) {
     // clock_gettime() is
     //   1) called frequently,
     //   2) latency sensitive, and
     //   3) usually implemented as a VDSO.
     // Therefore we exempt it from system call tracing.
-    ax = SysClockGettime(m, Get64(m->di), Get64(m->si));
-    Put64(m->ax, ax != -1 ? ax : -(XlatErrno(errno) & 0xfff));
+    result = SysClockGettime(m, args[0], args[1]);
+    abi->result(m, result != -1 ? result : -(XlatErrno(errno) & 0xfff));
     return;
   }
   STATISTIC(++syscalls);
@@ -6605,270 +6516,263 @@ void OpSyscall(P) {
   }
   // to make system calls simpler and safer, any temporary memory that's
   // allocated will be added to a free list to be collected later. since
-  // OpSyscall() is potentially recursive when SA_RESTART signals happen
+  // OsSyscall() is potentially recursive when SA_RESTART signals happen
   // we need to save the current mark, so we don't collect parent's data
   mark = m->freelist.n;
   m->interrupted = false;
-  ax = Get64(m->ax);
-  di = Get64(m->di);
-  si = Get64(m->si);
-  dx = Get64(m->dx);
-  r0 = Get64(m->r10);
-  r8 = Get64(m->r8);
-  r9 = Get64(m->r9);
-  switch (ax & 0xfff) {
-    SYSCALL(3, 0x000, "read", SysRead, STRACE_READ);
-    SYSCALL(3, 0x001, "write", SysWrite, STRACE_WRITE);
-    SYSCALL(3, 0x002, "open", SysOpen, STRACE_OPEN);
-    SYSCALL(1, 0x003, "close", SysClose, STRACE_CLOSE);
-    SYSCALL(2, 0x004, "stat", SysStat, STRACE_STAT);
-    SYSCALL(2, 0x005, "fstat", SysFstat, STRACE_FSTAT);
-    SYSCALL(2, 0x006, "lstat", SysLstat, STRACE_LSTAT);
-    SYSCALL(3, 0x007, "poll", SysPoll, STRACE_3);
-    SYSCALL(3, 0x008, "lseek", SysLseek, STRACE_LSEEK);
-    SYSCALL(6, 0x009, "mmap", SysMmap, STRACE_MMAP);
-    SYSCALL(4, 0x011, "pread", SysPread, STRACE_PREAD);
-    SYSCALL(4, 0x012, "pwrite", SysPwrite, STRACE_PWRITE);
-    SYSCALL(5, 0x017, "select", SysSelect, STRACE_SELECT);
-    SYSCALL(5, 0x019, "mremap", SysMremap, STRACE_5);
-    SYSCALL(6, 0x10E, "pselect6", SysPselect, STRACE_6);
-    SYSCALL(3, 0x01A, "msync", SysMsync, STRACE_3);
-    SYSCALL(3, 0x00A, "mprotect", SysMprotect, STRACE_MPROTECT);
-    SYSCALL(2, 0x00B, "munmap", SysMunmap, STRACE_MUNMAP);
-    SYSCALL(4, 0x00D, "rt_sigaction", SysSigaction, STRACE_SIGACTION);
-    SYSCALL(4, 0x00E, "rt_sigprocmask", SysSigprocmask, STRACE_SIGPROCMASK);
-    SYSCALL(3, 0x010, "ioctl", SysIoctl, STRACE_3);
-    SYSCALL(3, 0x013, "readv", SysReadv, STRACE_READV);
-    SYSCALL(3, 0x014, "writev", SysWritev, STRACE_WRITEV);
-    SYSCALL(2, 0x015, "access", SysAccess, STRACE_ACCESS);
-    SYSCALL(3, 0x10D, "faccessat", SysFaccessat, STRACE_FACCESSAT);
-    SYSCALL(4, 0x1b7, "faccessat2", SysFaccessat2, STRACE_FACCESSAT2);
-    SYSCALL(0, 0x018, "sched_yield", SysSchedYield, STRACE_0);
-    SYSCALL(3, 0x01C, "madvise", SysMadvise, STRACE_3);
-    SYSCALL(1, 0x020, "dup", SysDup1, STRACE_DUP);
-    SYSCALL(2, 0x021, "dup2", SysDup2, STRACE_DUP2);
-    SYSCALL(0, 0x022, "pause", SysPause, STRACE_PAUSE);
-    SYSCALL(2, 0x023, "nanosleep", SysNanosleep, STRACE_NANOSLEEP);
-    SYSCALL(2, 0x024, "getitimer", SysGetitimer, STRACE_2);
-    SYSCALL(1, 0x025, "alarm", SysAlarm, STRACE_ALARM);
-    SYSCALL(3, 0x026, "setitimer", SysSetitimer, STRACE_3);
-    SYSCALL(0, 0x027, "getpid", SysGetpid, STRACE_GETPID);
-    SYSCALL(0, 0x0BA, "gettid", SysGettid, STRACE_GETTID);
-    SYSCALL(1, 0x03F, "uname", SysUname, STRACE_1);
-    SYSCALL(3, 0x048, "fcntl", SysFcntl, STRACE_FCNTL);
-    SYSCALL(2, 0x049, "flock", SysFlock, STRACE_2);
-    SYSCALL(1, 0x04A, "fsync", SysFsync, STRACE_FSYNC);
-    SYSCALL(1, 0x04B, "fdatasync", SysFdatasync, STRACE_FDATASYNC);
-    SYSCALL(2, 0x04C, "truncate", SysTruncate, STRACE_TRUNCATE);
-    SYSCALL(2, 0x04D, "ftruncate", SysFtruncate, STRACE_FTRUNCATE);
-    SYSCALL(2, 0x04F, "getcwd", SysGetcwd, STRACE_GETCWD);
-    SYSCALL(1, 0x050, "chdir", SysChdir, STRACE_CHDIR);
-    SYSCALL(1, 0x051, "fchdir", SysFchdir, STRACE_FCHOWN);
-    SYSCALL(2, 0x052, "rename", SysRename, STRACE_RENAME);
-    SYSCALL(2, 0x053, "mkdir", SysMkdir, STRACE_MKDIR);
-    SYSCALL(1, 0x054, "rmdir", SysRmdir, STRACE_RMDIR);
-    SYSCALL(2, 0x055, "creat", SysCreat, STRACE_CREAT);
-    SYSCALL(2, 0x056, "link", SysLink, STRACE_LINK);
-    SYSCALL(1, 0x057, "unlink", SysUnlink, STRACE_UNLINK);
-    SYSCALL(2, 0x058, "symlink", SysSymlink, STRACE_SYMLINK);
-    SYSCALL(3, 0x059, "readlink", SysReadlink, STRACE_READLINK);
-    SYSCALL(2, 0x05A, "chmod", SysChmod, STRACE_CHMOD);
-    SYSCALL(2, 0x05B, "fchmod", SysFchmod, STRACE_FCHOWN);
-    SYSCALL(3, 0x05C, "chown", SysChown, STRACE_CHOWN);
-    SYSCALL(3, 0x05D, "fchown", SysFchown, STRACE_FCHOWN);
-    SYSCALL(3, 0x05E, "lchown", SysLchown, STRACE_LCHOWN);
-    SYSCALL(5, 0x104, "fchownat", SysFchownat, STRACE_CHOWNAT);
-    SYSCALL(1, 0x05F, "umask", SysUmask, STRACE_UMASK);
-    SYSCALL(2, 0x060, "gettimeofday", SysGettimeofday, STRACE_2);
-    SYSCALL(2, 0x061, "getrlimit", SysGetrlimit, STRACE_GETRLIMIT);
-    SYSCALL(2, 0x062, "getrusage", SysGetrusage, STRACE_2);
-    SYSCALL(1, 0x064, "times", SysTimes, STRACE_1);
-    SYSCALL(0, 0x06F, "getpgrp", SysGetpgrp, STRACE_GETPGRP);
-    SYSCALL(0, 0x070, "setsid", SysSetsid, STRACE_SETSID);
-    SYSCALL(2, 0x073, "getgroups", SysGetgroups, STRACE_2);
-    SYSCALL(1, 0x079, "getpgid", SysGetpgid, STRACE_GETPGID);
-    SYSCALL(1, 0x07C, "getsid", SysGetsid, STRACE_1);
-    SYSCALL(1, 0x07F, "rt_sigpending", SysSigpending, STRACE_1);
-    SYSCALL(2, 0x089, "statfs", SysStatfs, STRACE_2);
-    SYSCALL(2, 0x08A, "fstatfs", SysFstatfs, STRACE_2);
-    SYSCALL(2, 0x06D, "setpgid", SysSetpgid, STRACE_2);
-    SYSCALL(0, 0x066, "getuid", SysGetuid, STRACE_GETUID);
-    SYSCALL(0, 0x068, "getgid", SysGetgid, STRACE_GETGID);
-    SYSCALL(1, 0x069, "setuid", SysSetuid, STRACE_SETUID);
-    SYSCALL(1, 0x06A, "setgid", SysSetgid, STRACE_SETGID);
-    SYSCALL(0, 0x06B, "geteuid", SysGeteuid, STRACE_GETEUID);
-    SYSCALL(0, 0x06C, "getegid", SysGetegid, STRACE_GETEGID);
-    SYSCALL(0, 0x06E, "getppid", SysGetppid, STRACE_GETPPID);
-    SYSCALL(2, 0x071, "setreuid", SysSetreuid, STRACE_SETREUID);
-    SYSCALL(2, 0x072, "setregid", SysSetregid, STRACE_SETREGID);
-    SYSCALL(2, 0x082, "rt_sigsuspend", SysSigsuspend, STRACE_SIGSUSPEND);
-    SYSCALL(4, 0x080, "rt_sigtimedwait", SysSigtimedwait, STRACE_4);
-    SYSCALL(2, 0x083, "sigaltstack", SysSigaltstack, STRACE_2);
-    SYSCALL(3, 0x085, "mknod", SysMknod, STRACE_3);
-    SYSCALL(2, 0x09E, "arch_prctl", SysArchPrctl, STRACE_2);
-    SYSCALL(2, 0x0A0, "setrlimit", SysSetrlimit, STRACE_SETRLIMIT);
-    SYSCALL(0, 0x0A2, "sync", SysSync, STRACE_SYNC);
-    SYSCALL(3, 0x0D9, "getdents", SysGetdents, STRACE_3);
-    SYSCALL(1, 0x0DA, "set_tid_address", SysSetTidAddress, STRACE_1);
-    SYSCALL(4, 0x0DD, "fadvise", SysFadvise, STRACE_4);
+  switch (service) {
+    SYSCALL(3, read, SysRead, STRACE_READ);
+    SYSCALL(3, write, SysWrite, STRACE_WRITE);
+    SYSCALL(3, open, SysOpen, STRACE_OPEN);
+    SYSCALL(1, close, SysClose, STRACE_CLOSE);
+    SYSCALL(2, stat, SysStat, STRACE_STAT);
+    SYSCALL(2, fstat, SysFstat, STRACE_FSTAT);
+    SYSCALL(2, lstat, SysLstat, STRACE_LSTAT);
+    SYSCALL(3, poll, SysPoll, STRACE_3);
+    SYSCALL(3, lseek, SysLseek, STRACE_LSEEK);
+    SYSCALL(6, mmap, SysMmap, STRACE_MMAP);
+    SYSCALL(4, pread, SysPread, STRACE_PREAD);
+    SYSCALL(4, pwrite, SysPwrite, STRACE_PWRITE);
+    SYSCALL(5, select, SysSelect, STRACE_SELECT);
+    SYSCALL(5, mremap, SysMremap, STRACE_5);
+    SYSCALL(6, pselect6, SysPselect, STRACE_6);
+    SYSCALL(3, msync, SysMsync, STRACE_3);
+    SYSCALL(3, mprotect, SysMprotect, STRACE_MPROTECT);
+    SYSCALL(2, munmap, SysMunmap, STRACE_MUNMAP);
+    SYSCALL(4, rt_sigaction, SysSigaction, STRACE_SIGACTION);
+    SYSCALL(4, rt_sigprocmask, SysSigprocmask, STRACE_SIGPROCMASK);
+    SYSCALL(3, ioctl, SysIoctl, STRACE_3);
+    SYSCALL(3, readv, SysReadv, STRACE_READV);
+    SYSCALL(3, writev, SysWritev, STRACE_WRITEV);
+    SYSCALL(2, access, SysAccess, STRACE_ACCESS);
+    SYSCALL(3, faccessat, SysFaccessat, STRACE_FACCESSAT);
+    SYSCALL(4, faccessat2, SysFaccessat2, STRACE_FACCESSAT2);
+    SYSCALL(0, sched_yield, SysSchedYield, STRACE_0);
+    SYSCALL(3, madvise, SysMadvise, STRACE_3);
+    SYSCALL(1, dup, SysDup1, STRACE_DUP);
+    SYSCALL(2, dup2, SysDup2, STRACE_DUP2);
+    SYSCALL(0, pause, SysPause, STRACE_PAUSE);
+    SYSCALL(2, nanosleep, SysNanosleep, STRACE_NANOSLEEP);
+    SYSCALL(2, getitimer, SysGetitimer, STRACE_2);
+    SYSCALL(1, alarm, SysAlarm, STRACE_ALARM);
+    SYSCALL(3, setitimer, SysSetitimer, STRACE_3);
+    SYSCALL(0, getpid, SysGetpid, STRACE_GETPID);
+    SYSCALL(0, gettid, SysGettid, STRACE_GETTID);
+    SYSCALL(1, uname, SysUname, STRACE_1);
+    SYSCALL(3, fcntl, SysFcntl, STRACE_FCNTL);
+    SYSCALL(2, flock, SysFlock, STRACE_2);
+    SYSCALL(1, fsync, SysFsync, STRACE_FSYNC);
+    SYSCALL(1, fdatasync, SysFdatasync, STRACE_FDATASYNC);
+    SYSCALL(2, truncate, SysTruncate, STRACE_TRUNCATE);
+    SYSCALL(2, ftruncate, SysFtruncate, STRACE_FTRUNCATE);
+    SYSCALL(2, getcwd, SysGetcwd, STRACE_GETCWD);
+    SYSCALL(1, chdir, SysChdir, STRACE_CHDIR);
+    SYSCALL(1, fchdir, SysFchdir, STRACE_FCHOWN);
+    SYSCALL(2, rename, SysRename, STRACE_RENAME);
+    SYSCALL(2, mkdir, SysMkdir, STRACE_MKDIR);
+    SYSCALL(1, rmdir, SysRmdir, STRACE_RMDIR);
+    SYSCALL(2, creat, SysCreat, STRACE_CREAT);
+    SYSCALL(2, link, SysLink, STRACE_LINK);
+    SYSCALL(1, unlink, SysUnlink, STRACE_UNLINK);
+    SYSCALL(2, symlink, SysSymlink, STRACE_SYMLINK);
+    SYSCALL(3, readlink, SysReadlink, STRACE_READLINK);
+    SYSCALL(2, chmod, SysChmod, STRACE_CHMOD);
+    SYSCALL(2, fchmod, SysFchmod, STRACE_FCHOWN);
+    SYSCALL(3, chown, SysChown, STRACE_CHOWN);
+    SYSCALL(3, fchown, SysFchown, STRACE_FCHOWN);
+    SYSCALL(3, lchown, SysLchown, STRACE_LCHOWN);
+    SYSCALL(5, fchownat, SysFchownat, STRACE_CHOWNAT);
+    SYSCALL(1, umask, SysUmask, STRACE_UMASK);
+    SYSCALL(2, gettimeofday, SysGettimeofday, STRACE_2);
+    SYSCALL(2, getrlimit, SysGetrlimit, STRACE_GETRLIMIT);
+    SYSCALL(2, getrusage, SysGetrusage, STRACE_2);
+    SYSCALL(1, times, SysTimes, STRACE_1);
+    SYSCALL(0, getpgrp, SysGetpgrp, STRACE_GETPGRP);
+    SYSCALL(0, setsid, SysSetsid, STRACE_SETSID);
+    SYSCALL(2, getgroups, SysGetgroups, STRACE_2);
+    SYSCALL(1, getpgid, SysGetpgid, STRACE_GETPGID);
+    SYSCALL(1, getsid, SysGetsid, STRACE_1);
+    SYSCALL(1, rt_sigpending, SysSigpending, STRACE_1);
+    SYSCALL(2, statfs, SysStatfs, STRACE_2);
+    SYSCALL(2, fstatfs, SysFstatfs, STRACE_2);
+    SYSCALL(2, setpgid, SysSetpgid, STRACE_2);
+    SYSCALL(0, getuid, SysGetuid, STRACE_GETUID);
+    SYSCALL(0, getgid, SysGetgid, STRACE_GETGID);
+    SYSCALL(1, setuid, SysSetuid, STRACE_SETUID);
+    SYSCALL(1, setgid, SysSetgid, STRACE_SETGID);
+    SYSCALL(0, geteuid, SysGeteuid, STRACE_GETEUID);
+    SYSCALL(0, getegid, SysGetegid, STRACE_GETEGID);
+    SYSCALL(0, getppid, SysGetppid, STRACE_GETPPID);
+    SYSCALL(2, setreuid, SysSetreuid, STRACE_SETREUID);
+    SYSCALL(2, setregid, SysSetregid, STRACE_SETREGID);
+    SYSCALL(2, rt_sigsuspend, SysSigsuspend, STRACE_SIGSUSPEND);
+    SYSCALL(4, rt_sigtimedwait, SysSigtimedwait, STRACE_4);
+    SYSCALL(2, sigaltstack, SysSigaltstack, STRACE_2);
+    SYSCALL(3, mknod, SysMknod, STRACE_3);
+    SYSCALL(2, arch_prctl, abi->arch_prctl, STRACE_2);
+    SYSCALL(2, setrlimit, SysSetrlimit, STRACE_SETRLIMIT);
+    SYSCALL(0, sync, SysSync, STRACE_SYNC);
+    SYSCALL(3, getdents, SysGetdents, STRACE_3);
+    SYSCALL(1, set_tid_address, SysSetTidAddress, STRACE_1);
+    SYSCALL(4, fadvise, SysFadvise, STRACE_4);
 #ifdef HAVE_CLOCK_SETTIME
-    SYSCALL(2, 0x0E3, "clock_settime", SysClockSettime, STRACE_2);
+    SYSCALL(2, clock_settime, SysClockSettime, STRACE_2);
 #endif
-    SYSCALL(2, 0x0E5, "clock_getres", SysClockGetres, STRACE_2);
-    SYSCALL(4, 0x0E6, "clock_nanosleep", SysClockNanosleep, STRACE_CLOCK_SLEEP);
-    SYSCALL(2, 0x084, "utime", SysUtime, STRACE_2);
-    SYSCALL(2, 0x0EB, "utimes", SysUtimes, STRACE_2);
-    SYSCALL(3, 0x105, "futimesat", SysFutimesat, STRACE_3);
-    SYSCALL(4, 0x118, "utimensat", SysUtimensat, STRACE_UTIMENSAT);
-    SYSCALL(4, 0x101, "openat", SysOpenat, STRACE_OPENAT);
-    SYSCALL(3, 0x102, "mkdirat", SysMkdirat, STRACE_MKDIRAT);
-    SYSCALL(4, 0x106, "fstatat", SysFstatat, STRACE_FSTATAT);
-    SYSCALL(5, 0x14C, "statx", SysStatx, STRACE_5);
-    SYSCALL(1, 0x110, "unshare", SysUnshare, STRACE_1);
-    SYSCALL(3, 0x107, "unlinkat", SysUnlinkat, STRACE_UNLINKAT);
-    SYSCALL(4, 0x108, "renameat", SysRenameat, STRACE_RENAMEAT);
-    SYSCALL(5, 0x109, "linkat", SysLinkat, STRACE_LINKAT);
-    SYSCALL(3, 0x10A, "symlinkat", SysSymlinkat, STRACE_SYMLINKAT);
-    SYSCALL(4, 0x10B, "readlinkat", SysReadlinkat, STRACE_READLINKAT);
-    SYSCALL(3, 0x10C, "fchmodat", SysFchmodat, STRACE_FCHMODAT);
+    SYSCALL(2, clock_getres, SysClockGetres, STRACE_2);
+    SYSCALL(4, clock_nanosleep, SysClockNanosleep, STRACE_CLOCK_SLEEP);
+    SYSCALL(2, utime, SysUtime, STRACE_2);
+    SYSCALL(2, utimes, SysUtimes, STRACE_2);
+    SYSCALL(3, futimesat, SysFutimesat, STRACE_3);
+    SYSCALL(4, utimensat, SysUtimensat, STRACE_UTIMENSAT);
+    SYSCALL(4, openat, SysOpenat, STRACE_OPENAT);
+    SYSCALL(3, mkdirat, SysMkdirat, STRACE_MKDIRAT);
+    SYSCALL(4, fstatat, SysFstatat, STRACE_FSTATAT);
+    SYSCALL(5, statx, SysStatx, STRACE_5);
+    SYSCALL(1, unshare, SysUnshare, STRACE_1);
+    SYSCALL(3, unlinkat, SysUnlinkat, STRACE_UNLINKAT);
+    SYSCALL(4, renameat, SysRenameat, STRACE_RENAMEAT);
+    SYSCALL(5, linkat, SysLinkat, STRACE_LINKAT);
+    SYSCALL(3, symlinkat, SysSymlinkat, STRACE_SYMLINKAT);
+    SYSCALL(4, readlinkat, SysReadlinkat, STRACE_READLINKAT);
+    SYSCALL(3, fchmodat, SysFchmodat, STRACE_FCHMODAT);
 #ifndef DISABLE_SOCKETS
-    SYSCALL(3, 0x029, "socket", SysSocket, STRACE_SOCKET);
-    SYSCALL(3, 0x02A, "connect", SysConnect, STRACE_CONNECT);
-    SYSCALL(3, 0x02B, "accept", SysAccept, STRACE_ACCEPT);
-    SYSCALL(4, 0x120, "accept4", SysAccept4, STRACE_ACCEPT4);
-    SYSCALL(6, 0x02C, "sendto", SysSendto, STRACE_SENDTO);
-    SYSCALL(6, 0x02D, "recvfrom", SysRecvfrom, STRACE_RECVFROM);
-    SYSCALL(3, 0x02E, "sendmsg", SysSendmsg, STRACE_3);
-    SYSCALL(3, 0x02F, "recvmsg", SysRecvmsg, STRACE_3);
+    SYSCALL(3, socket, SysSocket, STRACE_SOCKET);
+    SYSCALL(3, connect, SysConnect, STRACE_CONNECT);
+    SYSCALL(3, accept, SysAccept, STRACE_ACCEPT);
+    SYSCALL(4, accept4, SysAccept4, STRACE_ACCEPT4);
+    SYSCALL(6, sendto, SysSendto, STRACE_SENDTO);
+    SYSCALL(6, recvfrom, SysRecvfrom, STRACE_RECVFROM);
+    SYSCALL(3, sendmsg, SysSendmsg, STRACE_3);
+    SYSCALL(3, recvmsg, SysRecvmsg, STRACE_3);
 #ifndef DISABLE_NONPOSIX
-    SYSCALL(4, 0x133, "sendmmsg", SysSendmmsg, STRACE_4);
-    SYSCALL(5, 0x12B, "recvmmsg", SysRecvmmsg, STRACE_5);
+    SYSCALL(4, sendmmsg, SysSendmmsg, STRACE_4);
+    SYSCALL(5, recvmmsg, SysRecvmmsg, STRACE_5);
 #endif
-    SYSCALL(2, 0x030, "shutdown", SysShutdown, STRACE_2);
-    SYSCALL(3, 0x031, "bind", SysBind, STRACE_BIND);
-    SYSCALL(2, 0x032, "listen", SysListen, STRACE_LISTEN);
-    SYSCALL(3, 0x033, "getsockname", SysGetsockname, STRACE_GETSOCKNAME);
-    SYSCALL(3, 0x034, "getpeername", SysGetpeername, STRACE_GETPEERNAME);
-    SYSCALL(5, 0x036, "setsockopt", SysSetsockopt, STRACE_5);
-    SYSCALL(5, 0x037, "getsockopt", SysGetsockopt, STRACE_5);
+    SYSCALL(2, shutdown, SysShutdown, STRACE_2);
+    SYSCALL(3, bind, SysBind, STRACE_BIND);
+    SYSCALL(2, listen, SysListen, STRACE_LISTEN);
+    SYSCALL(3, getsockname, SysGetsockname, STRACE_GETSOCKNAME);
+    SYSCALL(3, getpeername, SysGetpeername, STRACE_GETPEERNAME);
+    SYSCALL(5, setsockopt, SysSetsockopt, STRACE_5);
+    SYSCALL(5, getsockopt, SysGetsockopt, STRACE_5);
 #endif /* DISABLE_SOCKETS */
 #ifdef HAVE_FORK
-    SYSCALL(0, 0x039, "fork", SysFork, STRACE_FORK);
+    SYSCALL(0, fork, SysFork, STRACE_FORK);
 #ifndef DISABLE_NONPOSIX
-    SYSCALL(0, 0x03A, "vfork", SysVfork, STRACE_VFORK);
+    SYSCALL(0, vfork, SysVfork, STRACE_VFORK);
 #endif
-    SYSCALL(4, 0x03D, "wait4", SysWait4, STRACE_WAIT4);
-    SYSCALL(2, 0x03E, "kill", SysKill, STRACE_KILL);
+    SYSCALL(4, wait4, SysWait4, STRACE_WAIT4);
+    SYSCALL(2, kill, SysKill, STRACE_KILL);
 #endif /* HAVE_FORK */
 #ifdef HAVE_THREADS
-    SYSCALL(6, 0x0CA, "futex", SysFutex, STRACE_FUTEX);
+    SYSCALL(6, futex, SysFutex, STRACE_FUTEX);
 #endif
 #if defined(HAVE_FORK) || defined(HAVE_THREADS)
-    SYSCALL(1, 0x016, "pipe", SysPipe, STRACE_PIPE);
+    SYSCALL(1, pipe, SysPipe, STRACE_PIPE);
 #ifndef DISABLE_NONPOSIX
-    SYSCALL(2, 0x125, "pipe2", SysPipe2, STRACE_PIPE2);
+    SYSCALL(2, pipe2, SysPipe2, STRACE_PIPE2);
 #endif
-    SYSCALL(6, 0x038, "clone", SysClone, STRACE_CLONE);
-    SYSCALL(2, 0x0C8, "tkill", SysTkill, STRACE_TKILL);
-    SYSCALL(3, 0x0EA, "tgkill", SysTgkill, STRACE_3);
-    SYSCALL(3, 0x03B, "execve", SysExecve, STRACE_3);
-    SYSCALL(5, 0x142, "execveat", SysExecveat, STRACE_5);
-    SYSCALL(4, 0x035, "socketpair", SysSocketpair, STRACE_SOCKETPAIR);
-    SYSCALL(2, 0x111, "set_robust_list", SysSetRobustList, STRACE_2);
-    SYSCALL(3, 0x112, "get_robust_list", SysGetRobustList, STRACE_3);
-    SYSCALL(2, 0x08C, "getpriority", SysGetpriority, STRACE_2);
-    SYSCALL(3, 0x08D, "setpriority", SysSetpriority, STRACE_3);
-    SYSCALL(2, 0x08E, "sched_set_param", SysSchedSetparam, STRACE_2);
-    SYSCALL(2, 0x08F, "sched_get_param", SysSchedGetparam, STRACE_2);
-    SYSCALL(3, 0x090, "sched_set_scheduler", SysSchedSetscheduler, STRACE_3);
-    SYSCALL(1, 0x091, "sched_get_scheduler", SysSchedGetscheduler, STRACE_1);
-    SYSCALL(1, 0x092, "sched_get_priority_max", SysSchedGetPriorityMax,
+    SYSCALL(6, clone, SysClone, STRACE_CLONE);
+    SYSCALL(2, tkill, SysTkill, STRACE_TKILL);
+    SYSCALL(3, tgkill, SysTgkill, STRACE_3);
+    SYSCALL(3, execve, SysExecve, STRACE_3);
+    SYSCALL(5, execveat, SysExecveat, STRACE_5);
+    SYSCALL(4, socketpair, SysSocketpair, STRACE_SOCKETPAIR);
+    SYSCALL(2, set_robust_list, SysSetRobustList, STRACE_2);
+    SYSCALL(3, get_robust_list, SysGetRobustList, STRACE_3);
+    SYSCALL(2, getpriority, SysGetpriority, STRACE_2);
+    SYSCALL(3, setpriority, SysSetpriority, STRACE_3);
+    SYSCALL(2, sched_set_param, SysSchedSetparam, STRACE_2);
+    SYSCALL(2, sched_get_param, SysSchedGetparam, STRACE_2);
+    SYSCALL(3, sched_set_scheduler, SysSchedSetscheduler, STRACE_3);
+    SYSCALL(1, sched_get_scheduler, SysSchedGetscheduler, STRACE_1);
+    SYSCALL(1, sched_get_priority_max, SysSchedGetPriorityMax,
             STRACE_1);
-    SYSCALL(1, 0x093, "sched_get_priority_min", SysSchedGetPriorityMin,
+    SYSCALL(1, sched_get_priority_min, SysSchedGetPriorityMin,
             STRACE_1);
 #ifndef DISABLE_NONPOSIX
-    SYSCALL(3, 0x0CB, "sched_set_affinity", SysSchedSetaffinity, STRACE_3);
+    SYSCALL(3, sched_set_affinity, SysSchedSetaffinity, STRACE_3);
 #endif
 #endif /* defined(HAVE_FORK) || defined(HAVE_THREADS) */
 #ifndef DISABLE_NONPOSIX
-    SYSCALL(4, 0x028, "sendfile", SysSendfile, STRACE_4);
-    SYSCALL(3, 0x0CC, "sched_get_affinity", SysSchedGetaffinity, STRACE_3);
-    SYSCALL(1, 0x00C, "brk", SysBrk, STRACE_1);
-    SYSCALL(1, 0x063, "sysinfo", SysSysinfo, STRACE_1);
-    SYSCALL(2, 0x074, "setgroups", SysSetgroups, STRACE_2);
-    SYSCALL(3, 0x075, "setresuid", SysSetresuid, STRACE_SETRESUID);
-    SYSCALL(3, 0x076, "getresuid", SysGetresuid, STRACE_3);
-    SYSCALL(3, 0x077, "setresgid", SysSetresgid, STRACE_SETRESGID);
-    SYSCALL(3, 0x078, "getresgid", SysGetresgid, STRACE_3);
-    SYSCALL(5, 0x09D, "prctl", SysPrctl, STRACE_5);
+    SYSCALL(4, sendfile, SysSendfile, STRACE_4);
+    SYSCALL(3, sched_get_affinity, SysSchedGetaffinity, STRACE_3);
+    SYSCALL(1, brk, SysBrk, STRACE_1);
+    SYSCALL(1, sysinfo, SysSysinfo, STRACE_1);
+    SYSCALL(2, setgroups, SysSetgroups, STRACE_2);
+    SYSCALL(3, setresuid, SysSetresuid, STRACE_SETRESUID);
+    SYSCALL(3, getresuid, SysGetresuid, STRACE_3);
+    SYSCALL(3, setresgid, SysSetresgid, STRACE_SETRESGID);
+    SYSCALL(3, getresgid, SysGetresgid, STRACE_3);
+    SYSCALL(5, prctl, SysPrctl, STRACE_5);
 #if !defined(DISABLE_OVERLAYS) || !defined(DISABLE_VFS)
-    SYSCALL(1, 0x0A1, "chroot", SysChroot, STRACE_CHROOT);
+    SYSCALL(1, chroot, SysChroot, STRACE_CHROOT);
 #endif
 #ifndef DISABLE_VFS
-    SYSCALL(5, 0x0A5, "mount", SysMount, STRACE_MOUNT);
+    SYSCALL(5, mount, SysMount, STRACE_MOUNT);
 #endif
-    SYSCALL(3, 0x124, "dup3", SysDup3, STRACE_DUP3);
-    SYSCALL(4, 0x103, "mknodat", SysMknodat, STRACE_4);
-    SYSCALL(4, 0x127, "preadv", SysPreadv, STRACE_PREADV);
-    SYSCALL(4, 0x128, "pwritev", SysPwritev, STRACE_PWRITEV);
-    SYSCALL(4, 0x12E, "prlimit", SysPrlimit, STRACE_PRLIMIT);
-    SYSCALL(5, 0x10F, "ppoll", SysPpoll, STRACE_5);
-    SYSCALL(5, 0x13C, "renameat2", SysRenameat2, STRACE_RENAMEAT2);
-    SYSCALL(3, 0x13E, "getrandom", SysGetrandom, STRACE_GETRANDOM);
-    SYSCALL(5, 0x147, "preadv2", SysPreadv2, STRACE_PREADV2);
-    SYSCALL(5, 0x148, "pwritev2", SysPwritev2, STRACE_PWRITEV2);
-    SYSCALL(3, 0x1B4, "close_range", SysCloseRange, STRACE_3);
+    SYSCALL(3, dup3, SysDup3, STRACE_DUP3);
+    SYSCALL(4, mknodat, SysMknodat, STRACE_4);
+    SYSCALL(4, preadv, SysPreadv, STRACE_PREADV);
+    SYSCALL(4, pwritev, SysPwritev, STRACE_PWRITEV);
+    SYSCALL(4, prlimit, SysPrlimit, STRACE_PRLIMIT);
+    SYSCALL(5, ppoll, SysPpoll, STRACE_5);
+    SYSCALL(5, renameat2, SysRenameat2, STRACE_RENAMEAT2);
+    SYSCALL(3, getrandom, SysGetrandom, STRACE_GETRANDOM);
+    SYSCALL(5, preadv2, SysPreadv2, STRACE_PREADV2);
+    SYSCALL(5, pwritev2, SysPwritev2, STRACE_PWRITEV2);
+    SYSCALL(3, close_range, SysCloseRange, STRACE_3);
 #ifdef HAVE_EPOLL_PWAIT1
-    SYSCALL(1, 0x0D5, "epoll_create", SysEpollCreate, STRACE_1);
-    SYSCALL(1, 0x123, "epoll_create1", SysEpollCreate1, STRACE_1);
-    SYSCALL(4, 0x0E9, "epoll_ctl", SysEpollCtl, STRACE_4);
-    SYSCALL(4, 0x0E8, "epoll_wait", SysEpollWait, STRACE_4);
-    SYSCALL(6, 0x119, "epoll_pwait", SysEpollPwait, STRACE_6);
-    SYSCALL(6, 0x1B9, "epoll_pwait2", SysEpollPwait2, STRACE_6);
+    SYSCALL(1, epoll_create, SysEpollCreate, STRACE_1);
+    SYSCALL(1, epoll_create1, SysEpollCreate1, STRACE_1);
+    SYSCALL(4, epoll_ctl, SysEpollCtl, STRACE_4);
+    SYSCALL(4, epoll_wait, SysEpollWait, STRACE_4);
+    SYSCALL(6, epoll_pwait, SysEpollPwait, STRACE_6);
+    SYSCALL(6, epoll_pwait2, SysEpollPwait2, STRACE_6);
 #endif /* HAVE_EPOLL_PWAIT1 */
 #ifdef HAVE_EVENTFD
-    SYSCALL(1, 0x11C, "eventfd", SysEventfd, STRACE_1);
-    SYSCALL(2, 0x122, "eventfd2", SysEventfd2, STRACE_2);
-    SYSCALL(3, 0x11A, "signalfd", SysSignalfd, STRACE_3);
-    SYSCALL(4, 0x121, "signalfd4", SysSignalfd4, STRACE_4);
+    SYSCALL(1, eventfd, SysEventfd, STRACE_1);
+    SYSCALL(2, eventfd2, SysEventfd2, STRACE_2);
+    SYSCALL(3, signalfd, SysSignalfd, STRACE_3);
+    SYSCALL(4, signalfd4, SysSignalfd4, STRACE_4);
 #endif
 #ifdef HAVE_TIMERFD
-    SYSCALL(2, 0x11B, "timerfd_create", SysTimerfdCreate, STRACE_2);
-    SYSCALL(4, 0x11E, "timerfd_settime", SysTimerfdSettime, STRACE_4);
-    SYSCALL(2, 0x11F, "timerfd_gettime", SysTimerfdGettime, STRACE_2);
+    SYSCALL(2, timerfd_create, SysTimerfdCreate, STRACE_2);
+    SYSCALL(4, timerfd_settime, SysTimerfdSettime, STRACE_4);
+    SYSCALL(2, timerfd_gettime, SysTimerfdGettime, STRACE_2);
 #endif
 #endif /* DISABLE_NONPOSIX */
-    case 0x3C:
-      SYS_LOGF("%s(%#" PRIx64 ")", "exit", di);
-      SysExit(m, di);
-    case 0xE7:
-      SYS_LOGF("%s(%#" PRIx64 ")", "exit_group", di);
-      SysExitGroup(m, di);
-    case 0x00F:
+    case kOs_exit:
+      SYS_LOGF("%s(%#" PRIx64 ")", "exit", args[0]);
+      SysExit(m, args[0]);
+    case kOs_exit_group:
+      SYS_LOGF("%s(%#" PRIx64 ")", "exit_group", args[0]);
+      SysExitGroup(m, args[0]);
+    case kOs_rt_sigreturn:
       SigRestore(m);
-      m->interrupted = true;  // preevnt ax clobber
+      m->interrupted = true;  // preserve restored result
       break;
-    case 0x146:
+    case kOs_copy_file_range:
       // avoid noisy copy_file_range() feature check in cosmo
-    case 0x1BC:
+    case kOs_landlock_create_ruleset:
       // avoid noisy landlock_create_ruleset() feature check in cosmo
-    case 0x500:
+    case kOs_cosmo_probe:
       // Cosmopolitan uses this number to trigger ENOSYS for testing.
       if (!m->system->iscosmo) goto DefaultCase;
-      ax = enosys();
+      result = enosys();
       break;
-    case 0x0C9:
+    case kOs_time:
       // time() is also noisy in some environments.
-      ax = SysTime(m, di);
+      result = SysTime(m, args[0]);
       break;
     default:
     DefaultCase:
-      LOGF("missing syscall 0x%03" PRIx64, ax);
-      ax = enosys();
+      LOGF("missing syscall 0x%03" PRIx64, call->number);
+      result = enosys();
       break;
   }
   if (!m->interrupted) {
-    Put64(m->ax, ax != -1 ? ax : -(XlatErrno(errno) & 0xfff));
+    abi->result(m, result != -1 ? result : -(XlatErrno(errno) & 0xfff));
   }
   unassert(--m->sysdepth >= 0);
   CollectPageLocks(m);

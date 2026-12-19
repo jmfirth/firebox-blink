@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/strace.h"
+#include "blink/osmemory.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -319,7 +320,7 @@ static const char *DescribeBuf(struct Machine *m, i64 arg, u64 len, u64 ax,
       preview = -1;
     }
   }
-  if (preview > 0 && (data = (const u8 *)SchlepR(m, arg, preview))) {
+  if (preview > 0 && (data = (const u8 *)OsRead(m, arg, preview))) {
     APPEND("\"");
     for (j = 0; j < preview; ++j) {
       APPEND("%lc", (wint_t)kCp437[data[j]]);
@@ -427,7 +428,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
       u64 rem;
       const struct iovec_linux *iov;
       int j, iovlen = va_arg(va, i64);
-      if ((iov = (const struct iovec_linux *)SchlepR(
+      if ((iov = (const struct iovec_linux *)OsRead(
                m, arg, iovlen * sizeof(struct iovec_linux)))) {
         rem = ax;
         APPEND("{");
@@ -445,7 +446,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
       snprintf(buf[i], sizeof(buf[i]), ", %d", iovlen);
     } else if (c == I_STR[0]) {
       const char *str;
-      if ((str = LoadStr(m, arg))) {
+      if ((str = OsString(m, arg))) {
         APPEND("\"%s\"", str);
       } else {
         goto JustPrintHex;
@@ -467,7 +468,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
       APPEND("%s", tmp);
     } else if (c == O_WSTATUS[0]) {
       const u8 *p;
-      if ((p = (const u8 *)SchlepR(m, arg, 4))) {
+      if ((p = (const u8 *)OsRead(m, arg, 4))) {
         i32 s = Read32(p);
         if (WIFEXITED(s)) {
           APPEND("{WIFEXITED(s) && WEXITSTATUS(s) == %d}", WEXITSTATUS(s));
@@ -519,7 +520,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
 #endif
     } else if (IS_SIGSET(c)) {
       const struct sigset_linux *ss;
-      if ((ss = (const struct sigset_linux *)SchlepR(
+      if ((ss = (const struct sigset_linux *)OsRead(
                m, arg, sizeof(struct sigset_linux)))) {
         DescribeSigset(tmp, sizeof(tmp), Read64(ss->sigmask));
         APPEND("%s", tmp);
@@ -529,7 +530,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
 #if defined(HAVE_FORK) || defined(HAVE_THREADS)
     } else if (c == O_PFDS[0]) {
       const u8 *pfds;
-      if ((pfds = (const u8 *)SchlepR(m, arg, 8))) {
+      if ((pfds = (const u8 *)OsRead(m, arg, 8))) {
         APPEND("{%" PRId32 ", %" PRId32 "}", Read32(pfds), Read32(pfds + 4));
       } else {
         goto JustPrintHex;
@@ -537,7 +538,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
 #endif
     } else if (c == IO_FDSET[0]) {
       const u8 *fdset;
-      if ((fdset = (const u8 *)SchlepR(m, arg, FD_SETSIZE_LINUX / 8))) {
+      if ((fdset = (const u8 *)OsRead(m, arg, FD_SETSIZE_LINUX / 8))) {
         int fd;
         bool gotsome = false;
         APPEND("{");
@@ -557,7 +558,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
       }
     } else if (IS_TIME(c) || c == IO_TIMEV[0]) {
       const struct timespec_linux *ts;
-      if ((ts = (const struct timespec_linux *)SchlepR(
+      if ((ts = (const struct timespec_linux *)OsRead(
                m, arg, sizeof(struct timespec_linux)))) {
         APPEND("{%" PRId64 ", %" PRId64 "}", Read64(ts->sec), Read64(ts->nsec));
       } else {
@@ -565,7 +566,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
       }
     } else if (c == O_TIME2[0]) {
       const struct timespec_linux *ts;
-      if ((ts = (const struct timespec_linux *)SchlepR(
+      if ((ts = (const struct timespec_linux *)OsRead(
                m, arg, sizeof(struct timespec_linux) * 2))) {
         APPEND("{.atim = {%" PRId64 ", %" PRId64 "},"
                " .mtim = {%" PRId64 ", %" PRId64 "}}",
@@ -575,47 +576,45 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
         goto JustPrintHex;
       }
     } else if (c == O_STAT[0]) {
-      const struct stat_linux *st;
-      if ((st = (const struct stat_linux *)SchlepR(
-               m, arg, sizeof(struct stat_linux)))) {
-        APPEND("{.st_%s=%" PRId64, "size", Read64(st->size));
-        if (Read64(st->blocks)) {
-          APPEND(", .st_blocks=%" PRIu64 "/512", Read64(st->blocks) * 512);
+      struct OsStat st;
+      if (m->system->abi->peek_stat(m, arg, &st) != -1) {
+        APPEND("{.st_%s=%" PRId64, "size", st.size);
+        if (st.blocks) {
+          APPEND(", .st_blocks=%" PRIu64 "/512", st.blocks * 512);
         }
-        if (Read32(st->mode)) {
-          APPEND(", .st_mode=%#" PRIo32, Read32(st->mode));
+        if (st.mode) {
+          APPEND(", .st_mode=%#" PRIo32, st.mode);
         }
-        if (Read64(st->nlink) != 1) {
-          APPEND(", .st_nlink=%" PRIu64, Read64(st->nlink));
+        if (st.nlink != 1) {
+          APPEND(", .st_nlink=%" PRIu64, st.nlink);
         }
-        if (Read32(st->uid)) {
-          APPEND(", .st_uid=%" PRIu32, Read32(st->uid));
+        if (st.uid) {
+          APPEND(", .st_uid=%" PRIu32, st.uid);
         }
-        if (Read32(st->gid)) {
-          APPEND(", .st_gid=%" PRIu32, Read32(st->gid));
+        if (st.gid) {
+          APPEND(", .st_gid=%" PRIu32, st.gid);
         }
-        if (Read64(st->dev)) {
-          APPEND(", .st_dev=%" PRIu64, Read64(st->dev));
+        if (st.dev) {
+          APPEND(", .st_dev=%" PRIu64, st.dev);
         }
-        if (Read64(st->ino)) {
-          APPEND(", .st_ino=%" PRIu64, Read64(st->ino));
+        if (st.ino) {
+          APPEND(", .st_ino=%" PRIu64, st.ino);
         }
-        if (Read64(st->rdev)) {
-          APPEND(", .st_rdev=%" PRIu64, Read64(st->rdev));
+        if (st.rdev) {
+          APPEND(", .st_rdev=%" PRIu64, st.rdev);
         }
-        if (Read64(st->blksize) != 4096) {
-          APPEND(", .st_blksize=%" PRIu64, Read64(st->blksize));
+        if (st.blksize != 4096) {
+          APPEND(", .st_blksize=%" PRIu64, st.blksize);
         }
         APPEND("}");
       } else {
         goto JustPrintHex;
       }
     } else if (IS_HAND(c)) {
-      const struct sigaction_linux *sa;
-      if ((sa = (const struct sigaction_linux *)SchlepR(
-               m, arg, sizeof(struct sigaction_linux)))) {
+      struct OsAction sa;
+      if (m->system->abi->peek_action(m, arg, &sa) != -1) {
         APPEND("{.sa_handler=");
-        switch (Read64(sa->handler)) {
+        switch (sa.handler) {
           case SIG_DFL_LINUX:
             APPEND("SIG_DFL");
             break;
@@ -623,20 +622,20 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
             APPEND("SIG_DFL");
             break;
           default:
-            APPEND("%#" PRIx64, Read64(sa->handler));
+            APPEND("%#" PRIx64, sa.handler);
             break;
         }
-        if (Read64(sa->flags)) {
+        if (sa.flags) {
           DescribeFlags(tmp, sizeof(tmp), kSaFlags, ARRAYLEN(kSaFlags), "SA_",
-                        Read64(sa->flags));
+                        sa.flags);
           APPEND(", .sa_flags=%s", tmp);
         }
-        if (Read64(sa->mask)) {
-          DescribeSigset(tmp, sizeof(tmp), Read64(sa->mask));
+        if (sa.mask) {
+          DescribeSigset(tmp, sizeof(tmp), sa.mask);
           APPEND(", .sa_mask=%s", tmp);
         }
-        if (Read64(sa->restorer)) {
-          APPEND(", .sa_restorer=%#" PRIx64, Read64(sa->restorer));
+        if (sa.restorer) {
+          APPEND(", .sa_restorer=%#" PRIx64, sa.restorer);
         }
         APPEND("}");
       } else {
@@ -660,7 +659,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
       APPEND("%s", GetMagicNumber(kResource, ARRAYLEN(kResource), arg));
     } else if (c == I_RLIMIT[0] || c == O_RLIMIT[0]) {
       const struct rlimit_linux *ts;
-      if ((ts = (const struct rlimit_linux *)SchlepR(
+      if ((ts = (const struct rlimit_linux *)OsRead(
                m, arg, sizeof(struct rlimit_linux)))) {
         APPEND("{%" PRId64 ", %" PRId64 "}", Read64(ts->cur), Read64(ts->max));
       } else {
@@ -679,7 +678,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
       struct sockaddr_storage_linux ss;
       memset(&ss, 0, sizeof(ss));
       if (c == I_ADDR[0]) len = (u32)len;
-      if (c != I_ADDR[0] && !(p = (const u8 *)SchlepR(m, len, 4))) {
+      if (c != I_ADDR[0] && !(p = (const u8 *)OsRead(m, len, 4))) {
         APPEND("%#" PRIx64 ", %" PRIx64, arg, len);
       } else {
         if (c == I_ADDR[0]) {
@@ -688,7 +687,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
           len = Read32(p);
         }
         if (c != I_ADDR[0]) APPEND("[");
-        if (arg && CopyFromUserRead(m, &ss, arg, MIN(len, sizeof(ss))) != -1) {
+        if (arg && OsCopyIn(m, &ss, arg, MIN(len, sizeof(ss))) != -1) {
           APPEND("%s", DescribeSockaddr(&ss));
         } else {
           APPEND("%#" PRIx64, arg);
@@ -715,7 +714,7 @@ void Strace(struct Machine *m, const char *func, bool isentry, const char *fmt,
           arg == F_GETLK_LINUX) {
         i64 addr = va_arg(va, i64);
         const struct flock_linux *l;
-        if ((l = (const struct flock_linux *)SchlepR(
+        if ((l = (const struct flock_linux *)OsRead(
                  m, addr, sizeof(struct flock_linux)))) {
           APPEND(", ");
           if (arg == F_GETLK_LINUX) {

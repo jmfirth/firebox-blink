@@ -25,6 +25,7 @@
  * handler, so the signal lands in the pending set instead of taking the host
  * default action (SyncHostSignal). */
 #include "blink/fdevent.h"
+#include "blink/osmemory.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -220,9 +221,9 @@ i32 SysTimerfdSettime(struct Machine *m, i32 fildes, i32 flags, i64 newaddr,
   if (flags & ~(TFD_TIMER_ABSTIME_LINUX | TFD_TIMER_CANCEL_ON_SET_LINUX)) {
     return einval();
   }
-  if (!(p = (const u8 *)SchlepR(m, newaddr, 32))) return -1;
+  if (!(p = (const u8 *)OsRead(m, newaddr, 32))) return -1;
   LoadItimerspec(&neu, p);
-  if (oldaddr && !IsValidMemory(m, oldaddr, 32, PROT_WRITE)) return efault();
+  if (oldaddr && !OsValid(m, oldaddr, 32, PROT_WRITE)) return efault();
   if ((rc = timerfd_settime(fildes,
                             (flags & TFD_TIMER_ABSTIME_LINUX ? TFD_TIMER_ABSTIME
                                                              : 0) |
@@ -232,7 +233,7 @@ i32 SysTimerfdSettime(struct Machine *m, i32 fildes, i32 flags, i64 newaddr,
                             &neu, oldaddr ? &old : 0)) != -1 &&
       oldaddr) {
     StoreItimerspec(buf, &old);
-    unassert(!CopyToUserWrite(m, oldaddr, buf, 32));
+    unassert(!OsCopyOut(m, oldaddr, buf, 32));
   }
   return rc;
 }
@@ -241,10 +242,10 @@ i32 SysTimerfdGettime(struct Machine *m, i32 fildes, i64 curaddr) {
   int rc;
   u8 buf[32];
   struct itimerspec cur;
-  if (!IsValidMemory(m, curaddr, 32, PROT_WRITE)) return efault();
+  if (!OsValid(m, curaddr, 32, PROT_WRITE)) return efault();
   if ((rc = timerfd_gettime(fildes, &cur)) != -1) {
     StoreItimerspec(buf, &cur);
-    unassert(!CopyToUserWrite(m, curaddr, buf, 32));
+    unassert(!OsCopyOut(m, curaddr, buf, 32));
   }
   return rc;
 }
@@ -606,7 +607,7 @@ static u64 LoadSigmask(struct Machine *m, i64 maskaddr, u64 masksize,
     einval();
     return 0;
   }
-  if (!(p = (const u8 *)SchlepR(m, maskaddr, 8))) return 0;
+  if (!(p = (const u8 *)OsRead(m, maskaddr, 8))) return 0;
   *ok = true;
   // SIGKILL and SIGSTOP are silently dropped, as Linux does
   return Read64(p) & ~((u64)1 << (SIGKILL_LINUX - 1) |

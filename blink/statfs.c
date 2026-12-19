@@ -25,6 +25,7 @@
 #include <sys/statvfs.h>
 
 #include "blink/endian.h"
+#include "blink/osmemory.h"
 #include "blink/errno.h"
 #include "blink/linux.h"
 #include "blink/machine.h"
@@ -218,11 +219,11 @@ static int SysStatfsImpl(struct Machine *m, uintptr_t arg, i64 addr,
   int rc;
   struct statfs vfs;
   struct statfs_linux sf;
-  if (!IsValidMemory(m, addr, sizeof(sf), PROT_WRITE)) return efault();
+  if (!OsValid(m, addr, sizeof(sf), PROT_WRITE)) return efault();
   RESTARTABLE(rc = thunk(arg, &vfs));
   if (rc != -1) {
     XlatStatvfsToLinux(&sf, &vfs);
-    CopyToUserWrite(m, addr, &sf, sizeof(sf));
+    OsCopyOut(m, addr, &sf, sizeof(sf));
   }
   return rc;
 }
@@ -238,18 +239,18 @@ static int SysStatfsImpl(struct Machine *m, uintptr_t arg, i64 addr,
   int rc;
   struct statvfs vfs;
   struct statfs_linux sf;
-  if (!IsValidMemory(m, addr, sizeof(sf), PROT_WRITE)) return efault();
+  if (!OsValid(m, addr, sizeof(sf), PROT_WRITE)) return efault();
   RESTARTABLE(rc = thunk(arg, &vfs));
   if (rc != -1) {
     XlatStatvfsToLinux(&sf, &vfs);
-    CopyToUserWrite(m, addr, &sf, sizeof(sf));
+    OsCopyOut(m, addr, &sf, sizeof(sf));
   }
   return rc;
 }
 #endif
 
 int SysStatfs(struct Machine *m, i64 path, i64 addr) {
-  return SysStatfsImpl(m, (uintptr_t)LoadStr(m, path), addr, Statfs);
+  return SysStatfsImpl(m, (uintptr_t)OsString(m, path), addr, Statfs);
 }
 
 int SysFstatfs(struct Machine *m, i32 fildes, i64 addr) {

@@ -35,6 +35,7 @@
 #include "blink/linux.h"
 #include "blink/log.h"
 #include "blink/machine.h"
+#include "blink/osabi.h"
 #include "blink/macros.h"
 #include "blink/map.h"
 #include "blink/pml4t.h"
@@ -218,6 +219,7 @@ struct System *NewSystem(struct XedMachineMode mode) {
     return 0;
   }
   memset(s, 0, sizeof(*s));
+  s->abi = &kX86Abi;
   s->mode = mode;
   if (s->mode.omode == XED_MODE_REAL) {
     u8 *real =

@@ -28,6 +28,7 @@
 #include <unistd.h>
 
 #include "blink/assert.h"
+#include "blink/osmemory.h"
 #include "blink/builtin.h"
 #include "blink/endian.h"
 #include "blink/errno.h"
@@ -55,7 +56,7 @@ static int IoctlTiocgwinsz(struct Machine *m, int fd, i64 addr,
   struct winsize_linux gws;
   if ((rc = fn(fd, &ws)) != -1) {
     XlatWinsizeToLinux(&gws, &ws);
-    if (CopyToUserWrite(m, addr, &gws, sizeof(gws)) == -1) rc = -1;
+    if (OsCopyOut(m, addr, &gws, sizeof(gws)) == -1) rc = -1;
   }
   return rc;
 }
@@ -64,7 +65,7 @@ static int IoctlTiocswinsz(struct Machine *m, int fd, i64 addr,
                            int fn(int, const struct winsize *)) {
   struct winsize ws;
   struct winsize_linux gws;
-  if (CopyFromUserRead(m, &gws, addr, sizeof(gws)) == -1) return -1;
+  if (OsCopyIn(m, &gws, addr, sizeof(gws)) == -1) return -1;
   XlatWinsizeToHost(&ws, &gws);
   return fn(fd, &ws);
 }
@@ -76,7 +77,7 @@ static int IoctlTcgets(struct Machine *m, int fd, i64 addr,
   struct termios_linux gtio;
   if ((rc = fn(fd, &tio)) != -1) {
     XlatTermiosToLinux(&gtio, &tio);
-    if (CopyToUserWrite(m, addr, &gtio, sizeof(gtio)) == -1) rc = -1;
+    if (OsCopyOut(m, addr, &gtio, sizeof(gtio)) == -1) rc = -1;
   }
   return rc;
 }
@@ -85,7 +86,7 @@ static int IoctlTcsets(struct Machine *m, int fd, int request, i64 addr,
                        int fn(int, int, const struct termios *)) {
   struct termios tio;
   struct termios_linux gtio;
-  if (CopyFromUserRead(m, &gtio, addr, sizeof(gtio)) == -1) return -1;
+  if (OsCopyIn(m, &gtio, addr, sizeof(gtio)) == -1) return -1;
   XlatLinuxToTermios(&tio, &gtio);
   return fn(fd, request, &tio);
 }
@@ -98,7 +99,7 @@ static int IoctlTiocgpgrp(struct Machine *m, int fd, i64 addr) {
   errno = ENOTTY;
   return -1;
 #endif
-  if (!(pgrp = (u8 *)SchlepW(m, addr, 4))) return -1;
+  if (!(pgrp = (u8 *)OsWrite(m, addr, 4))) return -1;
   if ((rc = VfsTcgetpgrp(fd)) == -1) return -1;
   Write32(pgrp, rc);
   return 0;
@@ -106,7 +107,7 @@ static int IoctlTiocgpgrp(struct Machine *m, int fd, i64 addr) {
 
 static int IoctlTiocspgrp(struct Machine *m, int fd, i64 addr) {
   u8 *pgrp;
-  if (!(pgrp = (u8 *)SchlepR(m, addr, 4))) return -1;
+  if (!(pgrp = (u8 *)OsRead(m, addr, 4))) return -1;
   return VfsTcsetpgrp(fd, Read32(pgrp));
 }
 
@@ -125,9 +126,9 @@ static int IoctlSiocgifconf(struct Machine *m, int systemfd, i64 ifconf_addr) {
   struct ifconf_linux ifconf_linux;
   const struct ifconf_linux *ifconf_linuxp;
   memset(&ifreq_linux, 0, sizeof(ifreq_linux));
-  if (!(ifconf_linuxp = (const struct ifconf_linux *)SchlepRW(
+  if (!(ifconf_linuxp = (const struct ifconf_linux *)OsReadWrite(
             m, ifconf_addr, sizeof(*ifconf_linuxp))) ||
-      !IsValidMemory(m, Read64(ifconf_linuxp->buf), Read32(ifconf_linuxp->len),
+      !OsValid(m, Read64(ifconf_linuxp->buf), Read32(ifconf_linuxp->len),
                      PROT_WRITE)) {
     return efault();
   }
@@ -164,8 +165,8 @@ static int IoctlSiocgifconf(struct Machine *m, int systemfd, i64 ifconf_addr) {
   Write32(ifconf_linux.len, len_linux);
   Write32(ifconf_linux.pad, 0);
   Write64(ifconf_linux.buf, Read64(ifconf_linuxp->buf));
-  CopyToUserWrite(m, Read64(ifconf_linux.buf), buf_linux, len_linux);
-  CopyToUserWrite(m, ifconf_addr, &ifconf_linux, sizeof(ifconf_linux));
+  OsCopyOut(m, Read64(ifconf_linux.buf), buf_linux, len_linux);
+  OsCopyOut(m, ifconf_addr, &ifconf_linux, sizeof(ifconf_linux));
   return 0;
 }
 
@@ -173,11 +174,11 @@ static int IoctlSiocgifaddr(struct Machine *m, int systemfd, i64 ifreq_addr,
                             unsigned long kind) {
   struct ifreq ifreq;
   struct ifreq_linux ifreq_linux;
-  if (!IsValidMemory(m, ifreq_addr, sizeof(ifreq_linux),
+  if (!OsValid(m, ifreq_addr, sizeof(ifreq_linux),
                      PROT_READ | PROT_WRITE)) {
     return efault();
   }
-  CopyFromUserRead(m, &ifreq_linux, ifreq_addr, sizeof(ifreq_linux));
+  OsCopyIn(m, &ifreq_linux, ifreq_addr, sizeof(ifreq_linux));
   memset(ifreq.ifr_name, 0, sizeof(ifreq.ifr_name));
   memcpy(ifreq.ifr_name, ifreq_linux.name,
          MIN(sizeof(ifreq_linux.name) - 1, sizeof(ifreq.ifr_name)));
@@ -194,7 +195,7 @@ static int IoctlSiocgifaddr(struct Machine *m, int systemfd, i64 ifreq_addr,
                (struct sockaddr_storage_linux *)&ifreq_linux.addr,
                (struct sockaddr *)&ifreq.ifr_addr,
                sizeof(ifreq.ifr_addr)) == sizeof(struct sockaddr_in_linux));
-  CopyToUserWrite(m, ifreq_addr, &ifreq_linux, sizeof(ifreq_linux));
+  OsCopyOut(m, ifreq_addr, &ifreq_linux, sizeof(ifreq_linux));
   return 0;
 }
 
@@ -231,7 +232,7 @@ static int IoctlTcxonc(struct Machine *m, int fildes, int arg) {
 static int IoctlTiocgsid(struct Machine *m, int fildes, i64 addr) {
   int rc;
   u8 *sid;
-  if (!(sid = (u8 *)SchlepW(m, addr, 4))) return -1;
+  if (!(sid = (u8 *)OsWrite(m, addr, 4))) return -1;
   if ((rc = VfsTcgetsid(fildes)) != -1) {
     Write32(sid, rc);
     rc = 0;
@@ -261,7 +262,7 @@ static int IoctlTcflsh(struct Machine *m, int fildes, int queue) {
 static int IoctlSiocatmark(struct Machine *m, int fildes, i64 addr) {
   u8 *p;
   int rc;
-  if (!(p = (u8 *)SchlepW(m, addr, 4))) return -1;
+  if (!(p = (u8 *)OsWrite(m, addr, 4))) return -1;
   if ((rc = VfsSockatmark(fildes)) != -1) {
     Write32(p, rc);
     rc = 0;
@@ -274,7 +275,7 @@ static int IoctlGetInt32(struct Machine *m, int fildes, unsigned long cmd,
                          i64 addr) {
   u8 *p;
   int rc, val;
-  if (!(p = (u8 *)SchlepW(m, addr, 4))) return -1;
+  if (!(p = (u8 *)OsWrite(m, addr, 4))) return -1;
   if ((rc = VfsIoctl(fildes, cmd, &val)) != -1) {
     Write32(p, val);
   }
@@ -285,7 +286,7 @@ static int IoctlSetInt32(struct Machine *m, int fildes, unsigned long cmd,
                          i64 addr) {
   int val;
   const u8 *p;
-  if (!(p = (const u8 *)SchlepR(m, addr, 4))) return -1;
+  if (!(p = (const u8 *)OsRead(m, addr, 4))) return -1;
   val = Read32(p);
   return VfsIoctl(fildes, cmd, &val);
 }
@@ -293,7 +294,7 @@ static int IoctlSetInt32(struct Machine *m, int fildes, unsigned long cmd,
 #ifdef TIOCSTI
 static int IoctlTiocsti(struct Machine *m, int fildes, i64 addr) {
   const u8 *bytep;
-  if (!(bytep = LookupAddress(m, addr))) return efault();
+  if (!(bytep = OsWord(m, addr))) return efault();
   return VfsIoctl(fildes, TIOCSTI, (void *)bytep);
 }
 #endif

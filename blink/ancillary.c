@@ -17,6 +17,7 @@
 │ PERFORMANCE OF THIS SOFTWARE.                                                │
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/ancillary.h"
+#include "blink/osmemory.h"
 
 #include <fcntl.h>
 #include <stdlib.h>
@@ -153,7 +154,7 @@ int SendAncillary(struct Machine *m, struct msghdr *msg,
       LOGF("ancillary corrupted");
       return einval();
     }
-    if (!(gcmsg = (const struct cmsghdr_linux *)SchlepR(
+    if (!(gcmsg = (const struct cmsghdr_linux *)OsRead(
               m, Read64(gm->control) + i, sizeof(*gcmsg)))) {
       return -1;
     }
@@ -177,7 +178,7 @@ int SendAncillary(struct Machine *m, struct msghdr *msg,
     }
     if (len) {
       if (!(payload =
-                SchlepR(m, Read64(gm->control) + i + ROUNDUP(sizeof(*gcmsg), 8),
+                OsRead(m, Read64(gm->control) + i + ROUNDUP(sizeof(*gcmsg), 8),
                         ROUNDUP(len, 8)))) {
         return -1;
       }
@@ -234,8 +235,8 @@ static i64 CopyCmsg(struct Machine *m, struct msghdr_linux *gm, int level,
   Write32(gcmsg.level, level);
   Write32(gcmsg.type, type);
   control = Read64(gm->control);
-  unassert(CopyToUserWrite(m, control + i, &gcmsg, sizeof(gcmsg)) != -1);
-  unassert(CopyToUserWrite(m, control + i + hdrspace, data, len) != -1);
+  unassert(OsCopyOut(m, control + i, &gcmsg, sizeof(gcmsg)) != -1);
+  unassert(OsCopyOut(m, control + i + hdrspace, data, len) != -1);
   return hdrspace + ROUNDUP(len, 8);
 }
 

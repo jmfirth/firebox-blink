@@ -3360,9 +3360,9 @@ static void Tui(void) {
           action &= ~(CONTINUE | NEXT | FINISH | STEP);
           ReactiveDraw();
         } else if ((~m->sigmask & ((u64)1 << (SIGINT_LINUX - 1))) &&
-                   Read64(m->system->hands[SIGINT_LINUX - 1].handler) !=
+                   m->system->hands[SIGINT_LINUX - 1].handler !=
                        SIG_DFL_LINUX &&
-                   Read64(m->system->hands[SIGINT_LINUX - 1].handler) !=
+                   m->system->hands[SIGINT_LINUX - 1].handler !=
                        SIG_IGN_LINUX) {
           EnqueueSignal(m, SIGINT_LINUX);
           action |= STEP;

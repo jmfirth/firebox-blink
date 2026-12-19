@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include "blink/assert.h"
+#include "blink/osmemory.h"
 #include "blink/atomic.h"
 #include "blink/debug.h"
 #include "blink/errno.h"
@@ -71,7 +72,7 @@ static int SysTmpfile(struct Machine *m, i32 dirfildes, i64 pathaddr,
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   unassert(!sigfillset(&ss));
   unassert(!pthread_sigmask(SIG_BLOCK, &ss, &oldss));
-  if ((tmpdir = VfsOpen(GetDirFildes(dirfildes), LoadStr(m, pathaddr),
+  if ((tmpdir = VfsOpen(GetDirFildes(dirfildes), OsString(m, pathaddr),
                         O_RDONLY | O_DIRECTORY | O_CLOEXEC, 0)) != -1) {
     if (tmpdir >= lim) {
       VfsClose(tmpdir);
@@ -120,7 +121,7 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
 #endif
   if ((sysflags = XlatOpenFlags(oflags)) == -1) return -1;
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
-  if (!(path = LoadStr(m, pathaddr))) return -1;
+  if (!(path = OsString(m, pathaddr))) return -1;
   if (!(oflags & O_NOFOLLOW_LINUX)) path = GuestExeAlias(m, path);  // #J1B
   RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
   if (fildes != -1) {

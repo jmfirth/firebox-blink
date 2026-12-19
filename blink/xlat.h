@@ -12,6 +12,12 @@
 
 #include "blink/linux.h"
 
+#if defined(__APPLE__) || defined(__NetBSD__)
+#define st_atim st_atimespec
+#define st_ctim st_ctimespec
+#define st_mtim st_mtimespec
+#endif
+
 int UnXlatSiCode(int, int);
 int UnXlatOpenFlags(int);
 int UnXlatAccMode(int);
@@ -38,7 +44,6 @@ int XlatSockaddrToHost(struct sockaddr_storage *, const struct sockaddr_linux *,
                        u32);
 int XlatSockaddrToLinux(struct sockaddr_storage_linux *,
                         const struct sockaddr *, socklen_t);
-void XlatStatToLinux(struct stat_linux *, const struct stat *);
 void XlatRusageToLinux(struct rusage_linux *, const struct rusage *);
 void XlatItimervalToLinux(struct itimerval_linux *, const struct itimerval *);
 void XlatLinuxToItimerval(struct itimerval *, const struct itimerval_linux *);

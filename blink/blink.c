@@ -228,8 +228,8 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
     unassert(!m->pagelocks.i);
     unassert(!FreeVirtual(old->system, -0x800000000000, 0x1000000000000));
     for (i = 1; i <= 64; ++i) {
-      if (Read64(old->system->hands[i - 1].handler) == SIG_IGN_LINUX) {
-        Write64(m->system->hands[i - 1].handler, SIG_IGN_LINUX);
+      if (old->system->hands[i - 1].handler == SIG_IGN_LINUX) {
+        m->system->hands[i - 1].handler = SIG_IGN_LINUX;
       }
     }
     memcpy(m->system->rlim, old->system->rlim, sizeof(old->system->rlim));

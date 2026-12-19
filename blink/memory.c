@@ -23,6 +23,7 @@
 #include <sys/mman.h>
 
 #include "blink/assert.h"
+#include "blink/osmemory.h"
 #include "blink/biosrom.h"
 #include "blink/bus.h"
 #include "blink/checked.h"
@@ -670,7 +671,7 @@ char *LoadStr(struct Machine *m, i64 addr) {
 // machine free list. NULL w/ ENOMEM is returned if we're out of memory.
 char *CopyStr(struct Machine *m, i64 addr) {
   char *s;
-  if (!(s = LoadStr(m, addr))) return 0;
+  if (!(s = OsString(m, addr))) return 0;
   return (char *)AddToFreeList(m, strdup(s));
 }
 
@@ -689,7 +690,7 @@ char **CopyStrList(struct Machine *m, i64 addr) {
       free(list);
       return 0;
     }
-    CopyFromUserRead(m, b, addr + n * 8 - 8, 8);
+    OsCopyIn(m, b, addr + n * 8 - 8, 8);
     if (Read64(b)) {
       if ((s = CopyStr(m, Read64(b)))) {
         list[n - 1] = s;

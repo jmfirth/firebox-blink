@@ -50,12 +50,6 @@
 #include "blink/sigwinch.h"
 #include "blink/util.h"
 
-#if defined(__APPLE__) || defined(__NetBSD__)
-#define st_atim st_atimespec
-#define st_ctim st_ctimespec
-#define st_mtim st_mtimespec
-#endif
-
 // NSIG isn't POSIX but it's more common than SIGRTMAX which is.
 // Note: OpenBSD defines NSIG as 33, even though it only has 32.
 #ifdef NSIG
@@ -1202,27 +1196,6 @@ int XlatSockaddrToLinux(struct sockaddr_storage_linux *dst,
     errno = EAFNOSUPPORT;
     return -1;
   }
-}
-
-void XlatStatToLinux(struct stat_linux *dst, const struct stat *src) {
-  Write64(dst->dev, src->st_dev);
-  Write64(dst->ino, src->st_ino);
-  Write64(dst->nlink, src->st_nlink);
-  Write32(dst->mode, src->st_mode);
-  Write32(dst->uid, src->st_uid);
-  Write32(dst->gid, src->st_gid);
-  Write32(dst->pad_, 0);
-  Write64(dst->rdev, src->st_rdev);
-  Write64(dst->size, src->st_size);
-  Write64(dst->blksize, src->st_blksize);
-  Write64(dst->blocks, src->st_blocks);
-  Write64(dst->dev, src->st_dev);
-  Write64(dst->atim.sec, src->st_atim.tv_sec);
-  Write64(dst->atim.nsec, src->st_atim.tv_nsec);
-  Write64(dst->mtim.sec, src->st_mtim.tv_sec);
-  Write64(dst->mtim.nsec, src->st_mtim.tv_nsec);
-  Write64(dst->ctim.sec, src->st_ctim.tv_sec);
-  Write64(dst->ctim.nsec, src->st_ctim.tv_nsec);
 }
 
 void XlatRusageToLinux(struct rusage_linux *dst, const struct rusage *src) {

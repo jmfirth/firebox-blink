@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include "blink/assert.h"
+#include "blink/osmemory.h"
 #include "blink/atomic.h"
 #include "blink/endian.h"
 #include "blink/errno.h"
@@ -47,7 +48,7 @@ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
     LOGF("%s() unsupported flags: %d", "pipe2", flags & ~supported);
     return einval();
   }
-  if (!IsValidMemory(m, pipefds_addr, sizeof(fds_linux), PROT_WRITE)) {
+  if (!OsValid(m, pipefds_addr, sizeof(fds_linux), PROT_WRITE)) {
     return efault();
   }
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
@@ -79,7 +80,7 @@ int SysPipe2(struct Machine *m, i64 pipefds_addr, i32 flags) {
       UNLOCK(&m->system->fds.lock);
       Write32(fds_linux[0], fds[0]);
       Write32(fds_linux[1], fds[1]);
-      unassert(!CopyToUserWrite(m, pipefds_addr, fds_linux, sizeof(fds_linux)));
+      unassert(!OsCopyOut(m, pipefds_addr, fds_linux, sizeof(fds_linux)));
       rc = 0;
     }
   } else {
