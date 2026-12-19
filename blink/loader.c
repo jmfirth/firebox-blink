@@ -487,9 +487,15 @@ static bool LoadElf(struct Machine *m,  //
    * When the symbol-table path returns 0 entries, fall back to Phase 1.4
    * machine-code fingerprinting — see thunks.h for the rationale and the
    * per-fingerprint coverage table. */
-  FbxThunksRegisterFromElf(m->system, ehdr, esize, elf->aslr);
-  if (m->system->thunks.count == 0) {
-    FbxThunksScanFromText(m->system, ehdr, esize, elf->aslr);
+  // Both the calling convention and the fingerprints are x86-64 only.
+  // An exec across architectures must still retire the old registrations.
+  if (Read16(ehdr->machine) == EM_NEXGEN32E_) {
+    FbxThunksRegisterFromElf(m->system, ehdr, esize, elf->aslr);
+    if (m->system->thunks.count == 0) {
+      FbxThunksScanFromText(m->system, ehdr, esize, elf->aslr);
+    }
+  } else {
+    FbxThunksClear(m->system);
   }
   /* Phase 2 Tier 1: invalidate any threaded-code blocks compiled against
    * the prior thunk set / prior code mapping.  An exec() lands here with
