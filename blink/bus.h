@@ -124,8 +124,11 @@ u64 LoadPte32_(const u8 *) nosideeffect;
 bool CasPte32_(u8 *, u64, u64);
 void StorePte32_(u8 *, u64);
 
-nosideeffect static inline u64 LoadPte(const u8 *pte) {
-#if CAN_64BIT
+// wasm32 has atomic i64 even with 32-bit pointers. Page tables are
+// page-aligned and every slot is at an eight-byte offset. An acquire
+// load can observe a concurrent update, so it must not be marked pure.
+static inline u64 LoadPte(const u8 *pte) {
+#if CAN_64BIT || defined(__wasm_atomics__)
   return Little64(
       atomic_load_explicit((_Atomic(u64) *)pte, memory_order_acquire));
 #else
@@ -134,7 +137,7 @@ nosideeffect static inline u64 LoadPte(const u8 *pte) {
 }
 
 static inline void StorePte(u8 *pte, u64 val) {
-#if CAN_64BIT
+#if CAN_64BIT || defined(__wasm_atomics__)
   atomic_store_explicit((_Atomic(u64) *)pte, Little64(val),
                         memory_order_release);
 #else
@@ -143,7 +146,7 @@ static inline void StorePte(u8 *pte, u64 val) {
 }
 
 static inline bool CasPte(u8 *pte, u64 oldval, u64 newval) {
-#if CAN_64BIT
+#if CAN_64BIT || defined(__wasm_atomics__)
   oldval = Little64(oldval);
   return atomic_compare_exchange_strong_explicit(
       (_Atomic(u64) *)pte, &oldval, Little64(newval),  //

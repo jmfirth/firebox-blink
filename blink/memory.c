@@ -69,6 +69,20 @@ u8 *GetPageAddress(struct System *s, u64 entry, bool is_cr3) {
   }
 }
 
+// Mapping edits already exclude fork via mmap_lock. Faults and page
+// pins can race a copying fork outside that lock. Keep these writers
+// serialized with Fork's g_ptelock even when wasm32 uses atomic PTEs.
+static bool CasWalkPte(u8 *slot, u64 oldval, u64 newval) {
+#if !CAN_64BIT && defined(__wasm_atomics__)
+  LOCK(&g_ptelock);
+  bool changed = CasPte(slot, oldval, newval);
+  UNLOCK(&g_ptelock);
+  return changed;
+#else
+  return CasPte(slot, oldval, newval);
+#endif
+}
+
 u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
   u64 x, page;
   unassert(entry & PAGE_RSRV);
@@ -83,7 +97,7 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
       // a file-mapped page is being accessed for the first time
       unassert((entry & (PAGE_HOST | PAGE_MAP)) == (PAGE_HOST | PAGE_MAP));
       x = entry & ~PAGE_RSRV;
-      if (CasPte(pslot, entry, x)) {
+      if (CasWalkPte(pslot, entry, x)) {
         m->system->memstat.committed += 1;
         m->system->memstat.reserved -= 1;
         m->system->rss += 1;
@@ -99,7 +113,7 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
         break;
       }
       x = (page & (PAGE_TA | PAGE_HOST)) | (entry & ~(PAGE_TA | PAGE_RSRV));
-      if (CasPte(pslot, entry, x)) {
+      if (CasWalkPte(pslot, entry, x)) {
         m->system->memstat.committed += 1;
         m->system->memstat.reserved -= 1;
         entry = x;
@@ -156,7 +170,7 @@ static void ReleasePageLock(u8 *pslot) {
     entry = LoadPte(pslot);
     unassert(entry & PAGE_V);
     unassert(entry & PAGE_LOCKS);
-  } while (!CasPte(pslot, entry, entry - PAGE_LOCK));
+  } while (!CasWalkPte(pslot, entry, entry - PAGE_LOCK));
 }
 
 static bool HasOutdatedPageLocks(struct Machine *m) {
@@ -234,7 +248,7 @@ TryAgain:
   // this prevents race conditions w/ munmap
   if (m->insyscall && !m->nofault && !HasPageLock(m, page)) {
     if ((entry & PAGE_LOCKS) < PAGE_LOCKS) {
-      if (CasPte(pslot, entry, entry + PAGE_LOCK)) {
+      if (CasWalkPte(pslot, entry, entry + PAGE_LOCK)) {
         unassert(LoadPte(pslot) & PAGE_LOCKS);
         if (RecordPageLock(m, page, pslot)) {
           entry += PAGE_LOCK;
