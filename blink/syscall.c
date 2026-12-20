@@ -454,6 +454,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
   int pid, newpid = 0;
   _Atomic(int) *ctid_ptr;
   unassert(!m->path.jb);
+#ifdef BLINK_A64
+  SnapshotGuestProcs(m);
+#endif
   // NOTES ON THE LOCKING TOPOLOGY
   // exec_lock must come before sig_lock (see dup3)
   // exec_lock must come before fds.lock (see dup3)
@@ -511,6 +514,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     UNLOCK(&m->system->sig_lock);
     UNLOCK(&m->system->exec_lock);
   }
+#ifdef BLINK_A64
+  SettleGuestProcs(m, !pid);
+#endif
   if (!pid) {
     newpid = getpid();
     if (stack) {
@@ -2962,7 +2968,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
 #ifdef BLINK_A64
-  if (proc) return ReadGuestProc(m, proc, addr, size, -1, false);
+  if (proc) return ReadGuestProc(m, fildes, proc, addr, size, -1, false);
 #endif
   if (size) {
     InitIovs(&iv);
@@ -3045,7 +3051,7 @@ static i64 SysPread(struct Machine *m, i32 fildes, i64 addr, u64 size,
   struct GuestProc *proc = fd ? fd->proc : 0;
   if (proc) ++proc->refs;
   UNLOCK(&m->system->fds.lock);
-  if (proc) return ReadGuestProc(m, proc, addr, size, (i64)offset < 0 ? -2 : (i64)offset, false);
+  if (proc) return ReadGuestProc(m, fildes, proc, addr, size, (i64)offset < 0 ? -2 : (i64)offset, false);
 #endif
   if (size) {
     InitIovs(&iv);
@@ -3112,7 +3118,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
 #ifdef BLINK_A64
-  if (proc) return ReadGuestProc(m, proc, iovaddr, iovlen, offset, true);
+  if (proc) return ReadGuestProc(m, fildes, proc, iovaddr, iovlen, offset, true);
 #endif
   if (iovlen) {
     InitIovs(&iv);
@@ -3234,7 +3240,7 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
     LOCK(&m->system->fds.lock);
     if ((fd = GetFd(&m->system->fds, in_fd)) && (proc = fd->proc)) ++proc->refs;
     UNLOCK(&m->system->fds.lock);
-    if (proc) return SendGuestProc(m, proc, out_fd, offsetp, count);
+    if (proc) return SendGuestProc(m, in_fd, proc, out_fd, offsetp, count);
   }
 #endif
   for (toto = 0; toto < count;) {
@@ -3385,12 +3391,12 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
 #ifdef BLINK_A64
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes)) && fd->proc) {
-    if (whence == SEEK_CUR_LINUX && offset <= INT64_MAX - fd->proc->pos)
-      offset += fd->proc->pos;
-    else if (whence != SEEK_SET_LINUX) offset = -1;
-    if (offset >= 0) fd->proc->pos = offset;
+    // the host descriptor keeps the offset; a record has no end to seek from
+    rc = whence == SEEK_SET_LINUX || whence == SEEK_CUR_LINUX
+             ? VfsSeek(fildes, offset, XlatWhence(whence))
+             : einval();
     UNLOCK(&m->system->fds.lock);
-    return offset < 0 ? einval() : offset;
+    return rc;
   }
   UNLOCK(&m->system->fds.lock);
 #endif

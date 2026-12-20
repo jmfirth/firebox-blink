@@ -64,8 +64,11 @@ int SysDup(struct Machine *, i32, i32, i32, i32);
 int SysOpenat(struct Machine *, i32, i64, i32, i32);
 #ifdef BLINK_A64
 struct GuestProc;
-i64 ReadGuestProc(struct Machine *, struct GuestProc *, i64, u64, i64, bool);
-i64 SendGuestProc(struct Machine *, struct GuestProc *, int, u8 *, u64);
+i64 ReadGuestProc(struct Machine *, int, struct GuestProc *, i64, u64, i64,
+                  bool);
+void SnapshotGuestProcs(struct Machine *);
+void SettleGuestProcs(struct Machine *, bool);
+i64 SendGuestProc(struct Machine *, int, struct GuestProc *, int, u8 *, u64);
 #endif
 const char *GuestExeAlias(struct Machine *, const char *);
 int SysPipe2(struct Machine *, i64, i32);

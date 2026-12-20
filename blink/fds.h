@@ -34,13 +34,21 @@ struct FdCb {
 #include "blink/atomic.h"
 #include "blink/buffer.h"
 
-// Shared by dup. The offset and partial record are protected by fds.lock.
+// What a guest proc descriptor describes: one record of one task of this
+// process (tid), or of the machine (cpuinfo, tid 0). Shared by dup, and
+// protected by fds.lock. The offset is the host descriptor's own, so it is
+// shared across fork as any descriptor's is. A descriptor inherited through
+// fork goes on describing the process that opened it: the child holds that
+// process's record as it stood at the fork (frozen) and never its own.
 // Close drops its reference after unlinking the descriptor from that list.
 struct GuestProc {
   _Atomic(int) refs;
   const char *kind;
-  i64 pos;
+  int tid;
+  bool frozen;
+  bool marked;
   struct Buffer record;
+  struct Buffer atfork;
 };
 void DropGuestProc(struct GuestProc *);
 #endif

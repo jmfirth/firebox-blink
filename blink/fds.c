@@ -121,6 +121,7 @@ int CountFds(struct Fds *fds) {
 void DropGuestProc(struct GuestProc *proc) {
   if (proc && !--proc->refs) {
     free(proc->record.p);
+    free(proc->atfork.p);
     free(proc);
   }
 }

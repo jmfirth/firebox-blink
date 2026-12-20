@@ -118,69 +118,79 @@ static int SysTmpfile(struct Machine *m, i32 dirfildes, i64 pathaddr,
 }
 
 #ifdef BLINK_A64
-// Folds ".", ".." and repeated slashes out of an absolute path, in place.
-static void FoldPath(char *path) {
-  char *out = path, *in = path, *end;
-  while (*in) {
-    while (*in == '/') ++in;
-    for (end = in; *end && *end != '/';) ++end;
-    if (end - in == 2 && in[0] == '.' && in[1] == '.') {
-      while (out > path && *--out != '/') {
-      }
-    } else if (end > in && !(end - in == 1 && in[0] == '.')) {
-      *out++ = '/';
-      memmove(out, in, end - in);
-      out += end - in;
-    }
-    in = end;
-  }
-  if (out == path) *out++ = '/';
-  *out = 0;
+static bool SameFile(int dirfd, const char *path, const char *as) {
+  struct stat a, b;
+  return !VfsStat(dirfd, path, &a, 0) && !VfsStat(AT_FDCWD, as, &b, 0) &&
+         a.st_dev == b.st_dev && a.st_ino == b.st_ino;
+}
+
+// Splits the last component off a path: "a/b//" is "b" in "a/". Returns the
+// directory ("." for a bare name), to be freed.
+static char *SplitPath(const char *path, const char **name, size_t *len) {
+  size_t end = strlen(path), start;
+  while (end && path[end - 1] == '/') --end;
+  for (start = end; start && path[start - 1] != '/';) --start;
+  *name = path + start;
+  *len = end - start;
+  return start ? strndup(path, start) : strdup(".");
+}
+
+static bool HasThread(struct System *s, int tid) {
+  bool found = false;
+  LOCK(&s->machines_lock);
+  for (struct Dll *e = dll_first(s->machines); e; e = dll_next(s->machines, e))
+    found |= MACHINE_CONTAINER(e)->tid == tid;
+  UNLOCK(&s->machines_lock);
+  return found;
 }
 
 // The proc files that describe the guest program instead of the wasm
-// instance running it. A name is resolved against its directory descriptor
-// or the working directory and folded first, so openat(dirfd, "status") and
-// "../self/stat" reach the same record as the plain absolute path. A path
-// that gets there through a symlink of its own does not. Returns the
-// record's kind, or null for a file the runtime serves.
+// instance running it. Nothing is decided from the spelling of the path.
+// The file system resolves the directory the name is in, as it would for
+// any open, so a missing component, a symlink, ".." and a directory
+// descriptor all mean what they mean on Linux; the directory is then
+// recognised by identity, as the runtime's /proc or its /proc/self. The
+// runtime has no directory per thread, so thread-self and task/<tid> are
+// taken as names inside those two. Only the last name is compared, and a
+// record reached through a symlink to the file itself is not recognised.
+// Returns the record's kind and the task it describes, or null for a file
+// the runtime serves.
 static const char *GuestProcKind(struct Machine *m, int dirfildes,
-                                 const char *path) {
+                                 const char *path, int *tid) {
   static const char *const kKinds[] = {"statm", "status", "smaps", "maps",
                                        "stat",  "auxv",   "comm",  "cmdline"};
   struct System *s = m->system;
-  const char *kind = 0;
-  char *joined = 0;
-  if (path[0] != '/') {
-    const char *dir;
-    char cwd[PATH_MAX + 1];
-    LOCK(&s->fds.lock);
-    if ((dir = GetDirFildesPath(s, dirfildes)) && dir[0] == '/') {
-      joined = JoinPath(dir, path);
-    } else if (dir && !strcmp(dir, ".") && VfsGetcwd(cwd, sizeof(cwd))) {
-      joined = JoinPath(cwd, path);
+  const char *kind = 0, *name, *sub;
+  size_t len, sublen;
+  int dirfd = GetDirFildes(dirfildes);
+  char *dir = SplitPath(path, &name, &len), *up = 0, *upup = 0;
+  for (size_t i = 0; i < ARRAYLEN(kKinds); ++i) {
+    if (len == strlen(kKinds[i]) && !memcmp(name, kKinds[i], len)) kind = kKinds[i];
+  }
+  *tid = 0;
+  if (len == 7 && !memcmp(name, "cpuinfo", 7)) {
+    kind = dir && SameFile(dirfd, dir, "/proc") ? "cpuinfo" : 0;
+  } else if (kind && dir) {
+    if (SameFile(dirfd, dir, "/proc/self")) {
+      *tid = s->pid;
+    } else if ((up = SplitPath(dir, &sub, &sublen)) && sublen == 11 &&
+               !memcmp(sub, "thread-self", 11) && SameFile(dirfd, up, "/proc")) {
+      *tid = m->tid;
+    } else if (up && sublen && sublen < 11 && strspn(sub, "0123456789") == sublen) {
+      int task = atoi(sub);
+      if ((upup = SplitPath(up, &sub, &sublen)) && sublen == 4 &&
+          !memcmp(sub, "task", 4) && SameFile(dirfd, upup, "/proc/self") &&
+          HasThread(s, task)) {
+        *tid = task;
+      }
     }
-    UNLOCK(&s->fds.lock);
+    if (!*tid) kind = 0;
   } else {
-    joined = strdup(path);
+    kind = 0;
   }
-  if (!(path = joined)) return 0;
-  FoldPath(joined);
-  if (!strcmp(path, "/proc/cpuinfo")) {
-    kind = "cpuinfo";
-  } else if (!strncmp(path, "/proc/", 6)) {
-    char pid[24];
-    const char *name = path + 6;
-    int n = snprintf(pid, sizeof(pid), "%d/", s->pid);
-    if (!strncmp(name, "self/", 5)) name += 5;
-    else if (!strncmp(name, "thread-self/", 12)) name += 12;
-    else if (!strncmp(name, pid, n)) name += n;
-    else name = 0;
-    for (size_t i = 0; name && i < ARRAYLEN(kKinds); ++i) {
-      if (!strcmp(name, kKinds[i])) kind = kKinds[i];
-    }
-  }
-  free(joined);
+  free(upup);
+  free(up);
+  free(dir);
   return kind;
 }
 
@@ -193,10 +203,52 @@ static int CountThreads(struct System *s) {
   return threads;
 }
 
+// The task a record describes, as it is while the record is rendered.
+struct GuestTask {
+  int tid;
+  char comm[16];
+  u64 sigmask;
+  u64 pending;
+};
+
+// The process's records are its first thread's. Linux keeps that thread's
+// name and mask after it exits. Here they go with it, and the thread that
+// reads stands in.
+static bool FindGuestTask(struct Machine *m, int tid, struct GuestTask *t) {
+  struct System *s = m->system;
+  struct Machine *it, *found = 0;
+  LOCK(&s->machines_lock);
+  for (struct Dll *e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
+    if ((it = MACHINE_CONTAINER(e))->tid == tid) found = it;
+  }
+  if (!found && tid == s->pid) found = m;
+  if (found) {
+    t->tid = tid;
+    memcpy(t->comm, found->comm, sizeof(t->comm));
+    t->comm[sizeof(t->comm) - 1] = 0;
+    t->sigmask = found->sigmask;
+    t->pending = found->signals;
+  }
+  UNLOCK(&s->machines_lock);
+  return !!found;
+}
+
+static void GuestDispositions(struct System *s, u64 *ign, u64 *caught) {
+  *ign = *caught = 0;
+  LOCK(&s->sig_lock);
+  for (int i = 0; i < 64; ++i) {
+    if (s->hands[i].handler == 1) *ign |= (u64)1 << i;
+    if (s->hands[i].handler > 1) *caught |= (u64)1 << i;
+  }
+  UNLOCK(&s->sig_lock);
+}
+
 // The runtime's stat line is right about what the guest shares with its
-// instance: ids, state, times and start time. Its name, thread count, size
-// and resident set are the instance's own, so those four are the guest's.
-static void GuestStat(struct Machine *m, struct Buffer *b, long vss, long rss) {
+// instance: process ids, state, times and start time. Its name, thread
+// count, size, resident set and the four signal sets are the instance's
+// own, so those are the guest's, and a thread's line leads with its id.
+static void GuestStat(struct Machine *m, const struct GuestTask *t,
+                      struct Buffer *b, long vss, long rss) {
   char line[1024];
   ssize_t got;
   size_t n = 0;
@@ -211,9 +263,9 @@ static void GuestStat(struct Machine *m, struct Buffer *b, long vss, long rss) {
   line[n] = 0;
   char *open = strchr(line, '('), *close = strrchr(line, ')');
   if (!open || !close) return;
-  AppendData(b, line, open + 1 - line);
-  AppendStr(b, m->comm);
-  AppendChar(b, ')');
+  u64 ign, caught, low = 0x7fffffff;  // Linux prints 31 signals of each set
+  GuestDispositions(m->system, &ign, &caught);
+  AppendFmt(b, "%d (%s)", t->tid, t->comm);
   for (char *p = close + 1; *p == ' ';) {
     char *q = p + 1;
     while (*q && *q != ' ' && *q != '\n') ++q;
@@ -227,6 +279,18 @@ static void GuestStat(struct Machine *m, struct Buffer *b, long vss, long rss) {
       case 24:
         AppendFmt(b, " %ld", rss);
         break;
+      case 31:
+        AppendFmt(b, " %" PRIu64, t->pending & low);
+        break;
+      case 32:
+        AppendFmt(b, " %" PRIu64, t->sigmask & low);
+        break;
+      case 33:
+        AppendFmt(b, " %" PRIu64, ign & low);
+        break;
+      case 34:
+        AppendFmt(b, " %" PRIu64, caught & low);
+        break;
       default:
         AppendData(b, p, q - p);
         break;
@@ -236,10 +300,11 @@ static void GuestStat(struct Machine *m, struct Buffer *b, long vss, long rss) {
   AppendChar(b, '\n');
 }
 
-static void GuestStatus(struct Machine *m, struct Buffer *b) {
+static void GuestStatus(struct Machine *m, const struct GuestTask *t,
+                        struct Buffer *b) {
   struct System *s = m->system;
   AppendStr(b, "Name:\t");
-  for (const char *p = m->comm; *p; ++p) {
+  for (const char *p = t->comm; *p; ++p) {
     if (*p == '\n') AppendStr(b, "\\n");
     else if (*p == '\\') AppendStr(b, "\\\\");
     else AppendChar(b, *p);
@@ -258,7 +323,7 @@ static void GuestStatus(struct Machine *m, struct Buffer *b) {
   AppendFmt(b, "\nState:\tR (running)\nTgid:\t%d\nNgid:\t0\nPid:\t%d\n"
                "PPid:\t%d\nTracerPid:\t0\nUid:\t%u\t%u\t%u\t%u\n"
                "Gid:\t%u\t%u\t%u\t%u\nGroups:\t",
-            s->pid, s->pid, getppid(), uid, euid, saved_uid, euid,
+            s->pid, t->tid, getppid(), uid, euid, saved_uid, euid,
             gid, egid, saved_gid, egid);
   int count = getgroups(0, 0);
   gid_t *groups;
@@ -268,7 +333,7 @@ static void GuestStatus(struct Machine *m, struct Buffer *b) {
     free(groups);
   }
   AppendFmt(b, "\nNStgid:\t%d\nNSpid:\t%d\nNSpgid:\t%d\nNSsid:\t%d\n",
-            s->pid, s->pid, getpgrp(), getsid(0));
+            s->pid, t->tid, getpgrp(), getsid(0));
   int cpus = GetCpuCount();
   AppendStr(b, "Cpus_allowed:\t");
   int hi = (cpus - 1) % 32 + 1;
@@ -278,40 +343,40 @@ static void GuestStatus(struct Machine *m, struct Buffer *b) {
   if (cpus > 1) AppendFmt(b, "-%d", cpus - 1);
   AppendChar(b, '\n');
   int threads = CountThreads(s);
-  u64 ign = 0, caught = 0;
-  LOCK(&s->sig_lock);
-  for (int i = 0; i < 64; ++i) {
-    if (s->hands[i].handler == 1) ign |= (u64)1 << i;
-    if (s->hands[i].handler > 1) caught |= (u64)1 << i;
-  }
-  UNLOCK(&s->sig_lock);
+  u64 ign, caught;
+  GuestDispositions(s, &ign, &caught);
   AppendFmt(b, "Threads:\t%d\nSigBlk:\t%016" PRIx64 "\nSigIgn:\t%016" PRIx64
-               "\nSigCgt:\t%016" PRIx64 "\n", threads, (u64)m->sigmask, ign, caught);
+               "\nSigCgt:\t%016" PRIx64 "\n", threads, t->sigmask, ign, caught);
 }
 
-static void GuestMemory(struct Machine *m, const char *kind, struct Buffer *b) {
+// Renders a record. False if the task it describes is gone (ESRCH).
+static bool GuestRecord(struct Machine *m, const struct GuestProc *proc,
+                        struct Buffer *b) {
   struct System *s = m->system;
+  const char *kind = proc->kind;
+  struct GuestTask task, *t = &task;
   long vss = 0, resident = 0;
   if (!strcmp(kind, "cpuinfo")) {
     // One record per processor the guest can be scheduled on: the count
     // status and sched_getaffinity report. HWCAP is empty, so Features is.
     for (int i = 0, cpus = GetCpuCount(); i < cpus; ++i)
       AppendFmt(b, "processor\t: %d\nFeatures\t:\nCPU architecture: 8\n\n", i);
-    return;
+    return true;
   }
+  if (!FindGuestTask(m, proc->tid, t)) return false;
   if (!strcmp(kind, "auxv")) {
     AppendData(b, (const char *)s->auxv, s->auxv_size);  // as captured at exec
-    return;
+    return true;
   }
   if (!strcmp(kind, "cmdline")) {
     AppendData(b, s->cmdline, s->cmdline_size);  // as captured at exec
-    return;
+    return true;
   }
   if (!strcmp(kind, "comm")) {
-    AppendFmt(b, "%s\n", m->comm);
-    return;
+    AppendFmt(b, "%s\n", t->comm);
+    return true;
   }
-  if (!strcmp(kind, "status")) GuestStatus(m, b);
+  if (!strcmp(kind, "status")) GuestStatus(m, t, b);
   LOCK(&s->mmap_lock);
   if (!strcmp(kind, "smaps") || !strcmp(kind, "maps")) {
     GuestSmaps(s, b, kind[0] == 's');
@@ -343,14 +408,81 @@ static void GuestMemory(struct Machine *m, const char *kind, struct Buffer *b) {
     }
   }
   UNLOCK(&s->mmap_lock);
-  if (!strcmp(kind, "stat")) GuestStat(m, b, vss, resident);
+  if (!strcmp(kind, "stat")) GuestStat(m, t, b, vss, resident);
+  return true;
+}
+
+// Fork. The child's copy of every descriptor open on a record of this
+// process must go on describing this process, which the child cannot ask
+// later. So the records are rendered here, before the fork, and the child
+// keeps them: they are true of the parent at the moment the two parted.
+// The parent drops them again. A descriptor some other thread opens in
+// between has no snapshot, and reads in the child as its task being gone.
+void SnapshotGuestProcs(struct Machine *m) {
+  struct System *s = m->system;
+  struct GuestProc **all = 0, *p;
+  int n = 0;
+  if (s->abi != A64OsAbi()) return;
+  LOCK(&s->fds.lock);
+  for (struct Dll *e = dll_first(s->fds.list); e; e = dll_next(s->fds.list, e)) {
+    if ((p = FD_CONTAINER(e)->proc) && p->tid && !p->frozen && !p->marked) {
+      unassert(all = realloc(all, (n + 1) * sizeof(*all)));
+      p->marked = true;
+      ++p->refs;
+      all[n++] = p;
+    }
+  }
+  UNLOCK(&s->fds.lock);
+  for (int i = 0; i < n; ++i) {
+    struct Buffer b = {0};
+    if (!GuestRecord(m, all[i], &b)) {
+      free(b.p);
+      b = (struct Buffer){0};
+    }
+    LOCK(&s->fds.lock);
+    free(all[i]->atfork.p);
+    all[i]->atfork = b;
+    all[i]->marked = false;
+    UNLOCK(&s->fds.lock);
+    DropGuestProc(all[i]);
+  }
+  free(all);
+}
+
+void SettleGuestProcs(struct Machine *m, bool child) {
+  struct System *s = m->system;
+  struct GuestProc *p;
+  if (s->abi != A64OsAbi()) return;
+  LOCK(&s->fds.lock);
+  for (struct Dll *e = dll_first(s->fds.list); e; e = dll_next(s->fds.list, e)) {
+    if (!(p = FD_CONTAINER(e)->proc) || !p->tid) continue;
+    if (child && !p->frozen) {
+      free(p->record.p);
+      p->record = p->atfork;
+      p->atfork = (struct Buffer){0};
+      p->frozen = true;
+    } else if (!child) {
+      free(p->atfork.p);
+      p->atfork = (struct Buffer){0};
+    }
+  }
+  UNLOCK(&s->fds.lock);
+}
+
+// The offset of a guest proc descriptor is its host descriptor's, which is
+// how parent and child come to share it. Called with fds.lock held, and
+// only while fildes is still this record's descriptor.
+static i64 GuestProcTell(struct System *s, int fildes, struct GuestProc *proc) {
+  struct Fd *fd = GetFd(&s->fds, fildes);
+  if (!fd || fd->proc != proc) return ebadf();
+  return VfsSeek(fildes, 0, SEEK_CUR);
 }
 
 // sendfile from a guest proc descriptor. The descriptor's own bytes belong
 // to the runtime's record of the instance and must never reach the guest.
 // Linux can splice cpuinfo and answers EINVAL for a per-process record.
-i64 SendGuestProc(struct Machine *m, struct GuestProc *proc, int out_fd,
-                  u8 *offsetp, u64 count) {
+i64 SendGuestProc(struct Machine *m, int fildes, struct GuestProc *proc,
+                  int out_fd, u8 *offsetp, u64 count) {
   struct Buffer b = {0};
   struct System *s = m->system;
   i64 rc = 0, pos;
@@ -359,11 +491,12 @@ i64 SendGuestProc(struct Machine *m, struct GuestProc *proc, int out_fd,
     DropGuestProc(proc);
     return einval();
   }
-  GuestMemory(m, proc->kind, &b);
+  GuestRecord(m, proc, &b);
   LOCK(&s->fds.lock);
-  pos = offsetp ? (i64)Read64(offsetp) : proc->pos;
+  pos = offsetp ? (i64)Read64(offsetp) : GuestProcTell(s, fildes, proc);
   UNLOCK(&s->fds.lock);
-  while (count && pos < b.i) {
+  if (pos < 0) rc = -1;
+  while (pos >= 0 && count && pos < b.i) {
     size_t n = MIN(count, (u64)(b.i - pos));
     if ((wrote = VfsWrite(out_fd, b.p + pos, n)) == -1) {
       if (!rc) rc = -1;
@@ -373,10 +506,12 @@ i64 SendGuestProc(struct Machine *m, struct GuestProc *proc, int out_fd,
     rc += wrote;
     count -= wrote;
   }
-  LOCK(&s->fds.lock);
-  if (offsetp) Write64(offsetp, pos);
-  else proc->pos = pos;
-  UNLOCK(&s->fds.lock);
+  if (pos >= 0) {
+    LOCK(&s->fds.lock);
+    if (offsetp) Write64(offsetp, pos);
+    else if (GuestProcTell(s, fildes, proc) >= 0) VfsSeek(fildes, pos, SEEK_SET);
+    UNLOCK(&s->fds.lock);
+  }
   free(b.p);
   DropGuestProc(proc);
   return rc;
@@ -385,8 +520,8 @@ i64 SendGuestProc(struct Machine *m, struct GuestProc *proc, int out_fd,
 // Generate before pinning output pages. Unmap waits for pins with
 // mmap_lock held. Neither mmap_lock nor a provider call may be acquired
 // under fds.lock. Commit the offset and record together after pinning.
-i64 ReadGuestProc(struct Machine *m, struct GuestProc *proc, i64 addr,
-                  u64 size, i64 offset, bool vector) {
+i64 ReadGuestProc(struct Machine *m, int fildes, struct GuestProc *proc,
+                  i64 addr, u64 size, i64 offset, bool vector) {
   struct Buffer fresh = {0};
   struct Iovs iv;
   struct System *s = m->system;
@@ -397,8 +532,12 @@ i64 ReadGuestProc(struct Machine *m, struct GuestProc *proc, i64 addr,
     goto done;
   }
   // Continue partial reads from the same record. A rewind or positioned
-  // read fetches current figures, including changes since open.
-  GuestMemory(m, proc->kind, &fresh);
+  // read fetches current figures, including changes since open. A frozen
+  // record is all there is of a process this one was forked from.
+  if (!proc->frozen && !GuestRecord(m, proc, &fresh)) {
+    rc = esrch();
+    goto done;
+  }
   InitIovs(&iv);
   if ((vector ? AppendIovsGuest(m, &iv, addr, size, PROT_WRITE)
               : AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) == -1) {
@@ -406,21 +545,27 @@ i64 ReadGuestProc(struct Machine *m, struct GuestProc *proc, i64 addr,
   } else {
     LOCK(&s->arm_lock);
     LOCK(&s->fds.lock);
-    i64 pos = offset == -1 ? proc->pos : offset;
-    if (offset == -1 && fresh.p && (!pos || !proc->record.p)) {
-      struct Buffer old = proc->record;
-      proc->record = fresh;
-      fresh = old;
+    i64 pos = offset == -1 ? GuestProcTell(s, fildes, proc) : offset;
+    if (pos < 0) {
+      rc = -1;
+    } else if (proc->frozen && !proc->record.p) {
+      rc = esrch();
+    } else {
+      if (!proc->frozen && offset == -1 && fresh.p && (!pos || !proc->record.p)) {
+        struct Buffer old = proc->record;
+        proc->record = fresh;
+        fresh = old;
+      }
+      struct Buffer *b = proc->frozen || offset == -1 ? &proc->record : &fresh;
+      for (unsigned i = 0; i < iv.i && pos < b->i; ++i) {
+        size_t n = iv.p[i].iov_len;
+        if (n > b->i - pos) n = b->i - pos;
+        memcpy(iv.p[i].iov_base, b->p + pos, n);
+        pos += n;
+        rc += n;
+      }
+      if (offset == -1) VfsSeek(fildes, pos, SEEK_SET);
     }
-    struct Buffer *b = offset == -1 ? &proc->record : &fresh;
-    for (unsigned i = 0; i < iv.i && pos < b->i; ++i) {
-      size_t n = iv.p[i].iov_len;
-      if (n > b->i - pos) n = b->i - pos;
-      memcpy(iv.p[i].iov_base, b->p + pos, n);
-      pos += n;
-      rc += n;
-    }
-    if (offset == -1) proc->pos = pos;
     UNLOCK(&s->fds.lock);
     UNLOCK(&s->arm_lock);
   }
@@ -431,13 +576,17 @@ done:
   return rc;
 }
 
-// A guest proc descriptor needs a host descriptor to stand on, and nothing
-// more: every read is answered from the guest's record. The runtime's own
-// read-only proc file serves, so that fstat sees a proc file, and so that no
-// writable directory is needed (a temporary file under /tmp made every one
-// of these opens fail on a read-only root).
-static int GuestProcOpen(int flags) {
+// A guest proc descriptor needs a host descriptor to stand on: it is what
+// fstat sees, and its offset is the record's, shared as any descriptor's
+// is. Every read is answered from the guest's record, never from the host
+// file. The runtime's own read-only proc file serves, so that no writable
+// directory is needed (a temporary file under /tmp made every one of these
+// opens fail on a read-only root). The name was a file, so with a trailing
+// slash or O_DIRECTORY the open fails as it does for any file.
+static int GuestProcOpen(const char *path, int flags) {
   int fd;
+  size_t len = strlen(path);
+  if ((len && path[len - 1] == '/') || (flags & O_DIRECTORY)) return enotdir();
   if ((flags & O_ACCMODE) != O_RDONLY) return eacces();
   do {
     fd = VfsOpen(AT_FDCWD, "/proc/self/status", O_RDONLY | (flags & O_CLOEXEC), 0);
@@ -466,9 +615,10 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
   if (!(oflags & O_NOFOLLOW_LINUX)) path = GuestExeAlias(m, path);  // #J1B
 #ifdef BLINK_A64
   const char *kind = 0;
-  if (m->system->abi == A64OsAbi()) kind = GuestProcKind(m, dirfildes, path);
+  int task = 0;
+  if (m->system->abi == A64OsAbi()) kind = GuestProcKind(m, dirfildes, path, &task);
   if (kind) {
-    fildes = GuestProcOpen(sysflags);
+    fildes = GuestProcOpen(path, sysflags);
   } else
 #endif
   {
@@ -485,6 +635,7 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
       if (kind) {
         unassert(fd->proc = calloc(1, sizeof(*fd->proc)));
         fd->proc->kind = kind;
+        fd->proc->tid = task;
         fd->proc->refs = 1;
       }
 #endif
