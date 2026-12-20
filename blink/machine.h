@@ -513,6 +513,7 @@ struct Machine {                         //
   bool canhalt;                          //
   bool metal;                            //
   bool interrupted;                      //
+  i64 partial;                           // work a call has done so far
   bool issigsuspend;                     //
   bool sigclaimed;                       // a handler waits for this call's exit
   bool claiming;                         // ConsumeSignal: find, leave pending
