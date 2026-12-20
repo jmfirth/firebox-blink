@@ -73,6 +73,7 @@ struct Fd *ForkFd(struct Fds *fds, struct Fd *fd, int fildes, int oflags) {
       fd2->path = fd->path ? strdup(fd->path) : 0;
       fd2->socktype = fd->socktype;
       fd2->norestart = fd->norestart;
+      fd2->norestart_send = fd->norestart_send;
       memcpy(&fd2->saddr, &fd->saddr, sizeof(fd->saddr));
     }
   }
@@ -152,10 +153,10 @@ static int GetFdSocketType(int fildes, int *type) {
   return VfsGetsockopt(fildes, SOL_SOCKET, SO_TYPE, type, &len);
 }
 
-static bool IsNoRestartSocket(int fildes) {
+static bool IsNoRestartSocket(int fildes, int direction) {
   struct timeval tv = {0};
   socklen_t len = sizeof(tv);
-  VfsGetsockopt(fildes, SOL_SOCKET, SO_RCVTIMEO, &tv, &len);
+  VfsGetsockopt(fildes, SOL_SOCKET, direction, &tv, &len);
   return tv.tv_sec || tv.tv_usec;
 }
 
@@ -164,7 +165,8 @@ void InheritFd(struct Fd *fd) {
   socklen_t addrlen;
   if (!fd) return;
   if (!GetFdSocketType(fd->fildes, &fd->socktype)) {
-    fd->norestart = IsNoRestartSocket(fd->fildes);
+    fd->norestart = IsNoRestartSocket(fd->fildes, SO_RCVTIMEO);
+    fd->norestart_send = IsNoRestartSocket(fd->fildes, SO_SNDTIMEO);
     addrlen = sizeof(fd->saddr);
     VfsGetsockname(fd->fildes, (struct sockaddr *)&fd->saddr, &addrlen);
   }

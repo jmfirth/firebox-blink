@@ -513,7 +513,9 @@ struct Machine {                         //
   bool metal;                            //
   bool interrupted;                      //
   bool issigsuspend;                     //
-  bool restartable;                      // deliver: a restartable call waits
+  bool sigclaimed;                       // a handler waits for this call's exit
+  bool claiming;                         // ConsumeSignal: find, leave pending
+  bool restartable;                      // the call may run again (ERESTARTSYS)
   bool tempmask;                         // sigmask is a syscall's temporary
   u64 savedmask;                         // the caller's, for its handler frame
   bool traprdtsc;                        //

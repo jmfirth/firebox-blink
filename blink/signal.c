@@ -85,8 +85,13 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
   // look for a pending signal that isn't currently masked
   while ((signals = m->signals & ~m->sigmask)) {
     sig = bsr(signals) + 1;
-    m->signals &= ~((u64)1 << (sig - 1));
     handler = m->system->hands[sig - 1].handler;
+    if (m->claiming && handler != SIG_DFL_LINUX && handler != SIG_IGN_LINUX) {
+      // a blocking call asks whether a handler is due, and leaves it pending
+      if (delivered) *delivered = sig;
+      return 0;
+    }
+    m->signals &= ~((u64)1 << (sig - 1));
     if (handler == SIG_DFL_LINUX) {
       if (IsSignalIgnoredByDefault(sig)) {
         SYS_LOGF("ignoring %s", DescribeSignal(sig));

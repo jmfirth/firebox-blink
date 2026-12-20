@@ -314,10 +314,12 @@ static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
   u64 base = Read64(m->sigaltstack.sp), size = Read64(m->sigaltstack.size);
   u32 flags = Read32(m->sigaltstack.flags);
   bool onstack = !(flags & SS_DISABLE_LINUX) && sp - base < size;
-  // From inside a blocking call, the saved context is where that call ends:
-  // x0 already holds EINTR, or for SA_RESTART on a restartable call the
-  // SVC runs again with its first argument back in x0.
+  // At the exit of a call a signal interrupted, the saved context is where
+  // that call ends: x0 holds its result, or for SA_RESTART on a restartable
+  // call that ended with EINTR the SVC runs again with its first argument
+  // back in x0 (Finish sets m->restartable for exactly that case).
   bool again = m->restartable && (a->flags & SA_RESTART_LINUX);
+  m->restartable = false;
   Info(frame, sig, code, pid, uid, status);
   if (code > 0 && (sig == SIGILL_LINUX || sig == SIGSEGV_LINUX ||
                    sig == SIGBUS_LINUX || sig == SIGTRAP_LINUX ||
@@ -437,11 +439,37 @@ static int Mincore(struct Machine *m, u64 addr, u64 len, u64 vec) {
   return 0;
 }
 
+// The exit of a call that claimed a signal: Linux's do_signal. The result
+// is in x0 by now. The handler's frame saves it as it stands, unless the
+// call ended with EINTR, may be restarted and the handler has SA_RESTART.
+// Then the frame resumes at the SVC, with its first argument back. If no
+// handler is due after all (its disposition changed meanwhile) an
+// interrupted call simply runs again. A temporary mask stays in force
+// until the handler is entered and the frame holds the caller's mask.
+static void Finish(struct Machine *m) {
+  A64State *s = &m->arm;
+  int sig, delivered = 0;
+  bool eintr = !m->interrupted && s->x[0] == (u64)-EINTR_LINUX;
+  m->sigclaimed = false;
+  m->restartable = eintr && m->restartable;
+  if ((sig = ConsumeSignal(m, &delivered, 0))) TerminateSignal(m, sig, 0);
+  m->restartable = false;
+  if (!delivered && eintr) {
+    s->x[0] = m->svc_x0;
+    s->pc -= 4;
+  }
+  if (m->tempmask) {
+    m->sigmask = m->savedmask;
+    m->tempmask = false;
+  }
+}
+
 static void Service(struct Machine *m) {
   A64State *s = &m->arm;
   struct OsCall call = {.number = a64_sysno(s)};
   for (int i = 0; i < 6; i++) call.args[i] = a64_arg(s, i);
   m->svc_x0 = s->x[0];
+  m->sigclaimed = m->restartable = false;
   if (call.number == 232)
     return Result(m, Mincore(m, call.args[0], call.args[1], call.args[2]));
   if (call.number == 435) { // clone3
@@ -474,6 +502,7 @@ static void Service(struct Machine *m) {
   OsSyscall(m, &call, m->system->abi);
   if (call.number == 25 && call.args[1] == 3 && (i64)s->x[0] >= 0)
     s->x[0] = OpenFlags(s->x[0]);
+  if (m->sigclaimed) Finish(m);
 }
 
 // A miss is serviced here, never from the interpreter. The mmap mutex

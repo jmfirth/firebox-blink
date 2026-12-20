@@ -254,10 +254,12 @@ struct OsAbi {
   void (*after_fork)(struct Machine*);
   void (*run_thread)(struct Machine*);
   // Runs a handler to its sigreturn from inside the blocking call it
-  // interrupted. Null when the ABI unwinds that call instead and enters the
-  // handler from its dispatch loop, the way a kernel returns to user mode.
-  // Its deliver then writes the call's outcome into the frame: EINTR, or
-  // with m->restartable and SA_RESTART a second run of the syscall.
+  // interrupted. Null when the ABI unwinds that call instead, the way a
+  // kernel returns to user mode. An interrupted call then only claims the
+  // signal (m->sigclaimed) and says whether it may run again
+  // (m->restartable). The ABI delivers once the call has returned and its
+  // result is known, so a call that did part of its work keeps that result,
+  // and only one that ended with EINTR is restarted, under SA_RESTART.
   void (*run_handler)(struct Machine*);
   int (*arch_prctl)(struct Machine*, int, i64);
   int (*cpu_prctl)(struct Machine*, int, i64);

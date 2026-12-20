@@ -262,6 +262,32 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
   return true;
 }
 
+// A blocking call of an ABI that unwinds was interrupted. Nothing is
+// delivered from in here, as nothing is inside a Linux system call: the
+// handler stays pending and the call returns. What it returns is its own
+// business. Usually EINTR, but a call that already did part of its work
+// reports that (one datagram of two), and a futex wait that was woken
+// reports the wake. The ABI delivers at the call's exit, where the result
+// is known. It runs the call again only if that result is EINTR, the call
+// said it may be restarted and the handler has SA_RESTART. Signals with no
+// handler are settled here, so a call they interrupt just goes on waiting.
+static bool ClaimInterrupt(struct Machine *m, bool restartable) {
+  int sig, claimed = 0;
+  if (!m->sigclaimed) {
+    do {
+      m->claiming = true;
+      sig = ConsumeSignal(m, &claimed, 0);
+      m->claiming = false;
+      if (sig) TerminateSignal(m, sig, 0);
+    } while (!claimed && (m->signals & ~m->sigmask));
+    if (!claimed) return false;
+    m->sigclaimed = true;
+  }
+  m->restartable = restartable;
+  errno = EINTR;
+  return true;
+}
+
 bool CheckInterrupt(struct Machine *m, bool restartable) {
   bool res, restart;
   int sig, delivered;
@@ -282,25 +308,17 @@ bool CheckInterrupt(struct Machine *m, bool restartable) {
     return true;
   }
   RouteSharedSignals(m);  // firebox#MQ8: one may be for this thread
+  if (!m->system->abi->run_handler) return ClaimInterrupt(m, restartable);
   // an actual i/o call just received EINTR from the kernel
 HandleSomeMoreInterrupts:
   // determine if there's any signals pending for our guest
   m->system->abi->result(m, -EINTR_LINUX);
-  m->restartable = restartable;
   sig = ConsumeSignal(m, &delivered, &restart);
-  m->restartable = false;
   if (sig) {
     TerminateSignal(m, sig, 0);
   }
   if (delivered) {
-    if (!m->system->abi->run_handler) {
-      // The frame just written holds everything sigreturn resumes, so the
-      // call ends here and its routine unwinds. The handler starts from the
-      // dispatch loop. If it leaves by siglongjmp it abandons nothing of
-      // ours: no host frame of this call is waiting for it to come back.
-      errno = EINTR;
-      res = true;
-    } else if (DeliverSignalRecursively(m, delivered)) {
+    if (DeliverSignalRecursively(m, delivered)) {
       if (restart && restartable) {
         // try to consume some more signals while we're here
         goto HandleSomeMoreInterrupts;
@@ -799,8 +817,8 @@ static int SysFutexWait(struct Machine *m,  //
       break;
     }
     // A nested handler returns here and the wait goes on to its deadline.
-    // An unwound call restarts from the SVC, which would start a relative
-    // timeout over, so there a timed wait ends with EINTR, as on Linux.
+    // An unwound wait is over. Linux restarts one without a timeout, and
+    // ends a timed one with EINTR whatever the handler's flags.
     if (CheckInterrupt(m, m->system->abi->run_handler || !timeout_addr)) {
       rc = EINTR;
       break;
@@ -2196,11 +2214,15 @@ static int SysGetpeername(struct Machine *m, int fd, i64 aa, i64 asa) {
   return SysSocketName(m, fd, aa, asa, VfsGetpeername);
 }
 
-static int GetNoRestart(struct Machine *m, int fildes, bool *norestart) {
+// A socket with a receive or send timeout ends an interrupted call of that
+// direction with EINTR even under SA_RESTART (Linux's sock_intr_errno).
+// Receive covers read, recv and accept. Send covers write, send and connect.
+static int GetNoRestart(struct Machine *m, int fildes, bool send,
+                        bool *norestart) {
   struct Fd *fd;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
-    *norestart = fd->norestart;
+    *norestart = send ? fd->norestart_send : fd->norestart;
   }
   UNLOCK(&m->system->fds.lock);
   if (!fd) return ebadf();
@@ -2452,7 +2474,7 @@ static i64 SysSendto(struct Machine *m,  //
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     socktype = fd->socktype;
-    norestart = fd->norestart;
+    norestart = fd->norestart_send;
   } else {
     socktype = 0;
     norestart = false;
@@ -2498,7 +2520,7 @@ static i64 SysRecvfrom(struct Machine *m,  //
   bool norestart = false;
   struct sockaddr_storage addr;
   if ((hostflags = XlatRecvFlags(flags)) == -1) return -1;
-  if (GetNoRestart(m, fildes, &norestart) == -1) return -1;
+  if (GetNoRestart(m, fildes, false, &norestart) == -1) return -1;
   if (CheckSockaddr(m, sockaddr_addr, sockaddr_size_addr) == -1) return -1;
   memset(&msg, 0, sizeof(msg));
   if (sockaddr_addr && sockaddr_size_addr) {
@@ -2534,7 +2556,7 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     socktype = fd->socktype;
-    norestart = fd->norestart;
+    norestart = fd->norestart_send;
   } else {
     socktype = 0;
     norestart = false;
@@ -2590,7 +2612,7 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   struct msghdr_linux gm;
   struct sockaddr_storage addr;
   if ((flags = XlatRecvFlags(flags)) == -1) return -1;
-  if (GetNoRestart(m, fildes, &norestart) == -1) return -1;
+  if (GetNoRestart(m, fildes, false, &norestart) == -1) return -1;
   if (OsCopyIn(m, &gm, msgaddr, sizeof(gm)) == -1) return -1;
   memset(&msg, 0, sizeof(msg));
   iovaddr = Read64(gm.iov);
@@ -2740,7 +2762,7 @@ static int SysConnectBind(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   socklen_t addrlen;
   bool norestart = false;
   struct sockaddr_storage addr;
-  if (GetNoRestart(m, fildes, &norestart) == -1) return -1;
+  if (GetNoRestart(m, fildes, impl == VfsConnect, &norestart) == -1) return -1;
   if ((len = LoadSockaddr(m, sockaddr_addr, sockaddr_size, &addr)) != -1) {
     addrlen = len;
     if (impl == VfsConnect) {
@@ -2855,13 +2877,15 @@ static int SysSetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   if ((sysoptname = XlatSocketOptname(level, optname)) == -1) return -1;
   if (!(optval = OsRead(m, optvaladdr, optvalsize))) return -1;
   rc = VfsSetsockopt(fildes, syslevel, sysoptname, optval, optvalsize);
-  if (rc != -1 &&                      //
-      level == SOL_SOCKET_LINUX &&     //
-      optname == SO_RCVTIMEO_LINUX &&  //
-      optvalsize >= 4) {
+  if (rc != -1 && level == SOL_SOCKET_LINUX &&
+      (optname == SO_RCVTIMEO_LINUX || optname == SO_SNDTIMEO_LINUX) &&
+      optvalsize >= 16) {
+    // a timeval: any time at all, a fraction of a second included
+    bool timed = Read64((u8 *)optval) || Read64((u8 *)optval + 8);
     LOCK(&m->system->fds.lock);
     if ((fd = GetFd(&m->system->fds, fildes))) {
-      fd->norestart = !!Read32((u8 *)optval);
+      if (optname == SO_RCVTIMEO_LINUX) fd->norestart = timed;
+      else fd->norestart_send = timed;
     }
     UNLOCK(&m->system->fds.lock);
   }
@@ -2913,6 +2937,7 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
 static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   i64 rc;
   int oflags;
+  bool norestart = false;
   struct Fd *fd;
   struct Iovs iv;
 #ifdef BLINK_A64
@@ -2928,6 +2953,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     if ((proc = fd->proc)) ++proc->refs;
 #endif
     oflags = fd->oflags;
+    norestart = fd->norestart;
   } else {
     readv_impl = 0;
     oflags = 0;
@@ -2941,7 +2967,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
-      RESTARTABLE(rc = readv_impl(fildes, iv.p, iv.i));
+      INTERRUPTIBLE(!norestart, rc = readv_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetWriteAddr(m, addr, rc);
     }
     FreeIovs(&iv);
@@ -2954,6 +2980,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
 static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   i64 rc;
   int oflags;
+  bool norestart = false;
   struct Fd *fd;
   struct Iovs iv;
   ssize_t (*writev_impl)(int, const struct iovec *, int);
@@ -2963,6 +2990,7 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     unassert(fd->cb);
     unassert(writev_impl = fd->cb->writev);
     oflags = fd->oflags;
+    norestart = fd->norestart_send;
   } else {
     writev_impl = 0;
     oflags = 0;
@@ -2973,7 +3001,7 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
-      RESTARTABLE(rc = writev_impl(fildes, iv.p, iv.i));
+      INTERRUPTIBLE(!norestart, rc = writev_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetReadAddr(m, addr, rc);
     }
     FreeIovs(&iv);
@@ -3055,6 +3083,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                       i64 offset, i32 flags) {
   i64 rc;
   int oflags;
+  bool norestart = false;
   struct Fd *fd;
   struct Iovs iv;
 #ifdef BLINK_A64
@@ -3074,6 +3103,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     if ((proc = fd->proc)) ++proc->refs;
 #endif
     oflags = fd->oflags;
+    norestart = fd->norestart;
   } else {
     readv_impl = 0;
     oflags = 0;
@@ -3089,7 +3119,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
       if (iv.i) {
         if (offset == -1) {
-          RESTARTABLE(rc = readv_impl(fildes, iv.p, iv.i));
+          INTERRUPTIBLE(!norestart, rc = readv_impl(fildes, iv.p, iv.i));
         } else if (offset < 0) {
           return einval();
         } else if (offset > NUMERIC_MAX(off_t)) {
@@ -3112,6 +3142,7 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                        i64 offset, i32 flags) {
   i64 rc;
   int oflags;
+  bool norestart = false;
   struct Fd *fd;
   struct Iovs iv;
   ssize_t (*writev_impl)(int, const struct iovec *, int);
@@ -3125,6 +3156,7 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     unassert(fd->cb);
     unassert(writev_impl = fd->cb->writev);
     oflags = fd->oflags;
+    norestart = fd->norestart_send;
   } else {
     writev_impl = 0;
     oflags = 0;
@@ -3137,7 +3169,7 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
       if (iv.i) {
         if (offset == -1) {
-          RESTARTABLE(rc = writev_impl(fildes, iv.p, iv.i));
+          INTERRUPTIBLE(!norestart, rc = writev_impl(fildes, iv.p, iv.i));
           rc = HandleSigpipe(m, rc, 0);
         } else if (offset < 0) {
           return einval();
@@ -4974,8 +5006,9 @@ TryAgain:
 // A call that waits under a temporary signal mask: sigsuspend, pselect,
 // ppoll, epoll_pwait. A handler entered from it runs under the temporary
 // mask, and its sigreturn must restore the caller's own. An ABI that
-// unwinds takes the caller's mask for the frame at delivery (Linux's
-// saved_sigmask), and from then on the mask in force is the handler's.
+// unwinds delivers at the call's exit: a call that claimed a signal leaves
+// the temporary mask in force for that, the frame takes the caller's mask
+// (Linux's saved_sigmask), and from then on the mask is the handler's.
 // With nested handlers the frame holds the temporary mask, sigreturn puts
 // that back, and the call restores the caller's mask on its way out.
 static u64 PushSigmask(struct Machine *m, u64 mask) {
@@ -4988,7 +5021,8 @@ static u64 PushSigmask(struct Machine *m, u64 mask) {
 }
 
 static void PopSigmask(struct Machine *m, u64 old) {
-  if (m->system->abi->run_handler || m->tempmask) m->sigmask = old;
+  if (!m->system->abi->run_handler && m->sigclaimed) return;
+  m->sigmask = old;
   m->tempmask = false;
   SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
 }
