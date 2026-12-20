@@ -477,11 +477,10 @@ static int Mincore(struct Machine *m, u64 addr, u64 len, u64 vec) {
 // until the handler is entered and the frame holds the caller's mask.
 static void Finish(struct Machine *m) {
   A64State *s = &m->arm;
-  int sig, delivered = 0;
   bool eintr = !m->interrupted && s->x[0] == (u64)-EINTR_LINUX;
   m->sigclaimed = false;
   m->restartable = eintr && m->restartable;
-  if ((sig = ConsumeSignal(m, &delivered, 0))) TerminateSignal(m, sig, 0);
+  int delivered = SettleSignals(m, false);
   m->restartable = false;
   if (!delivered && eintr) {
     s->x[0] = m->svc_x0;

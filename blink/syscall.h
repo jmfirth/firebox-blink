@@ -66,6 +66,7 @@ int SysOpenat(struct Machine *, i32, i64, i32, i32);
 struct GuestProc;
 i64 ReadGuestProc(struct Machine *, int, struct GuestProc *, i64, u64, i64,
                   bool);
+int SettleSignals(struct Machine *, bool);
 void SnapshotGuestProcs(struct Machine *);
 void SettleGuestProcs(struct Machine *, bool);
 i64 SendGuestProc(struct Machine *, int, struct GuestProc *, int, u8 *, u64);

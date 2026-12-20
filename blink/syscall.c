@@ -262,6 +262,23 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
   return true;
 }
 
+// Works through the pending signals until one has a handler, and returns
+// it, or 0 when none is left. Signals nothing handles are settled on the
+// way: dropped, or fatal. One of those must never be taken for "no handler
+// is due" while a handled signal is still pending behind it, so the claim
+// inside a call and the delivery at its exit both go through this loop.
+// Claiming leaves the handled signal pending. Otherwise it is delivered.
+int SettleSignals(struct Machine *m, bool claim) {
+  int sig, found = 0;
+  do {
+    m->claiming = claim;
+    sig = ConsumeSignal(m, &found, 0);
+    m->claiming = false;
+    if (sig) TerminateSignal(m, sig, 0);
+  } while (!found && (m->signals & ~m->sigmask));
+  return found;
+}
+
 // A blocking call of an ABI that unwinds was interrupted. Nothing is
 // delivered from in here, as nothing is inside a Linux system call: the
 // handler stays pending and the call returns. What it returns is its own
@@ -272,15 +289,8 @@ bool DeliverSignalRecursively(struct Machine *m, int sig) {
 // said it may be restarted and the handler has SA_RESTART. Signals with no
 // handler are settled here, so a call they interrupt just goes on waiting.
 static bool ClaimInterrupt(struct Machine *m, bool restartable) {
-  int sig, claimed = 0;
   if (!m->sigclaimed) {
-    do {
-      m->claiming = true;
-      sig = ConsumeSignal(m, &claimed, 0);
-      m->claiming = false;
-      if (sig) TerminateSignal(m, sig, 0);
-    } while (!claimed && (m->signals & ~m->sigmask));
-    if (!claimed) return false;
+    if (!SettleSignals(m, true)) return false;
     m->sigclaimed = true;
   }
   m->restartable = restartable;
