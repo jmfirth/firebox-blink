@@ -358,9 +358,9 @@ static bool GuestRecord(struct Machine *m, const struct GuestProc *proc,
   long vss = 0, resident = 0;
   if (!strcmp(kind, "cpuinfo")) {
     // One record per processor the guest can be scheduled on: the count
-    // status and sched_getaffinity report. HWCAP is empty, so Features is.
+    // status and sched_getaffinity report. Features names what HWCAP holds.
     for (int i = 0, cpus = GetCpuCount(); i < cpus; ++i)
-      AppendFmt(b, "processor\t: %d\nFeatures\t:\nCPU architecture: 8\n\n", i);
+      AppendFmt(b, "processor\t: %d\nFeatures\t: crc32\nCPU architecture: 8\n\n", i);
     return true;
   }
   if (!FindGuestTask(m, proc->tid, t)) return false;

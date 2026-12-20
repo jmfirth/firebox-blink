@@ -198,10 +198,11 @@ static void AfterFork(struct Machine *m) { a64_flush_pages(1); }
 static int Unsupported(struct Machine *m, int op, i64 arg) { return einval(); }
 
 static size_t Auxv(struct Machine *m, i64 *p) {
-  // Partial FP/SIMD coverage cannot justify either complete group.
+  // Partial FP/SIMD coverage cannot justify either complete group. The core
+  // executes all eight CRC32 and CRC32C forms, so that group is declared.
   if (p) {
     p[0] = 16;
-    p[1] = 0;
+    p[1] = 1 << 7;  // HWCAP_CRC32
     p[2] = 26;
     p[3] = 0;
   }
