@@ -116,6 +116,13 @@ void LoadArgv(struct Machine *m, char *execfn, char *prog, char **args,
   if (m->system->abi == A64OsAbi()) {
     m->system->auxv_size = (bloc + nall - p) * sizeof(*p);
     memcpy(m->system->auxv, p, m->system->auxv_size);
+    size_t size = 0;
+    for (i = 0; i < narg; ++i) size += strlen(args[i]) + 1;
+    free(m->system->cmdline);
+    unassert(m->system->cmdline = (char *)malloc(size + 1));
+    m->system->cmdline_size = size;
+    for (size = i = 0; i < narg; size += strlen(args[i++]) + 1)
+      strcpy(m->system->cmdline + size, args[i]);
   }
 #endif
   for (*--p = 0, i = nenv; i--;) *--p = PushString(m, vars[i]);

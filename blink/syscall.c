@@ -1558,6 +1558,17 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
   if (!IsValidAddrSize(virt, size)) return einval();
   if (flags & MAP_GROWSDOWN_LINUX) return enotsup();
   if ((key = Prot2Page(prot)) == (u64)-1) return einval();
+#ifdef BLINK_A64
+  if (!(flags & MAP_ANONYMOUS_LINUX)) {
+    // these proc files cannot be mapped on Linux either
+    struct Fd *fd;
+    bool proc;
+    LOCK(&m->system->fds.lock);
+    proc = (fd = GetFd(&m->system->fds, fildes)) && fd->proc;
+    UNLOCK(&m->system->fds.lock);
+    if (proc) return enodev();
+  }
+#endif
   CleanseMemory(m->system, size);
   if (m->system->rss >= GetMaxRss(m->system)) {
     LOGF("ran out of resident memory (%lx / %lx pages)", m->system->rss,
@@ -3184,6 +3195,16 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
       return eoverflow();
     }
   }
+#ifdef BLINK_A64
+  {
+    struct Fd *fd;
+    struct GuestProc *proc = 0;
+    LOCK(&m->system->fds.lock);
+    if ((fd = GetFd(&m->system->fds, in_fd)) && (proc = fd->proc)) ++proc->refs;
+    UNLOCK(&m->system->fds.lock);
+    if (proc) return SendGuestProc(m, proc, out_fd, offsetp, count);
+  }
+#endif
   for (toto = 0; toto < count;) {
     chunk = MIN(count - toto, maxchunk);
     if (offsetp) {

@@ -398,7 +398,9 @@ static int Mincore(struct Machine *m, u64 addr, u64 len, u64 vec) {
         UNLOCK(&m->system->mmap_lock);
         return -12;
       }
-      bytes[i] = !(pte & PAGE_RSRV);
+      // In core means the guest has a page there. A file page counts
+      // before its first touch, as one in the page cache does on Linux.
+      bytes[i] = !(pte & PAGE_RSRV) && (!(pte & PAGE_COLD) || (pte & PAGE_DISK));
     }
     int rc = OsCopyOut(m, vec, bytes, n);
     UNLOCK(&m->system->mmap_lock);

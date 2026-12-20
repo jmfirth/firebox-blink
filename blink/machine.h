@@ -330,6 +330,8 @@ struct System {
 #ifdef BLINK_A64
   u64 auxv[48];
   size_t auxv_size;
+  char *cmdline;  // argv as exec laid it out, each string with its NUL
+  size_t cmdline_size;
   u64 sigreturn_pc;
   pthread_mutex_t arm_lock;
   long vm_data, vm_stack, vm_exec, vm_peak;  // mmap_lock, in guest pages
@@ -598,7 +600,7 @@ static inline int ResidentKind(u64 pt) {
   return pt & PAGE_MUG ? 2 : 0;
 }
 struct Buffer;
-void GuestSmaps(struct System *, struct Buffer *);
+void GuestSmaps(struct System *, struct Buffer *, bool);
 #endif
 bool CheckMemoryInvariants(struct System *) nosideeffect dontdiscard;
 i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);

@@ -450,6 +450,7 @@ void FreeSystem(struct System *s) {
   unassert(!pthread_mutex_destroy(&s->exec_lock));
 #ifdef BLINK_A64
   unassert(!pthread_mutex_destroy(&s->arm_lock));
+  free(s->cmdline);
 #endif
   unassert(!pthread_mutex_destroy(&s->mmap_lock));
   // TODO(jart): Figure out why sig_lock sometimes fails to destroy
@@ -1351,7 +1352,7 @@ static u8 *FindLeafPte(struct System *s, i64 virt, i64 *next) {
 #ifdef BLINK_A64
 // Only smaps needs a per-VMA walk. Skip holes at the highest missing
 // level, and never fault pages in to answer a query. Caller holds mmap_lock.
-void GuestSmaps(struct System *s, struct Buffer *out) {
+void GuestSmaps(struct System *s, struct Buffer *out, bool detail) {
   const u64 same = PAGE_U | PAGE_RW | PAGE_XD | PAGE_MUG | PAGE_FILE |
                    PAGE_DISK | PAGE_STACK | PAGE_WIPE | PAGE_NOFORK;
   i64 v = 0, next;
@@ -1395,6 +1396,10 @@ void GuestSmaps(struct System *s, struct Buffer *out) {
         if (*c == '\n') AppendStr(out, "\\012");
         else AppendChar(out, *c);
       }
+    }
+    if (!detail) {
+      AppendChar(out, '\n');  // this line alone is the mapping's maps record
+      continue;
     }
     AppendFmt(out, "\nSize: %16" PRId64 " kB\nKernelPageSize:        4 kB\n"
                    "MMUPageSize:           4 kB\nRss: %17ld kB\nAnonymous: %11ld kB\n",
