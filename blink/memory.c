@@ -257,7 +257,13 @@ TryAgain:
     bool write = need & PAGE_RW;
     bool cow = write && (entry & (PAGE_DISK | PAGE_MUG)) == PAGE_DISK;
     u64 charged = entry;
-    if (write || (entry & (PAGE_DISK | PAGE_MUG))) charged &= ~PAGE_COLD;
+    // Reading an anonymous page nobody wrote maps the shared zero page on
+    // Linux: in core for mincore, and no charge to the resident set.
+    if (write || (entry & (PAGE_DISK | PAGE_MUG))) {
+      charged &= ~(PAGE_COLD | PAGE_SEEN);
+    } else {
+      charged |= PAGE_SEEN;
+    }
     if (cow) charged |= PAGE_COW;
     if (charged != entry) {
       // The successful leaf transition owns the charge. Keep the count and
@@ -266,7 +272,7 @@ TryAgain:
       LOCK(&g_ptelock);
 #endif
       bool changed = CasPte(pslot, entry, charged);
-      if (changed) {
+      if (changed && !(charged & PAGE_COLD)) {
         if (!(entry & PAGE_COLD)) --m->system->resident[ResidentKind(entry)];
         ++m->system->resident[ResidentKind(charged)];
       }

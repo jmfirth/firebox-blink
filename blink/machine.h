@@ -97,6 +97,7 @@
 #define PAGE_COLD  0x0004000000000000  // no resident guest page
 #define PAGE_DISK  0x0008000000000000  // file-backed VMA
 #define PAGE_COW   0x0000000000000008  // private file page written
+#define PAGE_SEEN  0x0000000000000020  // cold page was read: the zero page
 #define PAGE_STACK 0x0000000000000010  // main stack
 #define PAGE_GROW  0x0010000000000000  // for future support of MAP_GROWSDOWN
 #define PAGE_MUG   0x0020000000000000  // host page magic mapped individually

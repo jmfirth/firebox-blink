@@ -755,8 +755,9 @@ static void DiscardResident(struct System *s, u8 *slot) {
   u64 pt;
   do {
     pt = LoadPte(slot);
-    if (pt & PAGE_COLD) return;
-  } while (!CasPte(slot, pt, (pt | PAGE_COLD) & ~PAGE_COW));
+    if ((pt & (PAGE_COLD | PAGE_SEEN)) == PAGE_COLD) return;
+  } while (!CasPte(slot, pt, (pt | PAGE_COLD) & ~(PAGE_COW | PAGE_SEEN)));
+  if (pt & PAGE_COLD) return;  // it held the zero page, which was never charged
   --s->resident[ResidentKind(pt)];
 }
 #endif
