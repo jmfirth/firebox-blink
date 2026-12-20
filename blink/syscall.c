@@ -2234,19 +2234,35 @@ static int SysGetpeername(struct Machine *m, int fd, i64 aa, i64 asa) {
 // direction with EINTR even under SA_RESTART (Linux's sock_intr_errno).
 // Receive covers read, recv and accept. Send covers write, send and connect.
 // The timeout belongs to the socket, which any number of descriptors may
-// share through dup and fork, so nothing is remembered per descriptor. The
-// socket is asked, and only at the moment a call on it is interrupted.
-static bool MayRestart(int fildes, bool send) {
+// share through dup and fork, so nothing is remembered per descriptor: the
+// socket is asked. It is asked before the call blocks, because Linux
+// decides from the timeout in force when the wait began (the timeo the
+// call loaded on entry). A timeout set or cleared through another
+// descriptor while the call waits does not change what interrupting that
+// wait does. Only sockets pay for the question.
+static bool MayRestart(struct Machine *m, int fildes, bool send) {
 #ifndef DISABLE_SOCKETS
+  struct Fd *fd;
+  bool socket;
   struct timeval tv = {0};
   socklen_t len = sizeof(tv);
-  if (!VfsGetsockopt(fildes, SOL_SOCKET, send ? SO_SNDTIMEO : SO_RCVTIMEO, &tv,
-                     &len)) {
+  LOCK(&m->system->fds.lock);
+  socket = (fd = GetFd(&m->system->fds, fildes)) && fd->socktype;
+  UNLOCK(&m->system->fds.lock);
+  if (socket && !VfsGetsockopt(fildes, SOL_SOCKET,
+                               send ? SO_SNDTIMEO : SO_RCVTIMEO, &tv, &len)) {
     return !(tv.tv_sec || tv.tv_usec);
   }
 #endif
-  return true;  // not a socket
+  return true;
 }
+
+// A call on what may be a socket: its restart policy is settled first.
+#define SOCKETCALL(send, x)                       \
+  do {                                            \
+    bool restart_ = MayRestart(m, fildes, send);  \
+    INTERRUPTIBLE(restart_, x);                   \
+  } while (0)
 
 static int CheckFd(struct Machine *m, int fildes) {
   struct Fd *fd;
@@ -2284,7 +2300,7 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   }
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   addrlen = sizeof(addr);
-  INTERRUPTIBLE(MayRestart(fildes, false),
+  SOCKETCALL(false,
                 newfd = VfsAccept(fildes, (struct sockaddr *)&addr, &addrlen));
   if (newfd != -1) {
     if (newfd >= lim) {
@@ -2523,7 +2539,7 @@ static i64 SysSendto(struct Machine *m,  //
   if ((rc = AppendIovsReal(m, &iv, bufaddr, buflen, PROT_READ)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(MayRestart(fildes, true), rc = VfsSendmsg(fildes, &msg, hostflags));
+    SOCKETCALL(true, rc = VfsSendmsg(fildes, &msg, hostflags));
   }
   FreeIovs(&iv);
   return HandleSigpipe(m, rc, flags);
@@ -2553,7 +2569,7 @@ static i64 SysRecvfrom(struct Machine *m,  //
   if ((rc = AppendIovsReal(m, &iv, bufaddr, buflen, PROT_WRITE)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(MayRestart(fildes, false), rc = VfsRecvmsg(fildes, &msg, hostflags));
+    SOCKETCALL(false, rc = VfsRecvmsg(fildes, &msg, hostflags));
     if (rc != -1) {
       StoreSockaddr(m, sockaddr_addr, sockaddr_size_addr,
                     (struct sockaddr *)msg.msg_name, msg.msg_namelen);
@@ -2615,7 +2631,7 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(MayRestart(fildes, true), rc = VfsSendmsg(fildes, &msg, flags));
+    SOCKETCALL(true, rc = VfsSendmsg(fildes, &msg, flags));
   }
   FreeIovs(&iv);
   return HandleSigpipe(m, rc, flags);
@@ -2657,7 +2673,7 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
       msg.msg_name = &addr;
       msg.msg_namelen = sizeof(addr);
     }
-    INTERRUPTIBLE(MayRestart(fildes, false), rc = VfsRecvmsg(fildes, &msg, flags));
+    SOCKETCALL(false, rc = VfsRecvmsg(fildes, &msg, flags));
     if (rc != -1) {
       Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags));
       unassert(OsCopyOut(m, msgaddr, &gm, sizeof(gm)) != -1);
@@ -2801,7 +2817,7 @@ static int SysConnectBind(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   } else {
     return -1;
   }
-  INTERRUPTIBLE(MayRestart(fildes, impl == VfsConnect),
+  SOCKETCALL(impl == VfsConnect,
                 (rc = impl(fildes, (const struct sockaddr *)&addr, addrlen)));
   if (rc != -1 && impl == VfsBind) {
     LOCK(&m->system->fds.lock);
@@ -2982,7 +2998,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
-      INTERRUPTIBLE(MayRestart(fildes, false), rc = readv_impl(fildes, iv.p, iv.i));
+      SOCKETCALL(false, rc = readv_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetWriteAddr(m, addr, rc);
     }
     FreeIovs(&iv);
@@ -3014,7 +3030,7 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
-      INTERRUPTIBLE(MayRestart(fildes, true), rc = writev_impl(fildes, iv.p, iv.i));
+      SOCKETCALL(true, rc = writev_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetReadAddr(m, addr, rc);
     }
     FreeIovs(&iv);
@@ -3130,7 +3146,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
       if (iv.i) {
         if (offset == -1) {
-          INTERRUPTIBLE(MayRestart(fildes, false), rc = readv_impl(fildes, iv.p, iv.i));
+          SOCKETCALL(false, rc = readv_impl(fildes, iv.p, iv.i));
         } else if (offset < 0) {
           return einval();
         } else if (offset > NUMERIC_MAX(off_t)) {
@@ -3178,7 +3194,7 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
       if (iv.i) {
         if (offset == -1) {
-          INTERRUPTIBLE(MayRestart(fildes, true), rc = writev_impl(fildes, iv.p, iv.i));
+          SOCKETCALL(true, rc = writev_impl(fildes, iv.p, iv.i));
           rc = HandleSigpipe(m, rc, 0);
         } else if (offset < 0) {
           return einval();
