@@ -60,8 +60,6 @@ struct Fd {
   int fildes;      // file descriptor
   int oflags;      // host O_XXX constants
   int socktype;    // host SOCK_XXX constants
-  bool norestart;  // is SO_RCVTIMEO in play?
-  bool norestart_send;  // is SO_SNDTIMEO in play?
   DIR *dirstream;  // for getdents() lazilly
   struct Dll elem;
   pthread_mutex_t_ lock;

@@ -2223,13 +2223,25 @@ static int SysGetpeername(struct Machine *m, int fd, i64 aa, i64 asa) {
 // A socket with a receive or send timeout ends an interrupted call of that
 // direction with EINTR even under SA_RESTART (Linux's sock_intr_errno).
 // Receive covers read, recv and accept. Send covers write, send and connect.
-static int GetNoRestart(struct Machine *m, int fildes, bool send,
-                        bool *norestart) {
+// The timeout belongs to the socket, which any number of descriptors may
+// share through dup and fork, so nothing is remembered per descriptor. The
+// socket is asked, and only at the moment a call on it is interrupted.
+static bool MayRestart(int fildes, bool send) {
+#ifndef DISABLE_SOCKETS
+  struct timeval tv = {0};
+  socklen_t len = sizeof(tv);
+  if (!VfsGetsockopt(fildes, SOL_SOCKET, send ? SO_SNDTIMEO : SO_RCVTIMEO, &tv,
+                     &len)) {
+    return !(tv.tv_sec || tv.tv_usec);
+  }
+#endif
+  return true;  // not a socket
+}
+
+static int CheckFd(struct Machine *m, int fildes) {
   struct Fd *fd;
   LOCK(&m->system->fds.lock);
-  if ((fd = GetFd(&m->system->fds, fildes))) {
-    *norestart = send ? fd->norestart_send : fd->norestart;
-  }
+  fd = GetFd(&m->system->fds, fildes);
   UNLOCK(&m->system->fds.lock);
   if (!fd) return ebadf();
   return 0;
@@ -2239,14 +2251,12 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
                       i64 sockaddr_size_addr, i32 flags) {
   struct Fd *fd;
   socklen_t addrlen;
-  bool restartable = false;
   int lim, newfd, socktype;
   struct sockaddr_storage addr;
   if (flags & ~(SOCK_CLOEXEC_LINUX | SOCK_NONBLOCK_LINUX)) return einval();
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     socktype = fd->socktype;
-    restartable = !fd->norestart;
   }
   UNLOCK(&m->system->fds.lock);
   if (!fd) {
@@ -2264,7 +2274,7 @@ static int SysAccept4(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   }
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   addrlen = sizeof(addr);
-  INTERRUPTIBLE(restartable,
+  INTERRUPTIBLE(MayRestart(fildes, false),
                 newfd = VfsAccept(fildes, (struct sockaddr *)&addr, &addrlen));
   if (newfd != -1) {
     if (newfd >= lim) {
@@ -2473,17 +2483,14 @@ static i64 SysSendto(struct Machine *m,  //
   int socktype;
   struct Fd *fd;
   struct Iovs iv;
-  bool norestart;
   struct msghdr msg;
   int len, hostflags;
   struct sockaddr_storage ss;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     socktype = fd->socktype;
-    norestart = fd->norestart_send;
   } else {
     socktype = 0;
-    norestart = false;
   }
   UNLOCK(&m->system->fds.lock);
   if (!fd) return ebadf();
@@ -2506,7 +2513,7 @@ static i64 SysSendto(struct Machine *m,  //
   if ((rc = AppendIovsReal(m, &iv, bufaddr, buflen, PROT_READ)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(!norestart, rc = VfsSendmsg(fildes, &msg, hostflags));
+    INTERRUPTIBLE(MayRestart(fildes, true), rc = VfsSendmsg(fildes, &msg, hostflags));
   }
   FreeIovs(&iv);
   return HandleSigpipe(m, rc, flags);
@@ -2523,10 +2530,9 @@ static i64 SysRecvfrom(struct Machine *m,  //
   int hostflags;
   struct Iovs iv;
   struct msghdr msg;
-  bool norestart = false;
   struct sockaddr_storage addr;
   if ((hostflags = XlatRecvFlags(flags)) == -1) return -1;
-  if (GetNoRestart(m, fildes, false, &norestart) == -1) return -1;
+  if (CheckFd(m, fildes) == -1) return -1;
   if (CheckSockaddr(m, sockaddr_addr, sockaddr_size_addr) == -1) return -1;
   memset(&msg, 0, sizeof(msg));
   if (sockaddr_addr && sockaddr_size_addr) {
@@ -2537,7 +2543,7 @@ static i64 SysRecvfrom(struct Machine *m,  //
   if ((rc = AppendIovsReal(m, &iv, bufaddr, buflen, PROT_WRITE)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(fildes, &msg, hostflags));
+    INTERRUPTIBLE(MayRestart(fildes, false), rc = VfsRecvmsg(fildes, &msg, hostflags));
     if (rc != -1) {
       StoreSockaddr(m, sockaddr_addr, sockaddr_size_addr,
                     (struct sockaddr *)msg.msg_name, msg.msg_namelen);
@@ -2555,17 +2561,14 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   int socktype;
   struct Fd *fd;
   struct Iovs iv;
-  bool norestart;
   struct msghdr msg;
   struct sockaddr_storage ss;
   const struct msghdr_linux *gm;
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     socktype = fd->socktype;
-    norestart = fd->norestart_send;
   } else {
     socktype = 0;
-    norestart = false;
   }
   UNLOCK(&m->system->fds.lock);
   if (!fd) return ebadf();
@@ -2602,7 +2605,7 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
     msg.msg_iov = iv.p;
     msg.msg_iovlen = iv.i;
-    INTERRUPTIBLE(!norestart, rc = VfsSendmsg(fildes, &msg, flags));
+    INTERRUPTIBLE(MayRestart(fildes, true), rc = VfsSendmsg(fildes, &msg, flags));
   }
   FreeIovs(&iv);
   return HandleSigpipe(m, rc, flags);
@@ -2614,11 +2617,10 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   i64 iovaddr;
   struct Iovs iv;
   struct msghdr msg;
-  bool norestart = false;
   struct msghdr_linux gm;
   struct sockaddr_storage addr;
   if ((flags = XlatRecvFlags(flags)) == -1) return -1;
-  if (GetNoRestart(m, fildes, false, &norestart) == -1) return -1;
+  if (CheckFd(m, fildes) == -1) return -1;
   if (OsCopyIn(m, &gm, msgaddr, sizeof(gm)) == -1) return -1;
   memset(&msg, 0, sizeof(msg));
   iovaddr = Read64(gm.iov);
@@ -2645,7 +2647,7 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
       msg.msg_name = &addr;
       msg.msg_namelen = sizeof(addr);
     }
-    INTERRUPTIBLE(!norestart, rc = VfsRecvmsg(fildes, &msg, flags));
+    INTERRUPTIBLE(MayRestart(fildes, false), rc = VfsRecvmsg(fildes, &msg, flags));
     if (rc != -1) {
       Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags));
       unassert(OsCopyOut(m, msgaddr, &gm, sizeof(gm)) != -1);
@@ -2779,9 +2781,8 @@ static int SysConnectBind(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   int rc, len;
   struct Fd *fd;
   socklen_t addrlen;
-  bool norestart = false;
   struct sockaddr_storage addr;
-  if (GetNoRestart(m, fildes, impl == VfsConnect, &norestart) == -1) return -1;
+  if (CheckFd(m, fildes) == -1) return -1;
   if ((len = LoadSockaddr(m, sockaddr_addr, sockaddr_size, &addr)) != -1) {
     addrlen = len;
     if (impl == VfsConnect) {
@@ -2790,7 +2791,7 @@ static int SysConnectBind(struct Machine *m, i32 fildes, i64 sockaddr_addr,
   } else {
     return -1;
   }
-  INTERRUPTIBLE(!norestart,
+  INTERRUPTIBLE(MayRestart(fildes, impl == VfsConnect),
                 (rc = impl(fildes, (const struct sockaddr *)&addr, addrlen)));
   if (rc != -1 && impl == VfsBind) {
     LOCK(&m->system->fds.lock);
@@ -2877,7 +2878,6 @@ static int SysSetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
                          i64 optvaladdr, u32 optvalsize) {
   int rc;
   void *optval;
-  struct Fd *fd;
   int syslevel, sysoptname;
   switch (level) {
     case SOL_SOCKET_LINUX:
@@ -2896,18 +2896,6 @@ static int SysSetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
   if ((sysoptname = XlatSocketOptname(level, optname)) == -1) return -1;
   if (!(optval = OsRead(m, optvaladdr, optvalsize))) return -1;
   rc = VfsSetsockopt(fildes, syslevel, sysoptname, optval, optvalsize);
-  if (rc != -1 && level == SOL_SOCKET_LINUX &&
-      (optname == SO_RCVTIMEO_LINUX || optname == SO_SNDTIMEO_LINUX) &&
-      optvalsize >= 16) {
-    // a timeval: any time at all, a fraction of a second included
-    bool timed = Read64((u8 *)optval) || Read64((u8 *)optval + 8);
-    LOCK(&m->system->fds.lock);
-    if ((fd = GetFd(&m->system->fds, fildes))) {
-      if (optname == SO_RCVTIMEO_LINUX) fd->norestart = timed;
-      else fd->norestart_send = timed;
-    }
-    UNLOCK(&m->system->fds.lock);
-  }
   return rc;
 }
 
@@ -2956,7 +2944,6 @@ static int SysGetsockopt(struct Machine *m, i32 fildes, i32 level, i32 optname,
 static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   i64 rc;
   int oflags;
-  bool norestart = false;
   struct Fd *fd;
   struct Iovs iv;
 #ifdef BLINK_A64
@@ -2972,7 +2959,6 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     if ((proc = fd->proc)) ++proc->refs;
 #endif
     oflags = fd->oflags;
-    norestart = fd->norestart;
   } else {
     readv_impl = 0;
     oflags = 0;
@@ -2986,7 +2972,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_WRITE)) != -1) {
-      INTERRUPTIBLE(!norestart, rc = readv_impl(fildes, iv.p, iv.i));
+      INTERRUPTIBLE(MayRestart(fildes, false), rc = readv_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetWriteAddr(m, addr, rc);
     }
     FreeIovs(&iv);
@@ -2999,7 +2985,6 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
 static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   i64 rc;
   int oflags;
-  bool norestart = false;
   struct Fd *fd;
   struct Iovs iv;
   ssize_t (*writev_impl)(int, const struct iovec *, int);
@@ -3009,7 +2994,6 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     unassert(fd->cb);
     unassert(writev_impl = fd->cb->writev);
     oflags = fd->oflags;
-    norestart = fd->norestart_send;
   } else {
     writev_impl = 0;
     oflags = 0;
@@ -3020,7 +3004,7 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
-      INTERRUPTIBLE(!norestart, rc = writev_impl(fildes, iv.p, iv.i));
+      INTERRUPTIBLE(MayRestart(fildes, true), rc = writev_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetReadAddr(m, addr, rc);
     }
     FreeIovs(&iv);
@@ -3102,7 +3086,6 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                       i64 offset, i32 flags) {
   i64 rc;
   int oflags;
-  bool norestart = false;
   struct Fd *fd;
   struct Iovs iv;
 #ifdef BLINK_A64
@@ -3122,7 +3105,6 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     if ((proc = fd->proc)) ++proc->refs;
 #endif
     oflags = fd->oflags;
-    norestart = fd->norestart;
   } else {
     readv_impl = 0;
     oflags = 0;
@@ -3138,7 +3120,7 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
       if (iv.i) {
         if (offset == -1) {
-          INTERRUPTIBLE(!norestart, rc = readv_impl(fildes, iv.p, iv.i));
+          INTERRUPTIBLE(MayRestart(fildes, false), rc = readv_impl(fildes, iv.p, iv.i));
         } else if (offset < 0) {
           return einval();
         } else if (offset > NUMERIC_MAX(off_t)) {
@@ -3161,7 +3143,6 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                        i64 offset, i32 flags) {
   i64 rc;
   int oflags;
-  bool norestart = false;
   struct Fd *fd;
   struct Iovs iv;
   ssize_t (*writev_impl)(int, const struct iovec *, int);
@@ -3175,7 +3156,6 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     unassert(fd->cb);
     unassert(writev_impl = fd->cb->writev);
     oflags = fd->oflags;
-    norestart = fd->norestart_send;
   } else {
     writev_impl = 0;
     oflags = 0;
@@ -3188,7 +3168,7 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
       if (iv.i) {
         if (offset == -1) {
-          INTERRUPTIBLE(!norestart, rc = writev_impl(fildes, iv.p, iv.i));
+          INTERRUPTIBLE(MayRestart(fildes, true), rc = writev_impl(fildes, iv.p, iv.i));
           rc = HandleSigpipe(m, rc, 0);
         } else if (offset < 0) {
           return einval();
