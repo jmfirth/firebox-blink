@@ -13,6 +13,7 @@
 #include "blink/osmemory.h"
 #include "blink/signal.h"
 #include "blink/syscall.h"
+#include "blink/timespec.h"
 #include "blink/util.h"
 
 // Linux asm-generic LP64. Service IDs are private to the common dispatcher.
@@ -464,6 +465,26 @@ static bool Refill(struct Machine *m, A64Stop *stop) {
   return true;
 }
 
+// The CPU core has no clock, so MRS of the virtual counter or its frequency
+// stops there as an undefined instruction, and is emulated here as Linux
+// emulates it on hardware that traps these registers. The counter is the
+// monotonic clock in nanoseconds, so the frequency it declares is 1 GHz.
+static bool ReadCounter(struct Machine *m, const A64Stop *stop) {
+  u32 reg = stop->instruction & 31;
+  u64 value;
+  if ((stop->instruction & ~31u) == 0xd53be000) {  // CNTFRQ_EL0
+    value = 1000000000;
+  } else if ((stop->instruction & ~31u) == 0xd53be040) {  // CNTVCT_EL0
+    struct timespec now = GetMonotonic();
+    value = now.tv_sec * 1000000000ull + now.tv_nsec;
+  } else {
+    return false;
+  }
+  if (reg != 31) m->arm.x[reg] = value;
+  m->arm.pc = stop->pc + 4;
+  return true;
+}
+
 static void Step(struct Machine *m) {
   if (atomic_load_explicit(&m->attention, memory_order_acquire))
     CheckForSignals(m);
@@ -474,6 +495,8 @@ static void Step(struct Machine *m) {
   if (stop.reason == A64_FAULT && stop.signo == 11 && stop.access &&
       Refill(m, &stop)) stop.reason = A64_BUDGET;
   UNLOCK(&m->system->mmap_lock);
+  if (stop.reason == A64_FAULT && stop.signo == SIGILL_LINUX &&
+      ReadCounter(m, &stop)) stop.reason = A64_BUDGET;
   m->ip = m->arm.pc;
   if (stop.reason == A64_SVC) {
     Service(m);
