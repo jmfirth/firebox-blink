@@ -2665,6 +2665,17 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   return rc;
 }
 
+// A call that did part of its work before a signal interrupted it returns
+// what it did. With nested handlers the interrupt check has already
+// answered EINTR for the call and told the dispatcher to leave the result
+// alone, which threw the count away: the caller saw EINTR with a datagram
+// sitting in its first slot. The handler has run and returned by now, so
+// the count is simply the call's result. (An ABI that unwinds never marks
+// the call here. Its exit path saves the count in the handler's frame.)
+static void KeepCount(struct Machine *m) {
+  if (m->system->abi->run_handler) m->interrupted = false;
+}
+
 static i64 SysSendmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
                        i32 flags) {
   u32 i;
@@ -2685,6 +2696,7 @@ static i64 SysSendmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
                                word, 4) != -1);
     } else {
       if (!i) return -1;
+      if (errno == EINTR) KeepCount(m);
       if (errno == EINTR || errno == EWOULDBLOCK) break;
       LOGF("%s raised %s after doing work", "sendmmsg",
            DescribeHostErrno(errno));
@@ -2725,6 +2737,7 @@ static i64 SysRecvmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
                                word, 4) != -1);
     } else {
       if (!i) return -1;
+      if (errno == EINTR) KeepCount(m);
       if (errno == EAGAIN || errno == EWOULDBLOCK) break;
       // If an error occurs after at least one message has been
       // received, the call succeeds, and returns the number of messages
