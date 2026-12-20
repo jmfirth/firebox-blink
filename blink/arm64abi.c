@@ -474,12 +474,12 @@ static void Service(struct Machine *m) {
     return Result(m, Mincore(m, call.args[0], call.args[1], call.args[2]));
   if (call.number == 435) { // clone3
     u64 args[11] = {0};
-    size_t size = call.args[1];
+    u64 size = call.args[1];  // all 64 bits: 4 GiB and a bit is too big
     if (size < 64) return Result(m, -22);
     if (size > 4096) return Result(m, -7);
     // A newer libc may pass a longer struct. Linux accepts it while every
     // byte past the fields it knows is zero, and answers E2BIG otherwise.
-    for (size_t i = sizeof(args); i < size;) {
+    for (u64 i = sizeof(args); i < size;) {
       u8 tail[256];
       size_t n = size - i < sizeof(tail) ? size - i : sizeof(tail);
       if (OsCopyIn(m, tail, call.args[0] + i, n)) return Result(m, -14);
