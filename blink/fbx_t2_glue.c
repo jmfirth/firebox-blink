@@ -608,6 +608,12 @@ static int Fbxt2TryRegion(struct Machine *m, struct FbxTcBlock *b,
     goto done;
   }
   memcpy(st->region_blocks, tcs, n * sizeof(*st->region_blocks));
+  /* #E50 (T1C 437c181): the count goes with the array.  It used to be set
+   * only when a compile was left pending, so a region installed at its
+   * first offer (a synchronous compile, or a warm cache) had
+   * region_members == 0 and Fbxt2Dispatch checked none of its members'
+   * bytes. */
+  st->region_members = n;
 offer:
   {
     size_t sz = logging ? sizeof(struct Fbxt2RegionCtx)
