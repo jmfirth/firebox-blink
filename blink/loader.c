@@ -717,6 +717,44 @@ static int CanEmulateData(struct Machine *m, char **prog, char ***argv,
   }
 }
 
+// The arm64 software MMU fills PT_LOAD from fd. Mapping the full image
+// as well makes WASIX materialize a second copy just to read the headers.
+// Use the prefix only if every byte the loader dereferences is present.
+// APE, flat binaries, x86 thunk discovery, unusual layouts and linear
+// mappings still use the full image.
+static void *MapProgram(int fd, const char *prog, size_t size, bool *prefix) {
+  *prefix = false;
+#if defined(BLINK_A64) && defined(__wasm__)
+  const size_t n = 4096;
+  if (size > n && !HasLinearMapping() && !IsBinFile(prog)) {
+    Elf64_Ehdr_ *eh = malloc(n);
+    if (eh && VfsPread(fd, eh, n, 0) == n &&
+        READ32(eh) == READ32("\177ELF") &&
+        Read16(eh->machine) == EM_AARCH64_ &&
+        Read16(eh->phentsize) == sizeof(Elf64_Phdr_)) {
+      u64 off = Read64(eh->phoff);
+      unsigned count = Read16(eh->phnum);
+      if (off <= n && count <= (n - off) / sizeof(Elf64_Phdr_)) {
+        unsigned i;
+        for (i = 0; i < count; ++i) {
+          const Elf64_Phdr_ *ph = (const Elf64_Phdr_ *)((u8 *)eh + off) + i;
+          if (Read32(ph->type) == PT_INTERP_) {
+            u64 a = Read64(ph->offset), len = Read64(ph->filesz);
+            if (!len || a >= n || len > n - a) break;
+          }
+        }
+        if (i == count) {
+          *prefix = true;
+          return eh;
+        }
+      }
+    }
+    free(eh);
+  }
+#endif
+  return Mmap(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0, "loader");
+}
+
 void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
                  char **vars, const char *biosprog) {
   int fd;
@@ -724,7 +762,7 @@ void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
   void *map;
   int status;
   char tmp[64];
-  bool isfirst;
+  bool isfirst, prefix;
   long pagesize;
   size_t mapsize;
   bool execstack;
@@ -767,8 +805,7 @@ void LoadProgram(struct Machine *m, char *execfn, char *prog, char **args,
       fd = VfsOpen(AT_FDCWD, prog, O_RDONLY, 0);
     }
     if (fd == -1 || VfsFstat(fd, &st) == -1 || CheckExecutableFile(prog, &st) == -1 ||
-        (map = Mmap(0, (mapsize = st.st_size), PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE, fd, 0, "loader")) == MAP_FAILED) {
+        (map = MapProgram(fd, prog, (mapsize = st.st_size), &prefix)) == MAP_FAILED) {
       WriteErrorString(prog);
       WriteErrorString(": failed to load executable (errno ");
       FormatInt64(tmp, errno);
@@ -879,7 +916,8 @@ error: unsupported executable; we need:\n\
     elf->exe = strdup(elf->prog);
   }
   free(execexe);
-  unassert(!VfsMunmap(map, mapsize));
+  if (prefix) free(map);
+  else unassert(!VfsMunmap(map, mapsize));
   unassert(!VfsClose(fd));
   m->system->loaded = true;
 #ifndef DISABLE_VFS
