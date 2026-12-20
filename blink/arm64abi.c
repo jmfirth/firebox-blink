@@ -305,7 +305,9 @@ static int PutInfo(struct Machine *m, i64 addr, int sig, int code, int pid,
 enum { Context = 128, Sc = Context + 176, Ext = Sc + 288, Frame = Ext + 4096 };
 static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
                     int status) {
-  u8 frame[Frame] = {0};
+  // The frame record {x29, x30} sits directly above the frame, and x29
+  // points at it, so an unwinder can walk out of the handler.
+  u8 frame[Frame + 16] = {0};
   A64State *s = &m->arm;
   struct OsAction *a = &m->system->hands[sig - 1];
   u64 sp = s->sp;
@@ -345,8 +347,10 @@ static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
   }
   if ((a->flags & SA_ONSTACK_LINUX) && !(flags & SS_DISABLE_LINUX) && !onstack)
     sp = base + size;
-  sp = (sp - Frame) & -16ull;
-  if (OsCopyOut(m, sp, frame, Frame))
+  sp = ((sp - 16) & -16ull) - Frame;
+  Write64(frame + Frame, s->x[29]);
+  Write64(frame + Frame + 8, s->x[30]);
+  if (OsCopyOut(m, sp, frame, sizeof(frame)))
     TerminateSignal(m, SIGSEGV_LINUX, m->segvcode);
   if (flags & SS_AUTODISARM_LINUX) Write32(m->sigaltstack.flags, SS_DISABLE_LINUX);
   m->sigmask |= a->mask;
@@ -354,6 +358,7 @@ static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
   s->x[0] = sig;
   s->x[1] = s->sp = sp;
   s->x[2] = sp + Context;
+  s->x[29] = sp + Frame;
   s->x[30] = a->flags & SA_RESTORER_LINUX ? a->restorer : m->system->sigreturn_pc;
   s->pc = a->handler;
 }
@@ -361,20 +366,40 @@ static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
 static void Restore(struct Machine *m) {
   u8 frame[Frame];
   A64State *s = &m->arm;
-  if ((s->sp & 15) || OsCopyIn(m, frame, s->sp, Frame) ||
-      Read32(frame + Ext) != 0x46508001 || Read32(frame + Ext + 4) != 528)
-    TerminateSignal(m, SIGSEGV_LINUX, 1);
-  memcpy(s->x, frame + Sc + 8, sizeof(s->x));
-  s->sp = Read64(frame + Sc + 256);
-  s->pc = Read64(frame + Sc + 264);
-  s->nzcv = Read64(frame + Sc + 272) & 0xf0000000;
-  s->fpsr = Read32(frame + Ext + 8);
-  s->fpcr = Read32(frame + Ext + 12);
+  bool bad = s->sp & 15;
+  if (!bad) {
+    // Linux restores the mask and the general registers before it looks at
+    // the FP record, and takes a frame it cannot read as zeros.
+    if (OsCopyIn(m, frame, s->sp, Frame)) {
+      memset(frame, 0, Frame);
+      bad = true;
+    } else {
+      m->sigmask = Read64(frame + Context + 40) & ~((1ull << 8) | (1ull << 18));
+      RouteSharedSignals(m);
+    }
+    memcpy(s->x, frame + Sc + 8, sizeof(s->x));
+    s->sp = Read64(frame + Sc + 256);
+    s->pc = Read64(frame + Sc + 264);
+    s->nzcv = Read64(frame + Sc + 272) & 0xf0000000;
+    bad |= Read32(frame + Ext) != 0x46508001 || Read32(frame + Ext + 4) != 528;
+  }
+  if (bad) {
+    // A bad frame is a SIGSEGV a handler may catch, raised at whatever the
+    // stack pointer is by now: ACCERR if any mapping lies above it.
+    m->faultaddr = s->sp;
+    LOCK(&m->system->mmap_lock);
+    bool above = IsMappedAbove(m->system, s->sp);
+    UNLOCK(&m->system->mmap_lock);
+    DeliverSignalToUser(m, SIGSEGV_LINUX,
+                        above ? SEGV_ACCERR_LINUX : SEGV_MAPERR_LINUX);
+    return;
+  }
+  // the bits MSR FPSR and MSR FPCR can set in this CPU
+  s->fpsr = Read32(frame + Ext + 8) & 0x0800009f;
+  s->fpcr = Read32(frame + Ext + 12) & 0x07c00000;
   memcpy(s->v, frame + Ext + 16, sizeof(s->v));
   memcpy(&m->sigaltstack, frame + Context + 16, 24);
   Write32(m->sigaltstack.flags, Read32(m->sigaltstack.flags) & ~SS_ONSTACK_LINUX);
-  m->sigmask = Read64(frame + Context + 40) & ~((1ull << 8) | (1ull << 18));
-  RouteSharedSignals(m);
   m->restored = true;
   atomic_store_explicit(&m->attention, true, memory_order_release);
 }
@@ -422,8 +447,19 @@ static void Service(struct Machine *m) {
   if (call.number == 435) { // clone3
     u64 args[11] = {0};
     size_t size = call.args[1];
-    if (call.args[1] < 64) return Result(m, -22);
-    if (call.args[1] > sizeof(args)) return Result(m, -7);
+    if (size < 64) return Result(m, -22);
+    if (size > 4096) return Result(m, -7);
+    // A newer libc may pass a longer struct. Linux accepts it while every
+    // byte past the fields it knows is zero, and answers E2BIG otherwise.
+    for (size_t i = sizeof(args); i < size;) {
+      u8 tail[256];
+      size_t n = size - i < sizeof(tail) ? size - i : sizeof(tail);
+      if (OsCopyIn(m, tail, call.args[0] + i, n)) return Result(m, -14);
+      for (size_t j = 0; j < n; j++)
+        if (tail[j]) return Result(m, -7);
+      i += n;
+    }
+    if (size > sizeof(args)) size = sizeof(args);
     if (OsCopyIn(m, args, call.args[0], size)) return Result(m, -14);
     if ((args[0] & 255) || args[4] > 64 || !!args[5] != !!args[6] ||
         args[5] + args[6] < args[5]) return Result(m, -22);
@@ -432,6 +468,7 @@ static void Service(struct Machine *m) {
                                  args[3], args[7], args[2], 0}};
   }
   if (call.number == 56) call.args[2] = OpenFlags(call.args[2]);
+  if (call.number == 59) call.args[1] = OpenFlags(call.args[1]);
   if (call.number == 25 && call.args[1] == 4)
     call.args[2] = OpenFlags(call.args[2]);
   OsSyscall(m, &call, m->system->abi);

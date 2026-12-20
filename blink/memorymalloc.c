@@ -1406,6 +1406,19 @@ void GuestSmaps(struct System *s, struct Buffer *out, bool detail) {
               (v - start) >> 10, rss, anon);
   }
 }
+
+// Whether any mapping ends above addr, which is when Linux's find_vma(addr)
+// finds one. Caller holds mmap_lock.
+bool IsMappedAbove(struct System *s, i64 addr) {
+  i64 v = addr & -4096, next;
+  while (v >= 0 && v < 0x800000000000) {
+    u8 *slot = FindLeafPte(s, v, &next);
+    if (!slot) v = next;
+    else if (LoadPte(slot) & PAGE_V) return true;
+    else v += 4096;
+  }
+  return false;
+}
 #endif
 
 // Pooled pages that were shared by MAP_SHARED are host mappings (PAGE_MUG);

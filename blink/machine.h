@@ -601,6 +601,7 @@ static inline int ResidentKind(u64 pt) {
 }
 struct Buffer;
 void GuestSmaps(struct System *, struct Buffer *, bool);
+bool IsMappedAbove(struct System *, i64);
 #endif
 bool CheckMemoryInvariants(struct System *) nosideeffect dontdiscard;
 i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);
