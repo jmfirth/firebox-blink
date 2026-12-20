@@ -29,6 +29,7 @@
 #include "blink/fds.h"
 #include "blink/log.h"
 #include "blink/machine.h"
+#include "blink/osabi.h"
 #include "blink/syscall.h"
 #include "blink/thread.h"
 #include "blink/vfs.h"
@@ -56,8 +57,15 @@ static int CloseFds(struct Dll *fds) {
   return rc;
 }
 
+// The descriptor is closed whatever the host reports. With nested handlers
+// one runs here and the close then succeeds. An ABI that unwinds reports the
+// success and leaves the signal pending for its dispatch loop: restarting
+// would close a number another thread may already have been given.
 static int FinishClose(struct Machine *m, int rc) {
-  if (rc == -1 && errno == EINTR && !CheckInterrupt(m, true)) rc = 0;
+  if (rc == -1 && errno == EINTR &&
+      (!m->system->abi->run_handler || !CheckInterrupt(m, true))) {
+    rc = 0;
+  }
   return rc;
 }
 

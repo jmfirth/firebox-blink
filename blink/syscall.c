@@ -286,11 +286,21 @@ bool CheckInterrupt(struct Machine *m, bool restartable) {
 HandleSomeMoreInterrupts:
   // determine if there's any signals pending for our guest
   m->system->abi->result(m, -EINTR_LINUX);
-  if ((sig = ConsumeSignal(m, &delivered, &restart))) {
+  m->restartable = restartable;
+  sig = ConsumeSignal(m, &delivered, &restart);
+  m->restartable = false;
+  if (sig) {
     TerminateSignal(m, sig, 0);
   }
   if (delivered) {
-    if (DeliverSignalRecursively(m, delivered)) {
+    if (!m->system->abi->run_handler) {
+      // The frame just written holds everything sigreturn resumes, so the
+      // call ends here and its routine unwinds. The handler starts from the
+      // dispatch loop. If it leaves by siglongjmp it abandons nothing of
+      // ours: no host frame of this call is waiting for it to come back.
+      errno = EINTR;
+      res = true;
+    } else if (DeliverSignalRecursively(m, delivered)) {
       if (restart && restartable) {
         // try to consume some more signals while we're here
         goto HandleSomeMoreInterrupts;
@@ -788,7 +798,10 @@ static int SysFutexWait(struct Machine *m,  //
       rc = EAGAIN;
       break;
     }
-    if (CheckInterrupt(m, true)) {
+    // A nested handler returns here and the wait goes on to its deadline.
+    // An unwound call restarts from the SVC, which would start a relative
+    // timeout over, so there a timed wait ends with EINTR, as on Linux.
+    if (CheckInterrupt(m, m->system->abi->run_handler || !timeout_addr)) {
       rc = EINTR;
       break;
     }
@@ -4937,21 +4950,40 @@ TryAgain:
   return rc;
 }
 
+// A call that waits under a temporary signal mask: sigsuspend, pselect,
+// ppoll, epoll_pwait. A handler entered from it runs under the temporary
+// mask, and its sigreturn must restore the caller's own. An ABI that
+// unwinds takes the caller's mask for the frame at delivery (Linux's
+// saved_sigmask), and from then on the mask in force is the handler's.
+// With nested handlers the frame holds the temporary mask, sigreturn puts
+// that back, and the call restores the caller's mask on its way out.
+static u64 PushSigmask(struct Machine *m, u64 mask) {
+  u64 old = m->sigmask;
+  m->savedmask = old;
+  m->tempmask = true;
+  m->sigmask = mask;
+  SIG_LOGF("sigmask push %" PRIx64, m->sigmask);
+  return old;
+}
+
+static void PopSigmask(struct Machine *m, u64 old) {
+  if (m->system->abi->run_handler || m->tempmask) m->sigmask = old;
+  m->tempmask = false;
+  SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
+}
+
 static int SigsuspendActual(struct Machine *m, u64 mask) {
   int rc;
   u64 oldmask;
   sigset_t block_host, oldmask_host;
-  oldmask = m->sigmask;
   unassert(!sigfillset(&block_host));
   unassert(!pthread_sigmask(SIG_BLOCK, &block_host, &oldmask_host));
-  m->sigmask = mask;
-  SIG_LOGF("sigmask push %" PRIx64, m->sigmask);
+  oldmask = PushSigmask(m, mask);
   m->issigsuspend = true;
   NORESTART(rc, sigsuspend(&oldmask_host));
   m->issigsuspend = false;
   unassert(!pthread_sigmask(SIG_SETMASK, &oldmask_host, 0));
-  m->sigmask = oldmask;
-  SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
+  PopSigmask(m, oldmask);
   return rc;
 }
 
@@ -4959,8 +4991,7 @@ static int SigsuspendPolyfill(struct Machine *m, u64 mask) {
   long nanos;
   u64 oldmask;
   struct timespec ts;
-  oldmask = m->sigmask;
-  m->sigmask = mask;
+  oldmask = PushSigmask(m, mask);
   nanos = 1;
   while (!CheckInterrupt(m, false)) {
     if (nanos > 256) {
@@ -4980,7 +5011,7 @@ static int SigsuspendPolyfill(struct Machine *m, u64 mask) {
       nanos <<= 1;
     }
   }
-  m->sigmask = oldmask;
+  PopSigmask(m, oldmask);
   return -1;
 }
 
@@ -5452,9 +5483,7 @@ static i32 Select(struct Machine *m,          //
   FD_ZERO(&readywritefds);
   FD_ZERO(&readyexceptfds);
   if (sigmaskp_guest) {
-    oldmask_guest = m->sigmask;
-    m->sigmask = *sigmaskp_guest;
-    SIG_LOGF("sigmask push %" PRIx64, m->sigmask);
+    oldmask_guest = PushSigmask(m, *sigmaskp_guest);
   }
   for (;;) {
     if (CheckInterrupt(m, false)) {
@@ -5533,8 +5562,7 @@ static i32 Select(struct Machine *m,          //
     nanosleep(&wait, 0);
   }
   if (sigmaskp_guest) {
-    m->sigmask = oldmask_guest;
-    SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
+    PopSigmask(m, oldmask_guest);
   }
   if (rc != -1) {
     if ((readfds_addr &&
@@ -5762,16 +5790,17 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
     if (sigsetsize != 8) return einval();
     if ((sm = (const struct sigset_linux *)OsRead(m, sigmaskaddr,
                                                    sizeof(*sm)))) {
-      oldmask = m->sigmask;
-      m->sigmask = Read64(sm->sigmask);
-      SIG_LOGF("sigmask push %" PRIx64, m->sigmask);
+      oldmask = PushSigmask(m, Read64(sm->sigmask));
     } else {
       return -1;
     }
   }
   if (!CheckInterrupt(m, false)) {
     if (timeoutaddr) {
-      if (LoadTimespecRW(m, timeoutaddr, &timeout) == -1) return -1;
+      if (LoadTimespecRW(m, timeoutaddr, &timeout) == -1) {
+        if (sigmaskaddr) PopSigmask(m, oldmask);
+        return -1;
+      }
       deadline = AddTime(GetTime(), timeout);
       rc = Poll(m, fdsaddr, nfds, deadline);
       now = GetTime();
@@ -5790,8 +5819,7 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
     rc = -1;
   }
   if (sigmaskaddr) {
-    m->sigmask = oldmask;
-    SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
+    PopSigmask(m, oldmask);
   }
   return rc;
 }
@@ -5844,11 +5872,19 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
     RouteSharedSignals(m);  // firebox#MQ8: a shared pending one may be ours now
   }
   m->system->abi->result(m, 0);
-  do {
+  for (;;) {
     if ((sig = ConsumeSignal(m, &delivered, 0))) {
       TerminateSignal(m, sig, 0);
     }
-  } while (delivered && DeliverSignalRecursively(m, delivered));
+    if (!delivered) break;
+    if (!m->system->abi->run_handler) {
+      // Each frame holds the state below it, this call's result included,
+      // so the result must not be written over the handler's argument.
+      m->interrupted = true;
+    } else if (!DeliverSignalRecursively(m, delivered)) {
+      break;
+    }
+  }
   return 0;
 }
 
@@ -6446,9 +6482,7 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
   unassert(!sigfillset(&block));
   unassert(!pthread_sigmask(SIG_BLOCK, &block, &oldmask));
   if (sigmaskp_guest) {
-    oldmask_guest = m->sigmask;
-    m->sigmask = Read64(sigmaskp_guest->sigmask);
-    SIG_LOGF("sigmask push %" PRIx64, m->sigmask);
+    oldmask_guest = PushSigmask(m, Read64(sigmaskp_guest->sigmask));
   }
   if (!CheckInterrupt(m, false)) {
     do {
@@ -6476,8 +6510,7 @@ static i32 EpollPwait(struct Machine *m, i32 epfd, i64 eventsaddr,
     rc = -1;
   }
   if (sigmaskp_guest) {
-    m->sigmask = oldmask_guest;
-    SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
+    PopSigmask(m, oldmask_guest);
   }
   unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
   if (rc != -1) {

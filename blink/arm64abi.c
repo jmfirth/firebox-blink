@@ -311,6 +311,10 @@ static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
   u64 base = Read64(m->sigaltstack.sp), size = Read64(m->sigaltstack.size);
   u32 flags = Read32(m->sigaltstack.flags);
   bool onstack = !(flags & SS_DISABLE_LINUX) && sp - base < size;
+  // From inside a blocking call, the saved context is where that call ends:
+  // x0 already holds EINTR, or for SA_RESTART on a restartable call the
+  // SVC runs again with its first argument back in x0.
+  bool again = m->restartable && (a->flags & SA_RESTART_LINUX);
   Info(frame, sig, code, pid, uid, status);
   if (code > 0 && (sig == SIGILL_LINUX || sig == SIGSEGV_LINUX ||
                    sig == SIGBUS_LINUX || sig == SIGTRAP_LINUX ||
@@ -320,10 +324,12 @@ static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
   }
   memcpy(frame + Context + 16, &m->sigaltstack, 24);
   if (onstack) Write32(frame + Context + 24, SS_ONSTACK_LINUX);
-  Write64(frame + Context + 40, m->sigmask);
+  Write64(frame + Context + 40, m->tempmask ? m->savedmask : m->sigmask);
+  m->tempmask = false;
   memcpy(frame + Sc + 8, s->x, sizeof(s->x));
+  if (again) Write64(frame + Sc + 8, m->svc_x0);
   Write64(frame + Sc + 256, s->sp);
-  Write64(frame + Sc + 264, s->pc);
+  Write64(frame + Sc + 264, s->pc - (again ? 4 : 0));
   Write64(frame + Sc + 272, s->nzcv);
   Write32(frame + Ext, 0x46508001);
   Write32(frame + Ext + 4, 528);
@@ -407,6 +413,7 @@ static void Service(struct Machine *m) {
   A64State *s = &m->arm;
   struct OsCall call = {.number = a64_sysno(s)};
   for (int i = 0; i < 6; i++) call.args[i] = a64_arg(s, i);
+  m->svc_x0 = s->x[0];
   if (call.number == 232)
     return Result(m, Mincore(m, call.args[0], call.args[1], call.args[2]));
   if (call.number == 435) { // clone3
@@ -488,10 +495,6 @@ static void Run(struct Machine *m) {
   for (;;) Step(m);
 }
 
-static void RunHandler(struct Machine *m) {
-  while (!m->restored) Step(m);
-}
-
 const struct OsAbi kArm64Abi = {
     .memory = &kPagedMemory,
     .task_size = 0x7ffffffff000,
@@ -503,7 +506,6 @@ const struct OsAbi kArm64Abi = {
     .clone_args = CloneArgs,
     .after_fork = AfterFork,
     .run_thread = Run,
-    .run_handler = RunHandler,
     .arch_prctl = Unsupported,
     .cpu_prctl = Unsupported,
     .machine = "aarch64",

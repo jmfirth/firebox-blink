@@ -511,6 +511,9 @@ struct Machine {                         //
   bool metal;                            //
   bool interrupted;                      //
   bool issigsuspend;                     //
+  bool restartable;                      // deliver: a restartable call waits
+  bool tempmask;                         // sigmask is a syscall's temporary
+  u64 savedmask;                         // the caller's, for its handler frame
   bool traprdtsc;                        //
   bool trapcpuid;                        //
   char comm[16];                         // prctl(PR_SET_NAME), per thread
@@ -522,6 +525,7 @@ struct Machine {                         //
 #ifdef BLINK_A64
   A64State arm;
   u64 esr;
+  u64 svc_x0;                            // x0 on entry to the current service
 #endif
   struct sigaltstack_linux sigaltstack;  //
   i64 robust_list;                       //
