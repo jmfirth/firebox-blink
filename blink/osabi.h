@@ -272,6 +272,9 @@ struct OsAbi {
   int (*put_info)(struct Machine*, i64, int, int, int, int, int);
   void (*deliver)(struct Machine*, int, int, int, int, int);
   void (*restore)(struct Machine*);
+  // The smallest alternate stack sigaltstack accepts: the architecture's
+  // MINSIGSTKSZ, sized to hold its signal frame.
+  u64 minsigstksz;
   size_t event_size;
   size_t event_data;
 };

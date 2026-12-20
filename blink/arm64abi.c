@@ -520,6 +520,7 @@ const struct OsAbi kArm64Abi = {
     .put_info = PutInfo,
     .deliver = Deliver,
     .restore = Restore,
+    .minsigstksz = 5120,
     .event_size = 16,
     .event_data = 8,
 };

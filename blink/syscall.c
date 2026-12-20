@@ -5077,9 +5077,9 @@ static int SysSigaltstack(struct Machine *m, i64 newaddr, i64 oldaddr) {
       return einval();
     }
     if (~Read32(ss->flags) & SS_DISABLE_LINUX) {
-      if (Read64(ss->size) < MINSIGSTKSZ_LINUX) {
-        LOGF("sigaltstack ss_size=%#" PRIx64 " must be at least %#x",
-             Read64(ss->size), MINSIGSTKSZ_LINUX);
+      if (Read64(ss->size) < m->system->abi->minsigstksz) {
+        LOGF("sigaltstack ss_size=%#" PRIx64 " must be at least %#" PRIx64,
+             Read64(ss->size), m->system->abi->minsigstksz);
         return enomem();
       }
       if (!OsValid(m, Read64(ss->sp), Read64(ss->size),

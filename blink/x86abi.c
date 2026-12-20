@@ -499,6 +499,7 @@ const struct OsAbi kX86Abi = {
     .put_info = X86PutInfo,
     .deliver = X86Deliver,
     .restore = X86Restore,
+    .minsigstksz = MINSIGSTKSZ_LINUX,
     .event_size = sizeof(struct epoll_event_linux),
     .event_data = offsetof(struct epoll_event_linux, data),
 };
