@@ -365,8 +365,35 @@ static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
   s->pc = a->handler;
 }
 
+// Walks the records of a frame's extension area as Linux's
+// parse_user_sigframe does, and returns the offset of its one FPSIMD record,
+// or 0 for a frame Linux refuses. Each record is a magic and a size. The
+// list ends at a record of magic zero, whose size must be zero too. This
+// CPU has FPSIMD and nothing more, so the only other record that may
+// appear is the fault syndrome, which is skipped. A record of any other
+// kind, a second FPSIMD record, a size that is short, unaligned or runs
+// past the area, and a list with no FPSIMD record are all refused.
+static unsigned FindFpsimd(const u8 *frame) {
+  unsigned at = 0;
+  for (unsigned offset = Ext;;) {
+    if (Frame - offset < 8) return 0;
+    u32 magic = Read32(frame + offset), size = Read32(frame + offset + 4);
+    if (Frame - offset < size) return 0;
+    if (!magic) return size ? 0 : at;
+    if (magic == 0x46508001) {  // FPSIMD_MAGIC
+      if (at || size != 528) return 0;
+      at = offset;
+    } else if (magic != 0x45535201) {  // ESR_MAGIC
+      return 0;
+    }
+    if (size < 8 || (size & 15)) return 0;
+    offset += size;
+  }
+}
+
 static void Restore(struct Machine *m) {
   u8 frame[Frame];
+  unsigned fp = 0;
   A64State *s = &m->arm;
   bool bad = s->sp & 15;
   if (!bad) {
@@ -383,7 +410,7 @@ static void Restore(struct Machine *m) {
     s->sp = Read64(frame + Sc + 256);
     s->pc = Read64(frame + Sc + 264);
     s->nzcv = Read64(frame + Sc + 272) & 0xf0000000;
-    bad |= Read32(frame + Ext) != 0x46508001 || Read32(frame + Ext + 4) != 528;
+    bad |= !(fp = FindFpsimd(frame));
   }
   if (bad) {
     // A bad frame is a SIGSEGV a handler may catch, raised at whatever the
@@ -397,9 +424,9 @@ static void Restore(struct Machine *m) {
     return;
   }
   // the bits MSR FPSR and MSR FPCR can set in this CPU
-  s->fpsr = Read32(frame + Ext + 8) & 0x0800009f;
-  s->fpcr = Read32(frame + Ext + 12) & 0x07c00000;
-  memcpy(s->v, frame + Ext + 16, sizeof(s->v));
+  s->fpsr = Read32(frame + fp + 8) & 0x0800009f;
+  s->fpcr = Read32(frame + fp + 12) & 0x07c00000;
+  memcpy(s->v, frame + fp + 16, sizeof(s->v));
   memcpy(&m->sigaltstack, frame + Context + 16, 24);
   Write32(m->sigaltstack.flags, Read32(m->sigaltstack.flags) & ~SS_ONSTACK_LINUX);
   m->restored = true;
