@@ -527,22 +527,24 @@ static struct FbxTcBlock *CompileBlock(struct Machine *m, u64 start_pc) {
       ++n;
       break;
     }
-    /* Decode the next instruction at `pc`.  LoadInstruction populates
-     * m->xedd, and on fault it longjmp's via HaltMachine, so we never
-     * return from a failed decode here.
+    /* Decode the next instruction at `pc` into m->xedd.  Nothing here may
+     * raise: a longjmp would leak staging (firebox#H7S).
      *
-     * firebox#H7S: only the block's first instruction may fault that way.
-     * A later one has not been reached: the ops before it have not run,
-     * and one of them may fault or branch first. Raising its #UD here put
-     * SIGILL at the block's first pc with none of those effects (LOCK RCL
-     * after a function prologue reported pc = the push). End the block
-     * before it instead; the next dispatch decodes it as a first op. */
+     * firebox#H7S: an op past the first that does not decode has not been
+     * reached: the ops before it have not run, and one of them may fault
+     * or branch first. Raising its #UD here put SIGILL at the block's
+     * first pc with none of those effects (LOCK RCL after a function
+     * prologue reported pc = the push). End the block before it instead;
+     * the next dispatch decodes it as a first op. */
     if (LoadInstruction2(m, pc)) {
       if (n) break;
-      /* The first op faults here: LoadInstruction raises it and does not
-         return, so the staging array is freed first. */
+      /* The first op does not decode. Raising it here would longjmp past
+         staging, and a retry could also succeed (another thread repairs
+         the code or the mapping) and keep using it. Give up the block
+         instead: the caller's interpreter fallback loads this pc itself
+         and raises, or runs, whatever it finds, with nothing allocated. */
       free(staging);
-      LoadInstruction(m, pc);
+      return NULL;
     }
     rde = m->xedd->op.rde;
     disp = m->xedd->op.disp;
