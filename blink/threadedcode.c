@@ -529,8 +529,16 @@ static struct FbxTcBlock *CompileBlock(struct Machine *m, u64 start_pc) {
     }
     /* Decode the next instruction at `pc`.  LoadInstruction populates
      * m->xedd, and on fault it longjmp's via HaltMachine, so we never
-     * return from a failed decode here. */
-    LoadInstruction(m, pc);
+     * return from a failed decode here.
+     *
+     * firebox#H7S: only the block's first instruction may fault that way.
+     * A later one has not been reached: the ops before it have not run,
+     * and one of them may fault or branch first. Raising its #UD here put
+     * SIGILL at the block's first pc with none of those effects (LOCK RCL
+     * after a function prologue reported pc = the push). End the block
+     * before it instead; the next dispatch decodes it as a first op. */
+    if (n && LoadInstruction2(m, pc)) break;
+    if (!n) LoadInstruction(m, pc);
     rde = m->xedd->op.rde;
     disp = m->xedd->op.disp;
     uimm0 = m->xedd->op.uimm0;
