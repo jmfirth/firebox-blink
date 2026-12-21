@@ -93,12 +93,10 @@ static i64 LoadElfLoadSegment(struct Machine *m, const char *path, void *image,
   i64 start = ROUNDDOWN(vaddr, pagesize);
   i64 end = ROUNDUP(vaddr + memsz, pagesize);
   long skew = vaddr & (pagesize - 1);
-  u64 key = (flags & PF_R_ ? PAGE_U : 0) |   //
-            (flags & PF_W_ ? PAGE_RW : 0) |  //
-            (flags & PF_X_ ? 0 : PAGE_XD);
   int prot = (flags & PF_R_ ? PROT_READ : 0) |   //
              (flags & PF_W_ ? PROT_WRITE : 0) |  //
              (flags & PF_X_ ? PROT_EXEC : 0);
+  u64 key = SetProtection(prot);
 
   SYS_LOGF("PT_LOAD %c%c%c [%" PRIx64 ",%" PRIx64 ") %s",  //
            (flags & PF_R_ ? 'R' : '.'),                    //

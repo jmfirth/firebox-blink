@@ -1439,12 +1439,8 @@ static int SysUnshare(struct Machine *m, u64 flags) {
 }
 
 static u64 Prot2Page(int prot) {
-  u64 key = 0;
   if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) return einval();
-  if (prot & PROT_READ) key |= PAGE_U;
-  if (prot & PROT_WRITE) key |= PAGE_RW | PAGE_U;
-  if (~prot & PROT_EXEC) key |= PAGE_XD;
-  return key;
+  return SetProtection(prot);
 }
 
 static int SysMprotect(struct Machine *m, i64 addr, u64 size, int prot) {
@@ -1746,8 +1742,7 @@ static i64 MremapNewAddress(struct System *s, i64 hint, i64 size) {
 static int MremapGrow(struct System *s, i64 virt, u64 old_size, u64 new_size,
                       u64 pt) {
   if (ReserveVirtual(s, virt + old_size, new_size - old_size,
-                     pt & (PAGE_U | PAGE_RW | PAGE_XD | PAGE_NOFORK |
-                           PAGE_WIPE),
+                     pt & (PAGE_PROT | PAGE_NOFORK | PAGE_WIPE),
                      -1, 0, false, false) == -1) {
     return -1;
   }

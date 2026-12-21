@@ -86,6 +86,11 @@
 #define PAGE_V     0x0000000000000001  // valid
 #define PAGE_RW    0x0000000000000002  // writeable
 #define PAGE_U     0x0000000000000004  // permit ring3 access or read protect
+// Neither x86 nor arm64 has a page that can be written but not read, so on
+// Linux PROT_WRITE alone reads too, while maps still says "-w-". A leaf holds
+// PAGE_U for the access and this bit for the report (firebox#6M6).
+#define PAGE_WONLY 0x0000000000000040  // PROT_WRITE was asked for alone
+#define PAGE_PROT  (PAGE_U | PAGE_RW | PAGE_WONLY | PAGE_XD)
 #define PAGE_PS    0x0000000000000080  // IsPage (PDPTE/PDE) or PAT (PT)
 #define PAGE_G     0x0000000000000100  // global
 #define PAGE_RSRV  0x0000000000000200  // PAGE_TA bits havent been chosen yet

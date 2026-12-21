@@ -931,7 +931,8 @@ static int DetermineHostProtection(int prot) {
   // blink will check permissions on its own
   // note we can't force write permission in
   // some cases such as shared file mappings
-  if (!HasLinearMapping()) {
+  // where the host does check, a writable page is readable (firebox#6M6)
+  if (!HasLinearMapping() || (prot & PROT_WRITE)) {
     sysprot |= PROT_READ;
   }
   return sysprot;
@@ -1354,7 +1355,7 @@ static u8 *FindLeafPte(struct System *s, i64 virt, i64 *next) {
 // Only smaps needs a per-VMA walk. Skip holes at the highest missing
 // level, and never fault pages in to answer a query. Caller holds mmap_lock.
 void GuestSmaps(struct System *s, struct Buffer *out, bool detail) {
-  const u64 same = PAGE_U | PAGE_RW | PAGE_XD | PAGE_MUG | PAGE_FILE |
+  const u64 same = PAGE_PROT | PAGE_MUG | PAGE_FILE |
                    PAGE_DISK | PAGE_STACK | PAGE_WIPE | PAGE_NOFORK;
   i64 v = 0, next;
   while (v < 0x800000000000) {
@@ -1386,7 +1387,7 @@ void GuestSmaps(struct System *s, struct Buffer *out, bool detail) {
     u64 dev = fm ? fm->device : 0;
     AppendFmt(out, "%08" PRIx64 "-%08" PRIx64 " %c%c%c%c %08" PRIx64
                    " %02x:%02x %" PRIu64 " ",
-              (u64)start, (u64)v, pt & PAGE_U ? 'r' : '-',
+              (u64)start, (u64)v, GetProtection(pt) & PROT_READ ? 'r' : '-',
               pt & PAGE_RW ? 'w' : '-', pt & PAGE_XD ? '-' : 'x',
               pt & PAGE_MUG ? 's' : 'p', off,
               (unsigned)(((dev >> 8) & 0xfff) | ((dev >> 32) & ~0xfffu)),
@@ -1516,7 +1517,7 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
       } else {
         private_anon = true;
       }
-      if (!(pt & PAGE_U)) noread = true;
+      if (!(GetProtection(pt) & PROT_READ)) noread = true;
       if (!(pt & PAGE_RW)) nowrite = true;
     }
     v += 4096;
@@ -1555,7 +1556,7 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
     case MADV_POPULATE_WRITE_LINUX:
       // a page fault would happen anyway; what Linux checks is that one
       // could be satisfied without a signal
-      if (noread || (advice == MADV_POPULATE_WRITE_LINUX && nowrite)) {
+      if (advice == MADV_POPULATE_WRITE_LINUX ? nowrite : noread) {
         return einval();
       }
       return hole ? enomem() : 0;
@@ -1676,7 +1677,7 @@ i64 GetVmaEnd(struct System *s, i64 virt, i64 limit) {
   u64 pt0, pt, same;
   int kind0, kind;
   struct FileMap *fm0, *fm;
-  same = PAGE_U | PAGE_RW | PAGE_XD | PAGE_NOFORK | PAGE_WIPE;
+  same = PAGE_PROT | PAGE_NOFORK | PAGE_WIPE;
   pt0 = LoadLeafPte(s, virt);
   if ((kind0 = ClassifyPage(s, virt, pt0, &fm0)) == kVmaNone) return virt;
   for (v = virt + 4096; v < limit; v += 4096) {
@@ -1746,8 +1747,7 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
       pt = LoadPte(src);
       unassert(pt & PAGE_V);
       // MREMAP_DONTUNMAP: the old page reads as a fresh one of its kind
-      left = keep ? (pt & (PAGE_U | PAGE_RW | PAGE_XD | PAGE_NOFORK |
-                           PAGE_WIPE)) |
+      left = keep ? (pt & (PAGE_PROT | PAGE_NOFORK | PAGE_WIPE)) |
                         PAGE_RSRV | PAGE_V
                   : 0;
 #ifdef BLINK_A64
@@ -1833,7 +1833,7 @@ void MoveVirtual(struct System *s, i64 from, i64 to, i64 size, bool keep) {
 
 int GetProtection(u64 key) {
   int prot = 0;
-  if (key & PAGE_U) prot |= PROT_READ;
+  if ((key & (PAGE_U | PAGE_WONLY)) == PAGE_U) prot |= PROT_READ;
   if (key & PAGE_RW) prot |= PROT_WRITE;
   if (!(key & PAGE_XD)) prot |= PROT_EXEC;
   return prot;
@@ -1842,7 +1842,8 @@ int GetProtection(u64 key) {
 u64 SetProtection(int prot) {
   u64 key = 0;
   if (prot & PROT_READ) key |= PAGE_U;
-  if (prot & PROT_WRITE) key |= PAGE_RW;
+  if (prot & PROT_WRITE) key |= PAGE_RW | PAGE_U;
+  if ((prot & (PROT_READ | PROT_WRITE)) == PROT_WRITE) key |= PAGE_WONLY;
   if (~prot & PROT_EXEC) key |= PAGE_XD;
   return key;
 }
@@ -1962,7 +1963,7 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
         }
         if (!hostonly) {
           for (;;) {
-            pt2 = (pt & ~(PAGE_U | PAGE_RW | PAGE_XD)) | key;
+            pt2 = (pt & ~PAGE_PROT) | key;
             if (CasPte(mi, pt, pt2)) break;
             pt = LoadPte(mi);
             if (!(pt & PAGE_V)) {
