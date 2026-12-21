@@ -242,7 +242,10 @@ static void OpXchgZvqp(P) {
 static void OpCmpxchg8b(P) {
   uint8_t *p;
   uint32_t d, a;
-  p = GetModrmRegisterXmmPointerRead8(A);
+  /* The operand is written (unchanged, when the compare fails), so it is
+     reserved for writing: on a read-only page this faults, as it does on
+     Linux, where the read getter stored and reported success (#H7S). */
+  p = GetModrmRegisterXmmPointerWrite8(A);
   /* firebox#GHC: aligned, the compare-and-swap is one native 64-bit CAS,
      atomic against the native atomics every other aligned locked op and
      XCHG use. (Bus-locked plain accesses were not.) */
@@ -280,14 +283,15 @@ static void OpCmpxchg8b(P) {
 static void OpCmpxchg16b(P) {
   uint8_t *p;
   uint64_t d, a;
-  p = GetModrmRegisterXmmPointerRead16(A);
+  p = GetModrmRegisterXmmPointerWrite16(A); /* written: see OpCmpxchg8b */
   /* firebox#GHC: wasm has no 128-bit atomic, so a locked CMPXCHG16B holds
      the bus stripe for its line, as every guest locked op does (BUS_ATOMIC
      in bus.h); that makes it atomic against all of them. Each half is read
      and written as one native 64-bit access, so a plain aligned load never
      sees a torn half. What the stripe cannot cover is a plain (unlocked)
      store racing it, which x86 would order before or after; here it can be
-     lost. wasm offers nothing wider to close that. */
+     lost, as can a locked op of another process that maps the page, which
+     this process's stripe does not hold out (#VZ5). */
   if (Lock(rde) && !((uintptr_t)p & 7)) {
     LockBus(p);
     a = Little64(atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire));
