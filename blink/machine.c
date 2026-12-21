@@ -244,7 +244,10 @@ static void OpCmpxchg8b(P) {
   uint32_t d, a;
   /* The operand is written (unchanged, when the compare fails), so it is
      reserved for writing: on a read-only page this faults, as it does on
-     Linux, where the read getter stored and reported success (#H7S). */
+     Linux, where the read getter stored and reported success (#Q8S). An
+     operand that crosses a page boundary is a copy, and only a copy
+     reserved for writing is written back: reserved for reading, a
+     successful compare set ZF and its store was dropped. */
   p = GetModrmRegisterXmmPointerWrite8(A);
   /* firebox#GHC: aligned, the compare-and-swap is one native 64-bit CAS,
      atomic against the native atomics every other aligned locked op and
