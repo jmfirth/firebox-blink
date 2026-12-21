@@ -1,14 +1,10 @@
 #ifdef BLINK_A64
-#include <fcntl.h>
 #include <inttypes.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include "blink/assert.h"
 #include "blink/endian.h"
 #include "blink/errno.h"
@@ -559,32 +555,9 @@ static bool Refill(struct Machine *m, A64Stop *stop) {
   // Bind reads alone until the first write charges a zero or COW page.
   if ((pte & PAGE_COLD) || (pte & (PAGE_DISK | PAGE_MUG | PAGE_COW)) == PAGE_DISK)
     prot &= ~A64_WRITE;
-  // A MAP_SHARED page is the host mapping itself, which another process may
-  // hold too. The core then stops a two-word exclusive there for PairLocked.
-  if ((pte & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
-      (PAGE_HOST | PAGE_MAP | PAGE_MUG)) prot |= A64_SHARED;
   a64_bind_page(va, page, stop->access == A64_EXEC ? A64_EXEC
-                              : prot & (A64_READ | A64_WRITE | A64_SHARED));
+                                                   : prot & (A64_READ | A64_WRITE));
   return true;
-}
-
-// STXP and CASP of two 64-bit words have no host compare-and-swap, so on a
-// shared page the core stops before one (A64_SERIAL) and it runs here, under
-// a lock that every process mapping the page can take: an exclusive flock on
-// a file every process of the sandbox opens. A descriptor of its own per
-// attempt keeps the lock out of the guest's descriptors and makes it exclude
-// a fork child, which would share a descriptor it inherited. The kernel
-// drops the lock if this process dies holding it. Failing to get it, or to
-// open the file, leaves the instruction to be run again.
-static bool PairLocked(struct Machine *m, A64Stop *stop) {
-  bool done = false;
-  int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
-  if (fd != -1 && !flock(fd, LOCK_EX | LOCK_NB)) {
-    *stop = a64_run_serial(&m->arm);
-    done = true;
-  }
-  if (fd != -1) close(fd);
-  return done;
 }
 
 // The CPU core has no clock, so MRS of the virtual counter or its frequency
@@ -613,15 +586,10 @@ static void Step(struct Machine *m) {
   LOCK(&m->system->mmap_lock);
   LOCK(&m->system->arm_lock);
   A64Stop stop = a64_run(&m->arm, 16384);
-  // The reservation of an STXP lasts only while no other runner gets in, so
-  // the instruction runs before arm_lock is released. The lock attempt does
-  // not block.
-  bool busy = stop.reason == A64_SERIAL && !PairLocked(m, &stop);
   UNLOCK(&m->system->arm_lock);
   if (stop.reason == A64_FAULT && stop.signo == 11 && stop.access &&
       Refill(m, &stop)) stop.reason = A64_BUDGET;
   UNLOCK(&m->system->mmap_lock);
-  if (busy) sched_yield();
   if (stop.reason == A64_FAULT && stop.signo == SIGILL_LINUX &&
       ReadCounter(m, &stop)) stop.reason = A64_BUDGET;
   m->ip = m->arm.pc;
