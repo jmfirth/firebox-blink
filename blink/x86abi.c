@@ -370,8 +370,13 @@ static void X86Deliver(struct Machine* m, int sig, int code, int pid, int uid,
   // SA_ONSTACK then use that alternative stack for signal handling
   // otherwise use the current stack, and do not touch the red zone
   // because gcc assumes that it owns the 128 bytes underneath rsp.
+  // A handler already running on the alternate stack keeps using it below
+  // its own frame, as Linux's get_sigframe does (firebox#NA6): restarting at
+  // the top let a nested SA_NODEFER signal overwrite the outer frame.
   if ((m->system->hands[sig - 1].flags & SA_ONSTACK_LINUX) &&
-      !(Read32(m->sigaltstack.flags) & SS_DISABLE_LINUX)) {
+      !(Read32(m->sigaltstack.flags) & SS_DISABLE_LINUX) &&
+      !(Read64(m->sp) - Read64(m->sigaltstack.sp) <
+        Read64(m->sigaltstack.size))) {
     sp = Read64(m->sigaltstack.sp) + Read64(m->sigaltstack.size);
     if (Read32(m->sigaltstack.flags) & SS_AUTODISARM_LINUX) {
       Write32(m->sigaltstack.flags,
