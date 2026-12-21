@@ -7,6 +7,7 @@
 
 #include "blink/atomic.h"
 #include "blink/builtin.h"
+#include "blink/bus.h"
 #include "blink/dll.h"
 #include "blink/elf.h"
 #include "blink/fds.h"
@@ -137,7 +138,13 @@
 
 #define HasLinearMapping() (CanHaveLinearMemory() && !FLAG_nolinear)
 
-#if CAN_64BIT
+// firebox#TC6: a u64 that other threads change too, atomic wherever the host
+// has a 64-bit atomic. The question used to be CAN_64BIT, which wasm32 fails
+// although it has i64.atomic.*, so there a thread's pending signals were a
+// plain load and store: SIG_IGN on one signal rewrites every thread's set
+// (DropPendingSignal), and a signal another thread's host handler queued in
+// between was lost, or one just discarded came back.
+#if BUS_ATOMIC64
 #define _Atomicish(t) _Atomic(t)
 #else
 #define _Atomicish(t) t
