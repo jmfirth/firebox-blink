@@ -2443,9 +2443,20 @@ static i64 HandleSigpipe(struct Machine *m, i64 rc, int flags) {
     errno = EPIPE;
   }
 #endif
-  if (rc == -1 && errno == EPIPE &&
-      !((flags & MSG_NOSIGNAL_LINUX) ||
-        (m->sigmask & ((u64)1 << (SIGPIPE_LINUX - 1))))) {
+  if (rc == -1 && errno == EPIPE && !(flags & MSG_NOSIGNAL_LINUX) &&
+      (m->sigmask & ((u64)1 << (SIGPIPE_LINUX - 1)))) {
+    // firebox#NA6: Linux generates SIGPIPE for the writer even while it
+    // blocks it, and it stays pending for sigwait or an unblock (an ignored
+    // one is discarded, as at any generation)
+    LOCK(&m->system->sig_lock);
+    if (m->system->hands[SIGPIPE_LINUX - 1].handler != SIG_IGN_LINUX) {
+      RecordSignalSender(SIGPIPE_LINUX, SI_USER_LINUX, m->system->pid,
+                         getuid(), 0);
+      EnqueueSignal(m, SIGPIPE_LINUX);
+    }
+    UNLOCK(&m->system->sig_lock);
+    errno = EPIPE;
+  } else if (rc == -1 && errno == EPIPE && !(flags & MSG_NOSIGNAL_LINUX)) {
     LOCK(&m->system->sig_lock);
     switch (m->system->hands[SIGPIPE_LINUX - 1].handler) {
       case SIG_IGN_LINUX:
@@ -6027,10 +6038,13 @@ static int SysKill(struct Machine *m, int pid, int sig) {
   // the host may hand it to any of its threads, including one whose guest
   // thread has already exited (it is then lost) or one that cannot wake the
   // thread that should take it (firebox#7KG). Stop, kill and the job-control
-  // signals keep the host path, which acts on the whole process.
+  // signals keep the host path, which acts on the whole process. The signals
+  // Blink keeps for itself on the host (SEGV, PIPE, FPE, ...) are routed here
+  // too (firebox#NA6): on the host path SIGPIPE was ignored and SIGFPE had no
+  // handler, so `trap ... PIPE; kill -PIPE $$` never ran the trap.
   if (sig && pid == m->system->pid && sig != SIGKILL_LINUX &&
       sig != SIGSTOP_LINUX && sig != SIGCONT_LINUX && sig != SIGTSTP_LINUX &&
-      sig != SIGTTIN_LINUX && sig != SIGTTOU_LINUX && !IsBlinkSig(m->system, sig)) {
+      sig != SIGTTIN_LINUX && sig != SIGTTOU_LINUX) {
     return SendSignalToThread(m, PickSignalThread(m, sig), sig, SI_USER_LINUX);
   }
 #endif
@@ -6102,6 +6116,17 @@ static int SendSignalToThread(struct Machine *m, int tid, int sig, int code) {
       struct Machine *m2;
       m2 = MACHINE_CONTAINER(e);
       if (m2->tid == tid) {
+        if (sig == SIGKILL_LINUX || sig == SIGSTOP_LINUX) {
+          // firebox#NA6: these act on the whole process, and only the host
+          // knows whether it may (a namespace's init discards both when they
+          // come from inside it). Queued here, the target took the default
+          // action itself: it killed its siblings, freed its machine, and
+          // re-raised into a host that discarded the signal for pid 1, so the
+          // run ended as SIGSEGV. As the calling-thread case does, after the
+          // thread id has been checked.
+          found = true;
+          break;
+        }
         if (sig) {
           EnqueueSignal(m2, sig);
           err = pthread_kill(m2->thread, SIGSYS);
@@ -6118,6 +6143,9 @@ static int SendSignalToThread(struct Machine *m, int tid, int sig, int code) {
   if (!found) {
     // the sender is recorded already
     return kill(tid, sig ? XlatSignal(sig) : 0);
+  }
+  if (sig == SIGKILL_LINUX || sig == SIGSTOP_LINUX) {
+    return kill(m->system->pid, XlatSignal(sig));
   }
   if (!err) {
     return 0;

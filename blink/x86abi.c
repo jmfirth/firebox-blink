@@ -302,11 +302,13 @@ static void X86Deliver(struct Machine* m, int sig, int code, int pid, int uid,
   // capture the current state of the machine
   Write32(sf.si.signo, sig);
   Write32(sf.si.code, code);
-  if (sig == SIGILL_LINUX ||   //
-      sig == SIGFPE_LINUX ||   //
-      sig == SIGSEGV_LINUX ||  //
-      sig == SIGBUS_LINUX ||   //
-      sig == SIGTRAP_LINUX) {
+  // a fault carries its address; a sent one (si_code <= 0: SI_USER,
+  // SI_TKILL, SI_QUEUE) carries its sender, as on arm64 (firebox#NA6)
+  if (code > 0 && (sig == SIGILL_LINUX ||   //
+                   sig == SIGFPE_LINUX ||   //
+                   sig == SIGSEGV_LINUX ||  //
+                   sig == SIGBUS_LINUX ||   //
+                   sig == SIGTRAP_LINUX)) {
     Write64(sf.si.addr, m->faultaddr);
     SYS_LOGF("delivering %s {.si_code = %d, .si_addr = %#" PRIx64 "}",
              DescribeSignal(sig), code, m->faultaddr);
