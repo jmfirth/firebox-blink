@@ -2446,14 +2446,13 @@ static i64 HandleSigpipe(struct Machine *m, i64 rc, int flags) {
   if (rc == -1 && errno == EPIPE && !(flags & MSG_NOSIGNAL_LINUX) &&
       (m->sigmask & ((u64)1 << (SIGPIPE_LINUX - 1)))) {
     // firebox#NA6: Linux generates SIGPIPE for the writer even while it
-    // blocks it, and it stays pending for sigwait or an unblock (an ignored
-    // one is discarded, as at any generation)
+    // blocks it, and it stays pending for sigwait or an unblock. A blocked
+    // signal is never ignored at generation, SIG_IGN included: the
+    // disposition is applied when it is delivered (ConsumeSignal drops it).
     LOCK(&m->system->sig_lock);
-    if (m->system->hands[SIGPIPE_LINUX - 1].handler != SIG_IGN_LINUX) {
-      RecordSignalSender(SIGPIPE_LINUX, SI_USER_LINUX, m->system->pid,
-                         getuid(), 0);
-      EnqueueSignal(m, SIGPIPE_LINUX);
-    }
+    RecordSignalSender(SIGPIPE_LINUX, SI_USER_LINUX, m->system->pid, getuid(),
+                       0);
+    EnqueueSignal(m, SIGPIPE_LINUX);
     UNLOCK(&m->system->sig_lock);
     errno = EPIPE;
   } else if (rc == -1 && errno == EPIPE && !(flags & MSG_NOSIGNAL_LINUX)) {
@@ -2603,6 +2602,7 @@ static i64 SysRecvfrom(struct Machine *m,  //
 
 static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   i32 len;
+  int guestflags = flags;  // MSG_NOSIGNAL decides SIGPIPE (firebox#NA6)
   u64 iovlen;
   ssize_t rc;
   i64 iovaddr;
@@ -2656,7 +2656,7 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     SOCKETCALL(true, rc = VfsSendmsg(fildes, &msg, flags));
   }
   FreeIovs(&iv);
-  return HandleSigpipe(m, rc, flags);
+  return HandleSigpipe(m, rc, guestflags);
 }
 
 static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
@@ -4862,7 +4862,9 @@ static int SysSigaction(struct Machine *m, int sig, i64 act, i64 old,
   if (act) {
     m->system->hands[sig - 1] = hand;
     if (isignored) {
-      m->signals &= ~((u64)1 << (sig - 1));
+      // Linux discards the pending copies of every thread and of the process
+      // (firebox#NA6: only the caller's were dropped)
+      DropPendingSignal(m->system, sig);
     }
     SyncHostSignal(m->system, sig);
   }
@@ -5990,10 +5992,10 @@ static int SendSignalToThread(struct Machine *, int, int, int);
 
 #ifdef HAVE_THREADS
 // Picks the thread a signal sent to this process goes to, as Linux's
-// complete_signal does: the calling thread if it does not block the signal,
-// else another thread that does not, else the main thread, where it waits
-// pending (and where a signalfd finds it). Returns a tid, or 0 when the
-// signal should take the host path instead.
+// complete_signal does: the leader if it does not block the signal, else the
+// calling thread, else another thread that does not. Returns 0 when every
+// thread blocks it: it is then pending for the process, not for one thread
+// (firebox#NA6), so any thread's sigpending, sigwait or signalfd sees it.
 static int PickSignalThread(struct Machine *m, int sig) {
   int tid = 0;
   struct Dll *e;
@@ -6022,10 +6024,9 @@ static int PickSignalThread(struct Machine *m, int sig) {
       tid = m2->tid;
       break;
     }
-    if (m2->tid == m->system->pid) tid = m2->tid;
   }
   UNLOCK(&m->system->machines_lock);
-  return tid ? tid : m->tid;
+  return tid;
 }
 #endif
 
@@ -6045,7 +6046,14 @@ static int SysKill(struct Machine *m, int pid, int sig) {
   if (sig && pid == m->system->pid && sig != SIGKILL_LINUX &&
       sig != SIGSTOP_LINUX && sig != SIGCONT_LINUX && sig != SIGTSTP_LINUX &&
       sig != SIGTTIN_LINUX && sig != SIGTTOU_LINUX) {
-    return SendSignalToThread(m, PickSignalThread(m, sig), sig, SI_USER_LINUX);
+    int tid;
+    if ((tid = PickSignalThread(m, sig))) {
+      return SendSignalToThread(m, tid, sig, SI_USER_LINUX);
+    }
+    // every thread blocks it: the process's shared pending set (the sender
+    // is recorded above), as a signal from another process would be
+    EnqueueProcessSignal(m, sig);
+    return 0;
   }
 #endif
   return kill(pid, sig ? XlatSignal(sig) : 0);

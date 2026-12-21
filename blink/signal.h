@@ -10,6 +10,7 @@ bool IsDiscardedByInit(struct System *, int);
 void OnSignal(int, siginfo_t *, void *);
 void EnqueueSignal(struct Machine *, int);
 void EnqueueProcessSignal(struct Machine *, int);
+void DropPendingSignal(struct System *, int);
 void RouteSharedSignals(struct Machine *);
 u64 SharedPendingSignals(void);
 int TakeSharedSignal(u64);

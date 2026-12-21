@@ -86,7 +86,17 @@ void DeliverPendingSignal(struct Machine *m, int sig) {
 
 void DeliverSignalInfo(struct Machine *m, int sig, int code, int pid, int uid,
                        int status) {
+  struct OsAction *hand = &m->system->hands[sig - 1];
   m->system->abi->deliver(m, sig, code, pid, uid, status);
+  // firebox#NA6: SA_RESETHAND makes the handler one-shot. Linux resets the
+  // action to SIG_DFL as it delivers, so a second signal takes the default
+  // action. Blink accepted the flag and kept the handler. Every caller holds
+  // sig_lock, which SyncHostSignal needs.
+  if (hand->flags & SA_RESETHAND_LINUX) {
+    hand->handler = SIG_DFL_LINUX;
+    hand->flags &= ~SA_RESETHAND_LINUX;
+    SyncHostSignal(m->system, sig);
+  }
 }
 
 void SigRestore(struct Machine *m) {
@@ -179,6 +189,20 @@ void EnqueueProcessSignal(struct Machine *m, int sig) {
   atomic_fetch_or_explicit(&g_sigshared, bit, memory_order_acq_rel);
   if (m) atomic_store_explicit(&m->attention, true, memory_order_release);
   SignalfdNotify(sig);
+}
+
+// Discards sig from every thread's pending set and the process's. The
+// caller holds sig_lock.
+void DropPendingSignal(struct System *s, int sig) {
+  struct Dll *e;
+  u64 bit = (u64)1 << (sig - 1);
+  LOCK(&s->machines_lock);
+  for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
+    MACHINE_CONTAINER(e)->signals &= ~bit;
+  }
+  UNLOCK(&s->machines_lock);
+  atomic_fetch_and_explicit(&g_sigshared, ~bit, memory_order_acq_rel);
+  DropSignalSender(sig);
 }
 
 u64 SharedPendingSignals(void) {
