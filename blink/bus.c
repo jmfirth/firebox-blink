@@ -125,7 +125,15 @@ i64 Load32(const u8 p[4]) {
   return z;
 }
 
-i64 Load64(const u8 p[8]) {
+/* firebox#H7S: wasm32 has 64-bit host atomics but no 64-bit pointers, so it
+   reaches here with CAN_64BIT 0. Its plain qword loads and stores still hold
+   the bus stripe, as they did before BUS_ATOMIC64. A misaligned locked op
+   (and CMPXCHG16B) is a plain load and store under the stripe and nothing
+   else; without the stripe here, a `movq` landing between its read and its
+   write is undone, and a load can see it half done (lockrmw.c, SPLIT, two
+   threads). The access inside the stripe stays a host atomic when aligned,
+   so it is untorn against another process's locked op on a shared page. */
+i64 Load64Unlocked(const u8 p[8]) {
   i64 z;
 #if BUS_ATOMIC64
 #if defined(__x86_64__) && !defined(__SANITIZE_UNDEFINED__)
@@ -138,19 +146,19 @@ i64 Load64(const u8 p[8]) {
   }
 #endif
 #else
-  LockBus(p);
   z = Read64(p);
-  UnlockBus(p);
 #endif
   return z;
 }
 
-i64 Load64Unlocked(const u8 p[8]) {
+i64 Load64(const u8 p[8]) {
   i64 z;
-#if BUS_ATOMIC64
-  z = Load64(p);
+#if CAN_64BIT
+  z = Load64Unlocked(p);
 #else
-  z = Read64(p);
+  LockBus(p);
+  z = Load64Unlocked(p);
+  UnlockBus(p);
 #endif
   return z;
 }
@@ -185,7 +193,7 @@ void Store32(u8 p[4], u64 x) {
 #endif
 }
 
-void Store64(u8 p[8], u64 x) {
+void Store64Unlocked(u8 p[8], u64 x) {
 #if BUS_ATOMIC64
 #if defined(__x86_64__) && !defined(__SANITIZE_UNDEFINED__)
   atomic_store_explicit((_Atomic(u64) *)p, x, memory_order_relaxed);
@@ -197,17 +205,17 @@ void Store64(u8 p[8], u64 x) {
   }
 #endif
 #else
-  LockBus(p);
   Write64(p, x);
-  UnlockBus(p);
 #endif
 }
 
-void Store64Unlocked(u8 p[8], u64 x) {
-#if BUS_ATOMIC64
-  Store64(p, x);
+void Store64(u8 p[8], u64 x) {
+#if CAN_64BIT
+  Store64Unlocked(p, x);
 #else
-  Write64(p, x);
+  LockBus(p);
+  Store64Unlocked(p, x);
+  UnlockBus(p);
 #endif
 }
 
