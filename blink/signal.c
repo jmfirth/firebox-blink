@@ -89,12 +89,12 @@ void DeliverSignalInfo(struct Machine *m, int sig, int code, int pid, int uid,
   struct OsAction *hand = &m->system->hands[sig - 1];
   m->system->abi->deliver(m, sig, code, pid, uid, status);
   // firebox#NA6: SA_RESETHAND makes the handler one-shot. Linux resets the
-  // action to SIG_DFL as it delivers, so a second signal takes the default
-  // action. Blink accepted the flag and kept the handler. Every caller holds
+  // handler to SIG_DFL as it delivers (the flags, SA_RESETHAND included,
+  // read back unchanged), so a second signal takes the default action.
+  // Blink accepted the flag and kept the handler. Every caller holds
   // sig_lock, which SyncHostSignal needs.
   if (hand->flags & SA_RESETHAND_LINUX) {
     hand->handler = SIG_DFL_LINUX;
-    hand->flags &= ~SA_RESETHAND_LINUX;
     SyncHostSignal(m->system, sig);
   }
 }
