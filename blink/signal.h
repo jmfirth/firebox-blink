@@ -6,6 +6,7 @@ bool IsSignalSerious(int);
 bool IsSignalQueueable(int);
 void SigRestore(struct Machine *);
 bool IsSignalIgnoredByDefault(int);
+bool IsDiscardedByInit(struct System *, int);
 void OnSignal(int, siginfo_t *, void *);
 void EnqueueSignal(struct Machine *, int);
 void EnqueueProcessSignal(struct Machine *, int);

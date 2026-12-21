@@ -192,6 +192,17 @@ static void OnFatalSystemSignal(int sig, siginfo_t *si, void *ptr) {
 #elif defined(__powerpc__) && CAN_64BIT
   sig = FixPpcSignal(m, sig, si);
 #endif
+  // firebox#NA6: a fault has a positive si_code; SI_USER, SI_TKILL and
+  // SI_QUEUE are not positive. A SIGSEGV (or SIGILL, SIGBUS, SIGTRAP) that a
+  // process sent, this one included (SysKill sends these through the host),
+  // is an ordinary signal for the guest's disposition, as on Linux. Taken for
+  // a fault, it unwound a machine that was not halting: under the arm64 core
+  // `m->canhalt` is false and the assertion ended `kill -SEGV $$` as SIGABRT
+  // (134 where Linux reports 139), and under x86-64 it ran the fault path.
+  if (!si || si->si_code <= 0) {
+    OnSignal(sig, si, ptr);
+    return;
+  }
   SIG_LOGF("OnFatalSystemSignal(%s, %p)", DescribeSignal(UnXlatSignal(sig)),
            si->si_addr);
 #ifndef DISABLE_JIT

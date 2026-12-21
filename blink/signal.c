@@ -44,6 +44,23 @@ bool IsSignalIgnoredByDefault(int sig) {
          sig == SIGWINCH_LINUX;
 }
 
+// firebox#NA6: the init of a pid namespace is SIGNAL_UNKILLABLE. Linux's
+// get_signal discards a signal whose action is the default for it, unless
+// the signal is SIGKILL or SIGSTOP (which only an ancestor namespace can get
+// to it). A guest at pid 1 is that init: Firebox runs the program as pid 1
+// unless --init is given, as Docker does. The host applies the rule to a
+// signal whose host disposition is SIG_DFL, but Blink catches many signals
+// itself (INT, TERM, HUP and QUIT always, a self-directed kill always) and
+// takes the default action for them. That action re-raised the signal with
+// the host's default, the host discarded it for pid 1, and Abort() then
+// ended the run as a SIGSEGV death: `kill -TERM $$` in an arm64 or x86-64
+// guest exited 139 where Linux carries on. A forced synchronous fault is not
+// this path (the fault handlers call TerminateSignal directly), as Linux's
+// force_sig_fault clears SIGNAL_UNKILLABLE.
+bool IsDiscardedByInit(struct System *s, int sig) {
+  return s->pid == 1 && sig != SIGKILL_LINUX && sig != SIGSTOP_LINUX;
+}
+
 bool IsSignalSerious(int sig) {
   return sig == SIGFPE_LINUX ||   //
          sig == SIGILL_LINUX ||   //
@@ -93,7 +110,7 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
     }
     m->signals &= ~((u64)1 << (sig - 1));
     if (handler == SIG_DFL_LINUX) {
-      if (IsSignalIgnoredByDefault(sig)) {
+      if (IsSignalIgnoredByDefault(sig) || IsDiscardedByInit(m->system, sig)) {
         SYS_LOGF("ignoring %s", DescribeSignal(sig));
         DropSignalSender(sig);
         return 0;

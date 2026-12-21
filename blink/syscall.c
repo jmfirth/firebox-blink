@@ -2451,7 +2451,10 @@ static i64 HandleSigpipe(struct Machine *m, i64 rc, int flags) {
       case SIG_IGN_LINUX:
         break;
       case SIG_DFL_LINUX:
-        TerminateSignal(m, SIGPIPE_LINUX, 0);
+        // init discards it and the write just fails (firebox#NA6)
+        if (!IsDiscardedByInit(m->system, SIGPIPE_LINUX)) {
+          TerminateSignal(m, SIGPIPE_LINUX, 0);
+        }
         errno = EPIPE;
         break;
       default:
@@ -6059,7 +6062,8 @@ static int SendSignalToThread(struct Machine *m, int tid, int sig, int code) {
       LOCK(&m->system->sig_lock);
       switch (m->system->hands[sig - 1].handler) {
         case SIG_DFL_LINUX:
-          if (!IsSignalIgnoredByDefault(sig)) {
+          if (!IsSignalIgnoredByDefault(sig) &&
+              !IsDiscardedByInit(m->system, sig)) {  // firebox#NA6
             UNLOCK(&m->system->sig_lock);
             TerminateSignal(m, sig, 0);
             return 0;
