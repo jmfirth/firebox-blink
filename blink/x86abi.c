@@ -45,6 +45,7 @@ void OpSyscall(P) {
       {Get64(m->di), Get64(m->si), Get64(m->dx), Get64(m->r10), Get64(m->r8),
        Get64(m->r9)},
   };
+  m->sysnum = call.number;
   OsSyscall(m, &call, m->system->abi);
 }
 
@@ -297,6 +298,13 @@ static void X86Deliver(struct Machine* m, int sig, int code, int pid, int uid,
                        int status) {
   u64 sp;
   struct SignalFrame sf;
+  // A call that will run again is shown to its handler as Linux shows it:
+  // about to run, at the SYSCALL with its number in rax. musl's cancel
+  // handler asks that of rip (firebox#TC6). It saw the address after the
+  // SYSCALL, took the call for finished, and the thread went back to sleep.
+  bool again = m->restartable &&
+               (m->system->hands[sig - 1].flags & SA_RESTART_LINUX);
+  m->restartable = false;
   if (IsMakingPath(g_machine)) AbandonPath(g_machine);
   memset(&sf, 0, sizeof(sf));
   // capture the current state of the machine
@@ -339,6 +347,10 @@ static void X86Deliver(struct Machine* m, int sig, int code, int pid, int uid,
   memcpy(sf.uc.rcx, m->cx, 8);
   memcpy(sf.uc.rsp, m->sp, 8);
   Write64(sf.uc.rip, m->ip);
+  if (again) {
+    Write64(sf.uc.rax, m->sysnum);
+    Write64(sf.uc.rip, m->ip - kSyscallLength);
+  }
   /* firebox#KPA (found by its signal-frame differential): the frame holds
    * the architectural EFLAGS, as PUSHF builds them, not blink's internal
    * word, whose PF bit is stale (parity lives lazily in bits 24..31). */

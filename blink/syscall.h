@@ -29,6 +29,8 @@
 #define SETFL_FLAGS \
   (O_APPEND | O_NDELAY | O_ASYNC_SETFL | O_DIRECT_SETFL | O_NOATIME_SETFL)
 
+#define kSyscallLength 2  // x86: SYSCALL, SYSENTER and INT n
+
 #define INTERRUPTIBLE(restartable, x)       \
   do {                                      \
     int rc_;                                \

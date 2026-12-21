@@ -522,6 +522,7 @@ struct Machine {                         //
   bool metal;                            //
   bool interrupted;                      //
   i64 partial;                           // work a call has done so far
+  u64 sysnum;                            // the x86 call in progress (orig_rax)
   bool issigsuspend;                     //
   bool sigclaimed;                       // a handler waits for this call's exit
   bool claiming;                         // ConsumeSignal: find, leave pending

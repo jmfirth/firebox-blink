@@ -299,6 +299,7 @@ static bool ClaimInterrupt(struct Machine *m, bool restartable) {
 }
 
 bool CheckInterrupt(struct Machine *m, bool restartable) {
+  i64 ip = m->ip;
   bool res, restart;
   int sig, delivered;
   // firebox#MQ8: another thread is running exit_group (or execve, or a fatal
@@ -328,16 +329,32 @@ HandleSomeMoreInterrupts:
   // leaves the register alone, so a handler that writes a result into its
   // saved context has the last word through sigreturn, as on Linux.
   m->system->abi->result(m, m->partial > 0 ? m->partial : -EINTR_LINUX);
+  m->restartable = restartable && m->partial <= 0;
   sig = ConsumeSignal(m, &delivered, &restart);
+  m->restartable = false;
   if (sig) {
     TerminateSignal(m, sig, 0);
   }
   if (delivered) {
-    i64 partial = m->partial;  // the handler's own system calls reset it
+    // the handler's own system calls reset these
+    i64 partial = m->partial;
+    u64 sysnum = m->sysnum;
     bool ran = DeliverSignalRecursively(m, delivered);
     m->partial = partial;
+    m->sysnum = sysnum;
     if (ran) {
       if (restart && restartable) {
+        if (partial <= 0) {
+          // The frame resumed at the SYSCALL, to run it again. If the handler
+          // left that alone the call just goes on; if it chose another place,
+          // the call is over and the guest continues there (firebox#TC6).
+          if (m->ip != ip - kSyscallLength) {
+            errno = EINTR;
+            m->interrupted = true;
+            return true;
+          }
+          m->ip = ip;
+        }
         // try to consume some more signals while we're here
         goto HandleSomeMoreInterrupts;
       } else {
