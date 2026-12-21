@@ -760,6 +760,25 @@ static bool IsLockable(u64 rde) {
   }
 }
 
+/* firebox#H7S: the one-byte opcodes Intel SDM vol. 2D Table A-1 marks i64,
+   invalid in 64-bit mode: PUSH/POP ES CS SS DS, DAA DAS AAA AAS, PUSHA POPA,
+   BOUND (62 is EVEX there, which Blink does not decode), the 82 alias of the
+   80 group, CALLF and JMPF ptr16:32, INTO, AAM AAD, SALC. Each raises #UD.
+   Some handlers checked the mode and some did not (DAA, AAM and LOCK 82 ran),
+   so it is decided once here. 32-bit and real mode keep them. */
+static bool IsInvalidIn64BitMode(u32 mopcode) {
+  switch (mopcode) {
+    case 0x006: case 0x007: case 0x00E: case 0x016: case 0x017:
+    case 0x01E: case 0x01F: case 0x027: case 0x02F: case 0x037:
+    case 0x03F: case 0x060: case 0x061: case 0x062: case 0x082:
+    case 0x09A: case 0x0CE: case 0x0D4: case 0x0D5: case 0x0D6:
+    case 0x0EA:
+      return true;
+    default:
+      return false;
+  }
+}
+
 static int xed_decode_instruction_length(struct XedDecodedInst *x) {
   int e;
   int has_sib = 0;
@@ -786,6 +805,10 @@ static int xed_decode_instruction_length(struct XedDecodedInst *x) {
         return XED_ERROR_GENERAL_ERROR;
       }
       break;
+  }
+  if (!vexvalid && Mode(x->op.rde) == XED_MODE_LONG &&
+      IsInvalidIn64BitMode(Mopcode(x->op.rde))) {
+    return XED_ERROR_GENERAL_ERROR;  // i64: #UD in 64-bit mode
   }
   if ((e = xed_modrm_scanner(x, &disp_width, &has_sib))) return e;
   if ((x->op.rde & 020000000000) && (vexvalid || !IsLockable(x->op.rde))) {
