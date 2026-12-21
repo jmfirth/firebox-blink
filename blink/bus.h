@@ -73,6 +73,19 @@ void InitBus(void);
 void LockBus(const u8 *);
 void UnlockBus(const u8 *);
 
+/* firebox#H7S: whether the host has a native 64-bit atomic. wasm32 does
+   (i64.atomic.*) although its pointers are 32 bits, so CAN_64BIT is the
+   wrong question for a locked 64-bit op: answering it with the bus stripe
+   made every 64-bit LOCK RMW and XCHG a plain load and store that only this
+   process's stripe guarded, and two processes on one MAP_SHARED word lost
+   updates and admitted two owners to a lock. A host atomic on the host
+   pointer is atomic for every process that maps the page. */
+#if CAN_64BIT || defined(__wasm_atomics__)
+#define BUS_ATOMIC64 1
+#else
+#define BUS_ATOMIC64 0
+#endif
+
 /* firebox#GHC: x86 makes every LOCK-prefixed RMW and memory XCHG atomic
    against every other one. One discipline does that here: every guest
    locked op holds the bus stripe for its address. Aligned ops of up to 8
@@ -128,7 +141,7 @@ void StorePte32_(u8 *, u64);
 // page-aligned and every slot is at an eight-byte offset. An acquire
 // load can observe a concurrent update, so it must not be marked pure.
 static inline u64 LoadPte(const u8 *pte) {
-#if CAN_64BIT || defined(__wasm_atomics__)
+#if BUS_ATOMIC64
   return Little64(
       atomic_load_explicit((_Atomic(u64) *)pte, memory_order_acquire));
 #else
@@ -137,7 +150,7 @@ static inline u64 LoadPte(const u8 *pte) {
 }
 
 static inline void StorePte(u8 *pte, u64 val) {
-#if CAN_64BIT || defined(__wasm_atomics__)
+#if BUS_ATOMIC64
   atomic_store_explicit((_Atomic(u64) *)pte, Little64(val),
                         memory_order_release);
 #else
@@ -146,7 +159,7 @@ static inline void StorePte(u8 *pte, u64 val) {
 }
 
 static inline bool CasPte(u8 *pte, u64 oldval, u64 newval) {
-#if CAN_64BIT || defined(__wasm_atomics__)
+#if BUS_ATOMIC64
   oldval = Little64(oldval);
   return atomic_compare_exchange_strong_explicit(
       (_Atomic(u64) *)pte, &oldval, Little64(newval),  //
