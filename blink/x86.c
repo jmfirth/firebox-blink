@@ -721,6 +721,45 @@ static int xed_imm_scanner(struct XedDecodedInst *x, int imm_width) {
   }
 }
 
+/* firebox#H7S, firebox#7VC: LOCK is legal only on these instructions, and
+   only with a memory destination: ADD ADC AND BTC BTR BTS CMPXCHG
+   CMPXCHG8B/16B DEC INC NEG NOT OR SBB SUB XOR XADD XCHG. Every other form
+   raises #UD (Intel SDM vol. 2, "LOCK"). Deciding it here, from the decoded
+   opcode and ModRM, means no handler ever runs a locked form the hardware
+   rejects: LOCK RCL rotated the operand, and LOCK BT returned with the bus
+   stripe still held. */
+static bool IsLockable(u64 rde) {
+  if (IsModrmRegister(rde)) return false;
+  switch (Mopcode(rde)) {
+    case 0x000: case 0x001:  // add
+    case 0x008: case 0x009:  // or
+    case 0x010: case 0x011:  // adc
+    case 0x018: case 0x019:  // sbb
+    case 0x020: case 0x021:  // and
+    case 0x028: case 0x029:  // sub
+    case 0x030: case 0x031:  // xor
+    case 0x086: case 0x087:  // xchg
+    case 0x1AB:              // bts
+    case 0x1B3:              // btr
+    case 0x1BB:              // btc
+    case 0x1B0: case 0x1B1:  // cmpxchg
+    case 0x1C0: case 0x1C1:  // xadd
+      return true;
+    case 0x080: case 0x081: case 0x082: case 0x083:  // group 1, not cmp
+      return ModrmReg(rde) != 7;
+    case 0x0F6: case 0x0F7:  // group 3: not, neg
+      return ModrmReg(rde) == 2 || ModrmReg(rde) == 3;
+    case 0x0FE: case 0x0FF:  // group 4/5: inc, dec
+      return ModrmReg(rde) <= 1;
+    case 0x1BA:              // group 8: bts, btr, btc
+      return ModrmReg(rde) >= 5;
+    case 0x1C7:              // group 9: cmpxchg8b/16b
+      return ModrmReg(rde) == 1;
+    default:
+      return false;
+  }
+}
+
 static int xed_decode_instruction_length(struct XedDecodedInst *x) {
   int e;
   int has_sib = 0;
@@ -749,6 +788,9 @@ static int xed_decode_instruction_length(struct XedDecodedInst *x) {
       break;
   }
   if ((e = xed_modrm_scanner(x, &disp_width, &has_sib))) return e;
+  if ((x->op.rde & 020000000000) && (vexvalid || !IsLockable(x->op.rde))) {
+    return XED_ERROR_GENERAL_ERROR;  // LOCK on a form that raises #UD
+  }
   if (has_sib && (e = xed_sib_scanner(x, &disp_width))) return e;
   if ((e = xed_disp_scanner(x, disp_width))) return e;
   return xed_imm_scanner(x, imm_width);
