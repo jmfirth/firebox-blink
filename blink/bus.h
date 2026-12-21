@@ -123,6 +123,7 @@ u64 ReadMemorySigned(u64, u8[8]);
 u64 ReadMemoryUnlocked(u64, u8[8]);
 u64 ReadRegister(u64, u8[8]);
 void WriteMemory(u64, u8[8], u64);
+void WriteMemoryUnlocked(u64, u8[8], u64);
 void WriteRegister(u64, u8[8], u64);
 void WriteRegisterOrMemory(u64, u8[8], u64);
 

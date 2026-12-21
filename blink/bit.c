@@ -92,6 +92,7 @@ void OpBit(P) {
   w = W[Osz(rde)][Rexw(rde)];
   if (Opcode(rde) == 0xBA) {
     op = ModrmReg(rde);
+    if (op < 4) OpUdImpl(m);  // 0F BA /0../3, before touching the operand
     bit = uimm0 & ((8 << w) - 1);
     bitdisp = 0;
   } else {
@@ -119,28 +120,27 @@ void OpBit(P) {
     m->flags = SetFlag(m->flags, FLAGS_CF, !!(y & LockedBitOp(p, w, op, y)));
     return;
   }
-  if (Lock(rde)) LockBus(p);
+  /* firebox#H7S, firebox#7VC: the decoder admits LOCK here only for BTS,
+     BTR and BTC on memory (IsLockable), so a locked op is a misaligned one
+     and holds the stripe from its read to its write. Inside it the plain
+     accessors must not take the stripe again: on wasm32 Store64 does, and
+     a misaligned lock btsq waited on itself forever. */
   if (Lock(rde)) {
+    LockBus(p);
     x = ReadMemoryUnlocked(rde, p);
   } else {
     x = ReadMemory(rde, p);
   }
   m->flags = SetFlag(m->flags, FLAGS_CF, !!(y & x));
-  switch (op) {
-    case 4:
-      return;
-    case 5:
-      z = Bts(x, y);
-      break;
-    case 6:
-      z = Btr(x, y);
-      break;
-    case 7:
-      z = Btc(x, y);
-      break;
-    default:
-      OpUdImpl(m);
+  if (op == 4) {
+    if (Lock(rde)) UnlockBus(p);
+    return;
   }
-  WriteRegisterOrMemory(rde, p, z);
-  if (Lock(rde)) UnlockBus(p);
+  z = BitOp(op, x, y);
+  if (Lock(rde)) {
+    WriteMemoryUnlocked(rde, p, z);
+    UnlockBus(p);
+  } else {
+    WriteRegisterOrMemory(rde, p, z);
+  }
 }

@@ -289,6 +289,16 @@ void WriteMemory(u64 rde, u8 p[8], u64 x) {
   }
 }
 
+void WriteMemoryUnlocked(u64 rde, u8 p[8], u64 x) {
+  if (Rexw(rde)) {
+    Store64Unlocked(p, x);
+  } else if (!Osz(rde)) {
+    Store32(p, x);
+  } else {
+    Store16(p, x);
+  }
+}
+
 void WriteRegisterOrMemory(u64 rde, u8 p[8], u64 x) {
   if (IsModrmRegister(rde)) {
     WriteRegister(rde, p, x);
