@@ -537,8 +537,13 @@ static struct FbxTcBlock *CompileBlock(struct Machine *m, u64 start_pc) {
      * SIGILL at the block's first pc with none of those effects (LOCK RCL
      * after a function prologue reported pc = the push). End the block
      * before it instead; the next dispatch decodes it as a first op. */
-    if (n && LoadInstruction2(m, pc)) break;
-    if (!n) LoadInstruction(m, pc);
+    if (LoadInstruction2(m, pc)) {
+      if (n) break;
+      /* The first op faults here: LoadInstruction raises it and does not
+         return, so the staging array is freed first. */
+      free(staging);
+      LoadInstruction(m, pc);
+    }
     rde = m->xedd->op.rde;
     disp = m->xedd->op.disp;
     uimm0 = m->xedd->op.uimm0;
@@ -597,7 +602,8 @@ static struct FbxTcBlock *CompileBlock(struct Machine *m, u64 start_pc) {
     b->entries = staging;
   }
   b->start_pc = start_pc;
-  b->end_pc = staging[n - 1].ip + staging[n - 1].oplen;
+  /* b->entries, not staging: the realloc above may have moved it. */
+  b->end_pc = b->entries[n - 1].ip + b->entries[n - 1].oplen;
   /* firebox#P0V (#FSR): keep the bytes it was decoded from. */
   b->codelen = (u32)(b->end_pc - start_pc);
   if (!(b->code = (u8 *)malloc(b->codelen ? b->codelen : 1)) ||
