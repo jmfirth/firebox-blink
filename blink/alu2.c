@@ -75,7 +75,9 @@ void OpAlub(P) {
     x = atomic_load_explicit((_Atomic(u8) *)p, memory_order_acquire);
     y = atomic_load_explicit((_Atomic(u8) *)q, memory_order_relaxed);
     y = Little8(y);
+    u32 fl = m->flags; /* firebox#H7S: ADC/SBB read CF; retry from the input flags */
     do {
+      m->flags = fl;
       z = Little8(f(m, Little8(x), y));
     } while (!BUS_ATOMIC((_Atomic(u8) *)p, atomic_compare_exchange_weak_explicit(
         (_Atomic(u8) *)p, &x, z, memory_order_release, memory_order_relaxed)));
@@ -102,7 +104,9 @@ void OpAluw(P) {
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
       y = atomic_load_explicit((_Atomic(u64) *)q, memory_order_relaxed);
       y = Little64(y);
+      u32 fl = m->flags; /* firebox#H7S: ADC/SBB read CF; retry from the input flags */
       do {
+        m->flags = fl;
         z = Little64(f(m, Little64(x), y));
       } while (!BUS_ATOMIC((_Atomic(u64) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x, z,
                                                       memory_order_release,
@@ -136,7 +140,9 @@ void OpAluw(P) {
       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
       y = atomic_load_explicit((_Atomic(u32) *)q, memory_order_relaxed);
       y = Little32(y);
+      u32 fl = m->flags; /* firebox#H7S: ADC/SBB read CF; retry from the input flags */
       do {
+        m->flags = fl;
         z = Little32(f(m, Little32(x), y));
       } while (!BUS_ATOMIC((_Atomic(u32) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x, z,
                                                       memory_order_release,
@@ -156,7 +162,9 @@ void OpAluw(P) {
       x = atomic_load_explicit((_Atomic(u16) *)p, memory_order_acquire);
       y = atomic_load_explicit((_Atomic(u16) *)q, memory_order_relaxed);
       y = Little16(y);
+      u32 fl = m->flags; /* firebox#H7S: ADC/SBB read CF; retry from the input flags */
       do {
+        m->flags = fl;
         z = Little16(f(m, Little16(x), y));
       } while (!BUS_ATOMIC((_Atomic(u16) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x, z,
                                                       memory_order_release,

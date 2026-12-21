@@ -35,7 +35,9 @@ static void AluEb(P, aluop_f op) {
   u8 x, z, *p = GetModrmRegisterBytePointerWrite1(A);
   if (Lock(rde)) {
     x = atomic_load_explicit((_Atomic(u8) *)p, memory_order_acquire);
+    u32 fl = m->flags; /* firebox#H7S: INC/DEC keep CF; retry from the input flags */
     do {
+      m->flags = fl;
       z = Little8(op(m, Little8(x), 0));
     } while (!BUS_ATOMIC((_Atomic(u8) *)p, atomic_compare_exchange_weak_explicit(
         (_Atomic(u8) *)p, &x, z, memory_order_release, memory_order_relaxed)));
@@ -75,7 +77,9 @@ static void AluEvqp(P, const aluop_f ops[4]) {
     if (Lock(rde) && !((uintptr_t)p & 7)) {
       u64 x, z;
       x = atomic_load_explicit((_Atomic(u64) *)p, memory_order_acquire);
+      u32 fl = m->flags; /* firebox#H7S: INC/DEC keep CF; retry from the input flags */
       do {
+        m->flags = fl;
         z = Little64(f(m, Little64(x), 0));
       } while (!BUS_ATOMIC((_Atomic(u64) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u64) *)p, &x, z,
                                                       memory_order_release,
@@ -95,7 +99,9 @@ static void AluEvqp(P, const aluop_f ops[4]) {
     p = GetModrmRegisterWordPointerWrite4(A);
     if (Lock(rde) && !((uintptr_t)p & 3)) {
       x = atomic_load_explicit((_Atomic(u32) *)p, memory_order_acquire);
+      u32 fl = m->flags; /* firebox#H7S: INC/DEC keep CF; retry from the input flags */
       do {
+        m->flags = fl;
         z = Little32(f(m, Little32(x), 0));
       } while (!BUS_ATOMIC((_Atomic(u32) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u32) *)p, &x, z,
                                                       memory_order_release,
@@ -113,7 +119,9 @@ static void AluEvqp(P, const aluop_f ops[4]) {
     if (Lock(rde) && !((uintptr_t)p & 1)) {
       u16 x, z;
       x = atomic_load_explicit((_Atomic(u16) *)p, memory_order_acquire);
+      u32 fl = m->flags; /* firebox#H7S: INC/DEC keep CF; retry from the input flags */
       do {
+        m->flags = fl;
         z = Little16(f(m, Little16(x), 0));
       } while (!BUS_ATOMIC((_Atomic(u16) *)p, atomic_compare_exchange_weak_explicit((_Atomic(u16) *)p, &x, z,
                                                       memory_order_release,
