@@ -3035,20 +3035,19 @@ static int SysFdatasync(struct Machine *, i32);
 
 // Decides whether preadv2() or pwritev2() may honor these flags, with the
 // errors Linux gives. A flag that can't be honored is refused, never ignored.
+// A check of O_NONBLOCK or O_APPEND here would prove nothing: another thread
+// or process can change either before the read or write that follows.
 //
 // - RWF_HIPRI is a polling hint and RWF_[D]SYNC only matters to writes, so
 //   Linux accepts them everywhere, and here SyncWrite() does the syncing.
-// - RWF_NOWAIT promises not to block. Linux refuses it for terminals, FIFOs
-//   and many filesystems with EOPNOTSUPP, which callers take as a cue to poll
-//   and read. The host can promise it for a socket, by MSG_DONTWAIT, and for a
-//   pipe that is non-blocking already. A blocking pipe is refused, though Linux
-//   serves it: a read after a poll waits if another reader takes the data first.
-// - RWF_APPEND on a file which isn't O_APPEND needs seek and write as one
-//   step, and RWF_NOAPPEND on one that is needs the reverse. The host has
-//   neither.
+// - RWF_NOWAIT promises not to block. The host can promise that for a socket,
+//   by MSG_DONTWAIT, and for nothing else. Linux too refuses it for terminals,
+//   FIFOs and many filesystems, with EOPNOTSUPP, which callers take as a cue to
+//   poll and read.
+// - RWF_APPEND and RWF_NOAPPEND choose where one write to a file goes. The
+//   host only knows O_APPEND. They mean nothing to a read or a stream.
 static int CheckRwFlags(struct Machine *m, i32 fildes, bool issocket,
                         i64 offset, u32 flags, bool writing) {
-  int oflags;
   struct stat st;
   if (!flags) return 0;
   if (offset != -1 && VfsSeek(fildes, 0, SEEK_CUR) == -1) return -1;
@@ -3060,19 +3059,9 @@ static int CheckRwFlags(struct Machine *m, i32 fildes, bool issocket,
   if ((flags & RWF_APPEND_LINUX) && (flags & RWF_NOAPPEND_LINUX)) {
     return einval();
   }
-  if (!(flags & (RWF_NOWAIT_LINUX | RWF_APPEND_LINUX | RWF_NOAPPEND_LINUX))) {
-    return 0;
-  }
-  if ((oflags = VfsFcntl(fildes, F_GETFL, 0)) == -1) return -1;
-  // the host has no answer for an eventfd, which is neither file nor pipe
-  if (VfsFstat(fildes, &st) == -1) st.st_mode = 0;
-  if ((flags & RWF_NOWAIT_LINUX) && !issocket &&
-      !(S_ISFIFO(st.st_mode) && (oflags & O_NONBLOCK))) {
-    return eopnotsupp();
-  }
-  if (writing && S_ISREG(st.st_mode) &&
-      (((flags & RWF_APPEND_LINUX) && !(oflags & O_APPEND)) ||
-       ((flags & RWF_NOAPPEND_LINUX) && (oflags & O_APPEND)))) {
+  if ((flags & RWF_NOWAIT_LINUX) && !issocket) return eopnotsupp();
+  if (writing && (flags & (RWF_APPEND_LINUX | RWF_NOAPPEND_LINUX)) &&
+      !VfsFstat(fildes, &st) && S_ISREG(st.st_mode)) {
     return eopnotsupp();
   }
   return 0;
@@ -3127,10 +3116,10 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
 #ifdef BLINK_A64
-  if (proc) {
-    if (flags & ~RWF_HIPRI_LINUX) return eopnotsupp();
+  if (proc && !(flags & ~RWF_HIPRI_LINUX)) {
     return ReadGuestProc(m, fildes, proc, iovaddr, iovlen, offset, true);
   }
+  if (proc) flags = -1;  // it refuses all other flags, once the vector is read
 #endif
   if (iovlen) {
     InitIovs(&iv);
