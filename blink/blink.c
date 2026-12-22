@@ -23,6 +23,10 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <unistd.h>
+#ifdef __wasm__
+#include <wasi/api.h>
+#include <wasi/libc.h>
+#endif
 
 #include "blink/assert.h"
 #include "blink/builtin.h"
@@ -221,6 +225,22 @@ static void ProgramLimit(struct System *s, int hresource, int gresource) {
   }
 }
 
+// Gives the program the descriptors it was started with. Any number can be
+// among them (`exec 63<file`). What Blink opened for itself by now is
+// close-on-exec, which nothing inherited can be.
+static void AdoptFds(struct Fds *fds) {
+  int i, flags, lim = 1024;
+  struct rlimit rl;
+  if (!getrlimit(RLIMIT_NOFILE, &rl)) lim = MIN(rl.rlim_cur, 4096);
+  for (i = 0; i < lim; ++i) {
+    if (i > 2 && ((flags = VfsFcntl(i, F_GETFD, 0)) == -1 ||
+                  (flags & FD_CLOEXEC))) {
+      continue;
+    }
+    AddStdFd(fds, i);
+  }
+}
+
 static int Exec(char *execfn, char *prog, char **argv, char **envp) {
   int i;
   sigset_t oldmask;
@@ -235,9 +255,7 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
     // this is the first time a program is being loaded
     LoadProgram(m, execfn, prog, argv, envp, NULL);
     SetupCod(m);
-    for (i = 0; i < 10; ++i) {
-      AddStdFd(&m->system->fds, i);
-    }
+    AdoptFds(&m->system->fds);
     ProgramLimit(m->system, RLIMIT_NOFILE, RLIMIT_NOFILE_LINUX);
   } else {
 #ifdef HAVE_JIT
@@ -393,7 +411,42 @@ void exit(int status) {
 }
 #endif
 
+#ifdef __wasm__
+#ifdef __wasm64__
+#define WASIX_MODULE "wasix_64v1"
+#else
+#define WASIX_MODULE "wasix_32v1"
+#endif
+__wasi_errno_t HidePreopens(__wasi_fd_t *)
+    __attribute__((__import_module__(WASIX_MODULE), __import_name__("preopen_hide")));
+
+// firebox#EHP: WASI starts a program with the runtime's directories open at 3
+// and up, and libc resolves every path through them. The guest saw them, and
+// one that closed everything above 2, as daemons do, couldn't open a file any
+// more. The runtime can move them above every number a program can have, as it
+// does for programs of the linux family, whose libc asks for it (firebox#X60).
+// Blink's libc doesn't, so ask here and tell it the new places. It looks at
+// the latest entry first. A runtime that refuses leaves them where they are.
+static void MovePreopens(void) {
+  char *name;
+  __wasi_fd_t fd;
+  __wasi_prestat_t st;
+  if (HidePreopens(&fd)) return;
+  for (; !__wasi_fd_prestat_get(fd, &st); ++fd) {
+    if (!(name = (char *)calloc(1, st.u.dir.pr_name_len + 1)) ||
+        __wasi_fd_prestat_dir_name(fd, (uint8_t *)name, st.u.dir.pr_name_len) ||
+        __wasilibc_register_preopened_fd(fd, name)) {
+      _Exit(71);  // EX_OSERR, as libc does when it can't set these up
+    }
+    free(name);
+  }
+}
+#endif
+
 int main(int argc, char *argv[]) {
+#ifdef __wasm__
+  MovePreopens();
+#endif
   SetupWeb();
   GetStartDir();
 #ifndef NDEBUG
