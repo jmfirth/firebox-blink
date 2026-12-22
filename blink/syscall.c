@@ -1860,9 +1860,10 @@ static void AddDup(struct Machine *m, int fildes, int newfildes, bool cloexec) {
 // Makes room for a dup2() or dup3() onto a number that Blink itself uses.
 static bool ClaimFd(struct Machine *m, int fildes, int newfildes) {
   if (!IsGuestFd(m, fildes)) return false;
-  if (!IsGuestFd(m, newfildes)) {
-    MoveErrorFd(newfildes);
-    MoveLogFd(newfildes);
+  if (!IsGuestFd(m, newfildes) &&
+      !(MoveErrorFd(newfildes) && MoveLogFd(newfildes))) {
+    emfile();
+    return false;
   }
   return true;
 }
@@ -1912,7 +1913,7 @@ static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
   } else if (newfildes >= GetFileDescriptorLimit(m->system)) {
     return ebadf();
   } else if (!ClaimFd(m, fildes, newfildes)) {
-    return ebadf();
+    return -1;
   } else if ((rc = Dup2(m, fildes, newfildes)) != -1) {
     AddDup(m, fildes, newfildes, false);
   }
@@ -1925,7 +1926,7 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
   if (fildes == newfildes) return einval();
   if (flags & ~O_CLOEXEC_LINUX) return einval();
   if (newfildes >= GetFileDescriptorLimit(m->system)) return ebadf();
-  if (!ClaimFd(m, fildes, newfildes)) return ebadf();
+  if (!ClaimFd(m, fildes, newfildes)) return -1;
 #ifdef HAVE_DUP3
   if ((rc = Dup3(m, fildes, newfildes, XlatOpenFlags(flags))) != -1) {
 #else

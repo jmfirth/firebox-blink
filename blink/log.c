@@ -120,7 +120,7 @@ static void OpenLog(void) {
       return;
     }
   }
-  unassert((g_log.fd = fcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd)) != -1);
+  g_log.fd = DupOwnFd(fd);
   unassert(!close(fd));
 }
 
@@ -128,11 +128,13 @@ bool IsLogFd(int fd) {
   return fd > 2 && fd == g_log.fd;
 }
 
-// Gives up descriptor `fd` if it's ours. The new one is close-on-exec too.
-void MoveLogFd(int fd) {
-  if (IsLogFd(fd)) {
-    unassert((g_log.fd = fcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd)) != -1);
-  }
+// Gives up descriptor `fd` if it's ours; false if there's no other number.
+bool MoveLogFd(int fd) {
+  int rc;
+  if (!IsLogFd(fd)) return true;
+  if ((rc = DupOwnFd(fd)) == -1) return false;
+  g_log.fd = rc;
+  return true;
 }
 
 static void Log(const char *file, int line, const char *fmt, va_list va,

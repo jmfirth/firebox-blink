@@ -20,10 +20,12 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "blink/assert.h"
 #include "blink/log.h"
+#include "blink/macros.h"
 #include "blink/thread.h"
 #include "blink/tunables.h"
 
@@ -50,15 +52,31 @@ bool IsErrorFd(int fd) {
   return fd > 2 && fd == g_errfd;
 }
 
-// Gives up descriptor `fd` if it's ours. The new one is close-on-exec too.
-void MoveErrorFd(int fd) {
-  if (IsErrorFd(fd)) {
-    unassert((g_errfd = fcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd)) != -1);
+// Duplicates `fd` for Blink itself, close-on-exec, at a number the program
+// won't miss: kMinBlinkFd or higher, or else the highest one that's free.
+int DupOwnFd(int fd) {
+  int i, rc;
+  struct rlimit rl;
+  if ((rc = fcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd)) == -1 &&
+      !getrlimit(RLIMIT_NOFILE, &rl)) {
+    for (i = MIN(rl.rlim_cur, kMinBlinkFd) - 1; i > 2 && rc == -1; --i) {
+      rc = fcntl(fd, F_DUPFD_CLOEXEC, i);
+    }
   }
+  return rc;
+}
+
+// Gives up descriptor `fd` if it's ours; false if there's no other number.
+bool MoveErrorFd(int fd) {
+  int rc;
+  if (!IsErrorFd(fd)) return true;
+  if ((rc = DupOwnFd(fd)) == -1) return false;
+  g_errfd = rc;
+  return true;
 }
 
 void WriteErrorInit(void) {
   if (g_errfd) return;
-  g_errfd = fcntl(2, F_DUPFD_CLOEXEC, kMinBlinkFd);
+  g_errfd = DupOwnFd(2);
   if (g_errfd == -1) exit(200);
 }
