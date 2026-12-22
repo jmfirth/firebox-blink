@@ -119,12 +119,14 @@
 extern char *g_progname;
 
 void LogInit(const char *);
+bool IsLogFd(int);
 void MoveLogFd(int);
 void LogSys(const char *, int, const char *, ...) printf_attr(3);
 void LogErr(const char *, int, const char *, ...) printf_attr(3);
 void LogInfo(const char *, int, const char *, ...) printf_attr(3);
 int WriteError(int, const char *, int);
 void WriteErrorInit(void);
+bool IsErrorFd(int);
 void MoveErrorFd(int);
 int WriteErrorString(const char *);
 

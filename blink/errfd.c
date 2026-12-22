@@ -46,9 +46,13 @@ int WriteError(int fd, const char *buf, int len) {
   return rc;
 }
 
+bool IsErrorFd(int fd) {
+  return fd > 2 && fd == g_errfd;
+}
+
 // Gives up descriptor `fd` if it's ours. The new one is close-on-exec too.
 void MoveErrorFd(int fd) {
-  if (fd > 2 && fd == g_errfd) {
+  if (IsErrorFd(fd)) {
     unassert((g_errfd = fcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd)) != -1);
   }
 }

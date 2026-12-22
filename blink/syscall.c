@@ -3302,6 +3302,16 @@ static int UnXlatDt(int x) {
 #endif
 }
 
+// Whether `name` in directory `dir` is a descriptor of Blink's own in the list
+// of this process's descriptors. The program doesn't have it and can't close it.
+static bool IsOwnFdEntry(const struct stat *dir, const char *name) {
+  struct stat st;
+  int fildes = atoi(name);
+  return (IsErrorFd(fildes) || IsLogFd(fildes)) &&
+         !VfsStat(AT_FDCWD, "/proc/self/fd", &st, 0) &&
+         st.st_dev == dir->st_dev && st.st_ino == dir->st_ino;
+}
+
 static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
                     struct Fd *fd) {
   i64 i;
@@ -3334,6 +3344,10 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
     len = strlen(ent->d_name);
     if (len + 1 > sizeof(rec.name)) {
       LOGF("ignoring %zu byte d_name: %s", len, ent->d_name);
+      reclen = 0;
+      continue;
+    }
+    if (IsOwnFdEntry(&st, ent->d_name)) {
       reclen = 0;
       continue;
     }

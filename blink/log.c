@@ -124,9 +124,13 @@ static void OpenLog(void) {
   unassert(!close(fd));
 }
 
+bool IsLogFd(int fd) {
+  return fd > 2 && fd == g_log.fd;
+}
+
 // Gives up descriptor `fd` if it's ours. The new one is close-on-exec too.
 void MoveLogFd(int fd) {
-  if (fd > 2 && fd == g_log.fd) {
+  if (IsLogFd(fd)) {
     unassert((g_log.fd = fcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd)) != -1);
   }
 }
