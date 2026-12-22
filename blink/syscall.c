@@ -5849,7 +5849,10 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
               default:
                 break;
             }
+          } else if (fildes < 0) {
+            Write16(gfds[i].revents, 0);  // an entry the caller switched off
           } else {
+            ++rc;
             Write16(gfds[i].revents, POLLNVAL_LINUX);
           }
         }
