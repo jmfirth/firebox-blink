@@ -5806,6 +5806,12 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
       rc = 0;
       OsCopyIn(m, gfds, fdsaddr, gfdssize);
       for (;;) {
+        // also with no descriptors: arm64 has no pause(2), and its libcs
+        // call ppoll(0, 0, 0, 0), which only a signal ends (firebox#TC6)
+        if (CheckInterrupt(m, false)) {
+          rc = eintr();
+          break;
+        }
         for (i = 0; i < nfds; ++i) {
         TryAgain:
           if (CheckInterrupt(m, false)) {
