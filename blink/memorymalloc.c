@@ -329,6 +329,7 @@ void KillOtherThreads(struct System *s) {
   struct Machine *m;
   struct timespec deadline;
   if (atomic_exchange(&s->killer, true)) {
+    BlockHostSignals(0);
     FreeMachine(g_machine);
     pthread_exit(0);
   }

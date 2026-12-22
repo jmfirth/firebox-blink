@@ -379,6 +379,7 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
     SysExitGroup(m, rc);
   } else {
     ClearChildTid(m);
+    BlockHostSignals(0);  // the host is to give them to another thread
     FreeMachine(m);
     pthread_exit(0);
   }
@@ -389,6 +390,7 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
 
 static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
   int pid, newpid = 0;
+  sigset_t oldmask;
   _Atomic(int) *ctid_ptr;
   unassert(!m->path.jb);
 #ifdef BLINK_A64
@@ -424,6 +426,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     LOCK(&g_ptelock);
 #endif
   }
+  // A signal may be sent to the child as soon as it exists. The host keeps it
+  // until the child has cleared what it inherited from its parent.
+  BlockHostSignals(&oldmask);
   pid = fork();
 #ifdef __HAIKU__
   // haiku wipes tls after fork() in child
@@ -486,6 +491,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
       }
     }
   }
+  unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
   return pid;
 }
 
@@ -503,6 +509,7 @@ static void *OnSpawn(void *arg) {
   struct Machine *m = (struct Machine *)arg;
   THR_LOGF("pid=%d tid=%d OnSpawn", m->system->pid, m->tid);
   m->thread = pthread_self();
+  g_machine = m;  // for the host's signal handler, from the next line on
   if (!(rc = sigsetjmp(m->onhalt, 1))) {
     m->canhalt = true;
     unassert(!pthread_sigmask(SIG_SETMASK, &m->spawn_sigmask, 0));
@@ -5918,13 +5925,8 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
 // succeeded. Each frame holds the state below it, the call's result included,
 // so the result must not be written over the handler's argument.
 static void DeliverDueSignals(struct Machine *m) {
-  int sig, delivered;
   m->system->abi->result(m, 0);
-  for (;;) {
-    if ((sig = ConsumeSignal(m, &delivered))) {
-      TerminateSignal(m, sig, 0);
-    }
-    if (!delivered) break;
+  while (SettleSignals(m, false)) {
     m->interrupted = true;
   }
 }

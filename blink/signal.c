@@ -221,10 +221,14 @@ static struct {
 
 static _Atomic(u64) g_sigshared;
 
-static void LockPending(sigset_t *old) {
+void BlockHostSignals(sigset_t *old) {
   sigset_t all;
   sigfillset(&all);
   pthread_sigmask(SIG_SETMASK, &all, old);
+}
+
+static void LockPending(sigset_t *old) {
+  BlockHostSignals(old);
   while (atomic_exchange_explicit(&g_pending.lock, true,
                                   memory_order_acquire)) {
 #ifdef HAVE_SCHED_YIELD

@@ -20,6 +20,7 @@ void SigRestore(struct Machine *);
 bool IsSignalIgnoredByDefault(int);
 bool IsDiscardedByInit(struct System *, int);
 void OnSignal(int, siginfo_t *, void *);
+void BlockHostSignals(sigset_t *);
 int QueueSignal(struct Machine *, int, const struct SigInfo *);
 bool TakeSignal(struct Machine *, int, struct SigInfo *);
 int EnqueueSignal(struct Machine *, int, const struct SigInfo *);
