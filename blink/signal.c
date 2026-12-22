@@ -103,6 +103,19 @@ void SigRestore(struct Machine *m) {
   m->system->abi->restore(m);
 }
 
+// Linux's next_signal: the lowest number first, but those an instruction can
+// raise before all others, even when they were sent. Every handler due at once
+// is entered before the first one runs, so the last one taken runs first.
+static int NextSignal(u64 signals) {
+  const u64 sync = (u64)1 << (SIGILL_LINUX - 1) |   //
+                   (u64)1 << (SIGTRAP_LINUX - 1) |  //
+                   (u64)1 << (SIGBUS_LINUX - 1) |   //
+                   (u64)1 << (SIGFPE_LINUX - 1) |   //
+                   (u64)1 << (SIGSEGV_LINUX - 1) |  //
+                   (u64)1 << (SIGSYS_LINUX - 1);
+  return bsf(signals & sync ? signals & sync : signals) + 1;
+}
+
 static int ConsumeSignalImpl(struct Machine *m, int *delivered) {
   int sig;
   i64 handler;
@@ -110,7 +123,7 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered) {
   if (delivered) *delivered = 0;
   // look for a pending signal that isn't currently masked
   while ((signals = m->signals & ~m->sigmask)) {
-    sig = bsr(signals) + 1;
+    sig = NextSignal(signals);
     handler = m->system->hands[sig - 1].handler;
     if (m->claiming && handler != SIG_DFL_LINUX && handler != SIG_IGN_LINUX) {
       // a blocking call asks whether a handler is due, and leaves it pending
