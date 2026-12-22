@@ -296,27 +296,38 @@ static int X86ValidateHandler(struct Machine* m, const struct OsAction* a) {
   return 0;
 }
 
-static int X86PutInfo(struct Machine* m, i64 addr, int sig, int code, int pid,
-                      int uid, int status) {
-  struct siginfo_linux si;
-  memset(&si, 0, sizeof(si));
-  Write32(si.signo, sig);
-  Write32(si.code, code);
-  Write32(si.pid, pid);
-  Write32(si.uid, uid);
-  Write32(si.status, status);
-  return OsCopyOut(m, addr, &si, sizeof(si));
+static void X86Info(struct siginfo_linux* p, int sig,
+                    const struct SigInfo* si) {
+  memset(p, 0, sizeof(*p));
+  Write32(p->signo, sig);
+  Write32(p->errno_, si->err);
+  Write32(p->code, si->code);
+  Write32(p->pid, si->pid);
+  Write32(p->uid, si->uid);
+  Write64(p->value, si->value);
 }
 
+static int X86PutInfo(struct Machine* m, i64 addr, int sig,
+                      const struct SigInfo* si) {
+  struct siginfo_linux info;
+  X86Info(&info, sig, si);
+  return OsCopyOut(m, addr, &info, sizeof(info));
+}
+
+// Linux's rt_sigframe, in its order. Unwinders know it: libgcc and the C
+// library's own unwind entry for the restorer find the interrupted registers
+// at a fixed distance above the return address, in the ucontext. With the
+// siginfo in between (firebox#JCB) they read the siginfo as registers, so a
+// C++ exception, a backtrace or glibc's pthread_cancel out of a handler
+// crashed or ended the program.
 struct SignalFrame {
   u8 ret[8];
-  struct siginfo_linux si;
   struct ucontext_linux uc;
+  struct siginfo_linux si;
   struct fpstate_linux fp;
 };
 
-static void X86Deliver(struct Machine* m, int sig, int code, int pid, int uid,
-                       int status) {
+static void X86Deliver(struct Machine* m, int sig, const struct SigInfo* si) {
   u64 sp;
   struct SignalFrame sf;
   // A call that will run again is shown to its handler as Linux shows it:
@@ -329,23 +340,19 @@ static void X86Deliver(struct Machine* m, int sig, int code, int pid, int uid,
   if (IsMakingPath(g_machine)) AbandonPath(g_machine);
   memset(&sf, 0, sizeof(sf));
   // capture the current state of the machine
-  Write32(sf.si.signo, sig);
-  Write32(sf.si.code, code);
+  X86Info(&sf.si, sig, si);
   // a fault carries its address; a sent one (si_code <= 0: SI_USER,
   // SI_TKILL, SI_QUEUE) carries its sender, as on arm64 (firebox#NA6)
-  if (code > 0 && (sig == SIGILL_LINUX ||   //
-                   sig == SIGFPE_LINUX ||   //
-                   sig == SIGSEGV_LINUX ||  //
-                   sig == SIGBUS_LINUX ||   //
-                   sig == SIGTRAP_LINUX)) {
+  if (si->code > 0 && (sig == SIGILL_LINUX ||   //
+                       sig == SIGFPE_LINUX ||   //
+                       sig == SIGSEGV_LINUX ||  //
+                       sig == SIGBUS_LINUX ||   //
+                       sig == SIGTRAP_LINUX)) {
     Write64(sf.si.addr, m->faultaddr);
     SYS_LOGF("delivering %s {.si_code = %d, .si_addr = %#" PRIx64 "}",
-             DescribeSignal(sig), code, m->faultaddr);
+             DescribeSignal(sig), si->code, m->faultaddr);
   } else {
-    SYS_LOGF("delivering %s, {.si_code = %d}", DescribeSignal(sig), code);
-    Write32(sf.si.pid, pid);
-    Write32(sf.si.uid, uid);
-    if (sig == SIGCHLD_LINUX) Write32(sf.si.status, status);
+    SYS_LOGF("delivering %s, {.si_code = %d}", DescribeSignal(sig), si->code);
     if (sig == SIGTRAP_LINUX) {
       Write64(sf.uc.trapno, m->trapno);
     }

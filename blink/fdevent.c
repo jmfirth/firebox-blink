@@ -253,68 +253,6 @@ i32 SysTimerfdGettime(struct Machine *m, i32 fildes, i64 curaddr) {
 #endif /* HAVE_TIMERFD */
 
 ////////////////////////////////////////////////////////////////////////////////
-// signal senders
-
-// Who sent each pending signal, for the siginfo a handler, sigtimedwait or
-// signalfd read reports (si_code, si_pid, si_uid, si_status). Blink keeps one
-// pending bit per signal, not a queue, so one record per signal number is the
-// most it can report. Blink records the kill, tkill and raise it performs
-// itself (exact, and kept: "own"); the host's handler records everything else
-// from the host's siginfo (firebox#QBB: a kill() from another process is
-// SI_USER with that process's pid and uid, not SI_KERNEL). Taking a signal
-// takes its record; a signal with none is SI_KERNEL, as Linux reports a
-// signal the kernel raised.
-static struct {
-  _Atomic(int) code, pid, uid, status;
-} g_sigsender[64];
-static _Atomic(u64) g_sigfresh;  // the record describes the pending signal
-static _Atomic(u64) g_sigown;    // Blink wrote it; the host's must not replace it
-
-static void StoreSignalSender(int sig, int code, int pid, int uid,
-                              int status) {
-  atomic_store(&g_sigsender[sig - 1].code, code);
-  atomic_store(&g_sigsender[sig - 1].pid, pid);
-  atomic_store(&g_sigsender[sig - 1].uid, uid);
-  atomic_store(&g_sigsender[sig - 1].status, status);
-  atomic_fetch_or(&g_sigfresh, (u64)1 << (sig - 1));
-}
-
-void RecordSignalSender(int sig, int code, int pid, int uid, int status) {
-  if (1 <= sig && sig <= 64) {
-    StoreSignalSender(sig, code, pid, uid, status);
-    atomic_fetch_or(&g_sigown, (u64)1 << (sig - 1));
-  }
-}
-
-void RecordHostSignalSender(int sig, int code, int pid, int uid, int status) {
-  if (1 <= sig && sig <= 64 &&
-      !(atomic_load(&g_sigown) & ((u64)1 << (sig - 1)))) {
-    StoreSignalSender(sig, code, pid, uid, status);
-  }
-}
-
-void GetSignalSender(int sig, int *code, int *pid, int *uid, int *status) {
-  u64 bit;
-  *code = SI_KERNEL_LINUX;
-  *pid = *uid = *status = 0;
-  if (1 <= sig && sig <= 64) {
-    bit = (u64)1 << (sig - 1);
-    if (atomic_fetch_and(&g_sigfresh, ~bit) & bit) {
-      *code = atomic_load(&g_sigsender[sig - 1].code);
-      *pid = atomic_load(&g_sigsender[sig - 1].pid);
-      *uid = atomic_load(&g_sigsender[sig - 1].uid);
-      *status = atomic_load(&g_sigsender[sig - 1].status);
-    }
-    atomic_fetch_and(&g_sigown, ~bit);
-  }
-}
-
-void DropSignalSender(int sig) {
-  int code, pid, uid, status;
-  GetSignalSender(sig, &code, &pid, &uid, &status);
-}
-
-////////////////////////////////////////////////////////////////////////////////
 // signalfd
 
 #ifdef HAVE_EVENTFD
@@ -402,24 +340,24 @@ static u64 PendingSignalsLocked(struct System *s) {
 
 // Takes the lowest watched pending signal out of the pending set, preferring
 // the calling thread's own, as Linux prefers thread-directed signals.
-static int DequeueSignalLocked(struct Machine *m, u64 mask) {
+static int DequeueSignalLocked(struct Machine *m, u64 mask,
+                               struct SigInfo *si) {
   int sig;
   u64 bits;
   struct Dll *e;
   struct Machine *m2;
   if ((bits = m->signals & mask)) {
     sig = bsf(bits) + 1;
-    m->signals &= ~((u64)1 << (sig - 1));
-    return sig;
+    if (TakeSignal(m, sig, si)) return sig;
   }
-  if ((sig = TakeSharedSignal(mask))) return sig;  // firebox#MQ8
+  if ((sig = TakeSharedSignal(mask, si))) return sig;  // firebox#MQ8
   LOCK(&m->system->machines_lock);
   for (e = dll_first(m->system->machines); e;
        e = dll_next(m->system->machines, e)) {
     m2 = MACHINE_CONTAINER(e);
     if ((bits = m2->signals & mask)) {
       sig = bsf(bits) + 1;
-      m2->signals &= ~((u64)1 << (sig - 1));
+      if (!TakeSignal(m2, sig, si)) continue;
       UNLOCK(&m->system->machines_lock);
       return sig;
     }
@@ -428,13 +366,24 @@ static int DequeueSignalLocked(struct Machine *m, u64 mask) {
   return 0;
 }
 
-static void FillSiginfo(u8 si[128], int sig) {
-  memset(si, 0, 128);
-  Write32(si + 0, sig);                                         // ssi_signo
-  Write32(si + 8, atomic_load(&g_sigsender[sig - 1].code));     // ssi_code
-  Write32(si + 12, atomic_load(&g_sigsender[sig - 1].pid));     // ssi_pid
-  Write32(si + 16, atomic_load(&g_sigsender[sig - 1].uid));     // ssi_uid
-  Write32(si + 40, atomic_load(&g_sigsender[sig - 1].status));  // ssi_status
+static void FillSiginfo(u8 p[128], int sig, const struct SigInfo *si) {
+  memset(p, 0, 128);
+  Write32(p + 0, sig);       // ssi_signo
+  Write32(p + 4, si->err);   // ssi_errno
+  Write32(p + 8, si->code);  // ssi_code
+  if (si->code == SI_TIMER_LINUX) {
+    Write32(p + 24, si->pid);  // ssi_tid, the timer's id
+    Write32(p + 32, si->uid);  // ssi_overrun
+  } else {
+    Write32(p + 12, si->pid);  // ssi_pid
+    Write32(p + 16, si->uid);  // ssi_uid
+  }
+  if (sig == SIGCHLD_LINUX && si->code > 0) {
+    Write32(p + 40, si->value);  // ssi_status
+  } else if (si->code < 0 && si->code != SI_TKILL_LINUX) {
+    Write32(p + 44, si->value);  // ssi_int
+    Write64(p + 48, si->value);  // ssi_ptr
+  }
 }
 
 static ssize_t SignalfdReadv(int fildes, const struct iovec *iov, int iovlen) {
@@ -443,6 +392,7 @@ static ssize_t SignalfdReadv(int fildes, const struct iovec *iov, int iovlen) {
   int i, slot, wake, sig, fl;
   size_t want, got, off, k;
   struct pollfd pfd;
+  struct SigInfo si;
   struct Machine *m = g_machine;
   for (want = i = 0; i < iovlen; ++i) want += iov[i].iov_len;
   if (want < 128) return einval();
@@ -460,8 +410,8 @@ static ssize_t SignalfdReadv(int fildes, const struct iovec *iov, int iovlen) {
     }
     got = 0;
     LOCK(&m->system->sig_lock);
-    while (got < want && (sig = DequeueSignalLocked(m, mask))) {
-      FillSiginfo(buf + got, sig);
+    while (got < want && (sig = DequeueSignalLocked(m, mask, &si))) {
+      FillSiginfo(buf + got, sig, &si);
       got += 128;
     }
     // readiness follows the pending set: clear it when nothing watched is

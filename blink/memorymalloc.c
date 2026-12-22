@@ -32,6 +32,7 @@
 #include "blink/buffer.h"
 #include "blink/debug.h"
 #include "blink/errno.h"
+#include "blink/signal.h"
 #include "blink/fds.h"
 #include "blink/jit.h"
 #include "blink/linux.h"
@@ -281,6 +282,7 @@ static void FreeMachineUnlocked(struct Machine *m) {
   if (IsMakingPath(m)) {
     AbandonJit(&m->system->jit, m->path.jb);
   }
+  ForgetPendingSignals(m);
   m->sysdepth = 0;
   CollectPageLocks(m);
   CollectGarbage(m, 0);
@@ -516,6 +518,7 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
   } else {
     // TODO(jart): We shouldn't be doing system calls in an allocator.
     m->tid = m->system->pid;
+    SetSignalLeader(m);
   }
   dll_init(&m->elem);
   // TODO(jart): Child thread should add itself to system.
@@ -544,6 +547,9 @@ void FreeMachine(struct Machine *m) {
     dll_remove(&s->machines, &m->elem);
     if (!(orphan = dll_is_empty(s->machines))) {
       unassert(!pthread_cond_signal(&s->machines_cond));
+      // it may have been the one to take these
+      ForgetPendingSignals(m);
+      WakeForSharedSignals(s, 0, SharedPendingSignals());
     }
     UNLOCK(&s->machines_lock);
     FreeMachineUnlocked(m);
