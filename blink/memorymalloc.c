@@ -1247,6 +1247,12 @@ static i64 ReadFilePages(int fd, u8 **page, int pages, i64 off) {
 // leaves it open: "It is unspecified whether modifications to the underlying
 // object done after the MAP_PRIVATE mapping is established are visible
 // through the MAP_PRIVATE mapping."
+//
+// The same goes for two cases within one program. A forked child keeps the
+// pages it has when its parent changes the file, and the other way round. And
+// x86 keeps the old bytes of every loaded page the program may write, since
+// only arm64 knows which ones it did write. None of this may ever hold for a
+// shared mapping, which is why those don't come here.
 bool LoadFilePage(struct Machine *m, i64 virt) {
   u64 id, pt, x;
   struct FileMap *fm;
