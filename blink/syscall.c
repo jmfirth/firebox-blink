@@ -4600,6 +4600,16 @@ static void GetResourceLimit_(struct Machine *m, int resource,
   UNLOCK(&m->system->mmap_lock);
 }
 
+// The host has to hand out as many descriptors as the program may have. A lower
+// limit is kept by Blink alone, which needs some numbers for itself.
+static void RaiseHostFdLimit(u64 lim) {
+  struct rlimit rl;
+  if (!getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < lim) {
+    rl.rlim_cur = MIN(lim, rl.rlim_max);
+    setrlimit(RLIMIT_NOFILE, &rl);
+  }
+}
+
 static int SetResourceLimit(struct Machine *m, int resource,
                             const struct rlimit_linux *lux) {
   int rc;
@@ -4607,6 +4617,7 @@ static int SetResourceLimit(struct Machine *m, int resource,
   if (Read64(lux->cur) <= Read64(m->system->rlim[resource].max) &&
       Read64(lux->max) <= Read64(m->system->rlim[resource].max)) {
     memcpy(m->system->rlim + resource, lux, sizeof(*lux));
+    if (resource == RLIMIT_NOFILE_LINUX) RaiseHostFdLimit(Read64(lux->cur));
     rc = 0;
   } else {
     rc = eperm();
