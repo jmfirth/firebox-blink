@@ -514,11 +514,9 @@ struct Machine {                         //
   i64 bofram[2];                         // helps debug bootloading code
   i64 faultaddr;                         // used for tui error reporting
   struct System *system;                 //
-  int sigdepth;                          //
   int sysdepth;                          //
   _Atomic(bool) killed;                  // [attention] slay this thread
   _Atomic(bool) invalidated;             // the tlb must be flushed
-  bool restored;                         // [attention] rt_sigreturn()'d
   bool selfmodifying;                    // [attention] need usmc restore
   bool reserving;                        //
   bool insyscall;                        //
@@ -526,9 +524,7 @@ struct Machine {                         //
   bool canhalt;                          //
   bool metal;                            //
   bool interrupted;                      //
-  i64 partial;                           // work a call has done so far
   u64 sysnum;                            // the x86 call in progress (orig_rax)
-  bool issigsuspend;                     //
   bool sigclaimed;                       // a handler waits for this call's exit
   bool claiming;                         // ConsumeSignal: find, leave pending
   bool restartable;                      // the call may run again (ERESTARTSYS)

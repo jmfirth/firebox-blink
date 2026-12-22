@@ -55,7 +55,7 @@ void DeliverSignalToUser(struct Machine *m, int sig, int code) {
       break;
   }
   UNLOCK(&m->system->sig_lock);
-  if ((sig = ConsumeSignal(m, 0, 0))) {
+  if ((sig = ConsumeSignal(m, 0))) {
     TerminateSignal(m, sig, code);
   }
 }

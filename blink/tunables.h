@@ -60,7 +60,6 @@
 #define kMaxVirtual   (kMaxResident * 8)
 #define kMaxAncillary 1000
 #define kMaxShebang   512
-#define kMaxSigDepth  8
 
 #define kStraceArgMax 256
 #define kStraceBufMax 32

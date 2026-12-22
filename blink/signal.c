@@ -103,12 +103,11 @@ void SigRestore(struct Machine *m) {
   m->system->abi->restore(m);
 }
 
-static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
+static int ConsumeSignalImpl(struct Machine *m, int *delivered) {
   int sig;
   i64 handler;
   u64 signals;
   if (delivered) *delivered = 0;
-  if (restart) *restart = true;
   // look for a pending signal that isn't currently masked
   while ((signals = m->signals & ~m->sigmask)) {
     sig = bsr(signals) + 1;
@@ -137,20 +136,17 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered, bool *restart) {
     if (delivered) {
       *delivered = sig;
     }
-    if (restart) {
-      *restart = !!(m->system->hands[sig - 1].flags & SA_RESTART_LINUX);
-    }
     DeliverPendingSignal(m, sig);
     return 0;
   }
   return 0;
 }
 
-int ConsumeSignal(struct Machine *m, int *delivered, bool *restart) {
+int ConsumeSignal(struct Machine *m, int *delivered) {
   int rc;
   if (m->metal) return 0;
   LOCK(&m->system->sig_lock);
-  rc = ConsumeSignalImpl(m, delivered, restart);
+  rc = ConsumeSignalImpl(m, delivered);
   UNLOCK(&m->system->sig_lock);
   return rc;
 }
@@ -280,7 +276,7 @@ void CheckForSignals(struct Machine *m) {
     m->selfmodifying = false;
 #endif
   } else if (m->signals & ~m->sigmask) {
-    if ((sig = ConsumeSignal(m, 0, 0))) {
+    if ((sig = ConsumeSignal(m, 0))) {
       TerminateSignal(m, sig, 0);
     }
   } else {

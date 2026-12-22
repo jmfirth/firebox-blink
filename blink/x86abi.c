@@ -39,6 +39,35 @@
 #include "blink/util.h"
 #include "blink/xlat.h"
 
+// The exit of a call that claimed a signal: Linux's do_signal. The result is
+// in rax by now, and the handler's frame saves it as it stands, unless the
+// call ended with EINTR, may be restarted and the handler has SA_RESTART.
+// Then the frame resumes at the SYSCALL with its number back in rax, so the
+// guest itself makes the call again, with whatever the handler left there. If
+// no handler is due after all (its disposition changed meanwhile) an
+// interrupted call simply runs again. A temporary mask stays in force until
+// the handler is entered and the frame holds the caller's mask.
+//
+// x86 handlers used to run to their sigreturn inside the call. A handler that
+// left with siglongjmp then left the call behind, holding its page locks, and
+// a later signal's sigreturn went on in it in place of whatever the program
+// was calling by then (firebox#TC6).
+static void X86Finish(struct Machine* m) {
+  bool eintr = !m->interrupted && Get64(m->ax) == (u64)-EINTR_LINUX;
+  m->sigclaimed = false;
+  m->restartable = eintr && m->restartable;
+  int delivered = SettleSignals(m, false);
+  m->restartable = false;
+  if (!delivered && eintr) {
+    Put64(m->ax, m->sysnum);
+    m->ip -= kSyscallLength;
+  }
+  if (m->tempmask) {
+    m->sigmask = m->savedmask;
+    m->tempmask = false;
+  }
+}
+
 void OpSyscall(P) {
   struct OsCall call = {
       Get64(m->ax),
@@ -46,7 +75,9 @@ void OpSyscall(P) {
        Get64(m->r9)},
   };
   m->sysnum = call.number;
+  m->sigclaimed = m->restartable = false;
   OsSyscall(m, &call, m->system->abi);
+  if (m->sigclaimed) X86Finish(m);
 }
 
 static enum OsService X86Decode(u64 number) {
@@ -119,17 +150,6 @@ static void X86Entry(struct Machine* m, i64 dx) {
 static size_t X86Auxv(struct Machine* m, i64* pairs) {
   // No AT_PLATFORM or HWCAP entries in Blink's initial stack.
   return 0;
-}
-
-static void X86RunHandler(struct Machine* m) {
-  for (;;) {
-    STATISTIC(++interps);
-    JitlessDispatch(DISPATCH_NOTHING);
-    if (atomic_load_explicit(&m->attention, memory_order_acquire)) {
-      if (m->restored) break;
-      CheckForSignals(m);
-    }
-  }
 }
 
 static int SysPrctlGetTsc(struct Machine* m, i64 arg2) {
@@ -329,7 +349,9 @@ static void X86Deliver(struct Machine* m, int sig, int code, int pid, int uid,
       Write64(sf.uc.trapno, m->trapno);
     }
   }
-  Write64(sf.uc.sigmask, m->sigmask);
+  // a call's temporary mask is over once its handler runs (PushSigmask)
+  Write64(sf.uc.sigmask, m->tempmask ? m->savedmask : m->sigmask);
+  m->tempmask = false;
   memcpy(sf.uc.r8, m->r8, 8);
   memcpy(sf.uc.r9, m->r9, 8);
   memcpy(sf.uc.r10, m->r10, 8);
@@ -486,7 +508,6 @@ static void X86Restore(struct Machine* m) {
   }
 #endif
   memcpy(m->xmm, sf.fp.xmm, sizeof(sf.fp.xmm));
-  m->restored = true;
   atomic_store_explicit(&m->attention, true, memory_order_release);
 }
 
@@ -501,7 +522,6 @@ const struct OsAbi kX86Abi = {
     .clone_args = X86CloneArgs,
     .after_fork = X86AfterFork,
     .run_thread = Blink,
-    .run_handler = X86RunHandler,
     .arch_prctl = X86ArchPrctl,
     .cpu_prctl = X86Prctl,
     .machine = "x86_64",

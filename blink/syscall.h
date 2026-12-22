@@ -68,7 +68,6 @@ int SysOpenat(struct Machine *, i32, i64, i32, i32);
 struct GuestProc;
 i64 ReadGuestProc(struct Machine *, int, struct GuestProc *, i64, u64, i64,
                   bool);
-int SettleSignals(struct Machine *, bool);
 void SnapshotGuestProcs(struct Machine *);
 void SettleGuestProcs(struct Machine *, bool);
 i64 SendGuestProc(struct Machine *, int, struct GuestProc *, int, u8 *, u64);
@@ -85,6 +84,7 @@ int GetOflags(struct Machine *, int);
 int GetFildes(struct Machine *, int);
 struct Fd *GetAndLockFd(struct Machine *, int);
 bool CheckInterrupt(struct Machine *, bool);
+int SettleSignals(struct Machine *, bool);
 void SyncHostSignal(struct System *, int);
 int SysStatfs(struct Machine *, i64, i64);
 int SysFstatfs(struct Machine *, i32, i64);

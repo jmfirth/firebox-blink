@@ -500,7 +500,6 @@ struct Machine *NewMachine(struct System *system, struct Machine *parent) {
     m->insyscall = false;
     m->nofault = false;
     m->sysdepth = 0;
-    m->sigdepth = 0;
     m->signals = 0;
   } else {
     memset(m, 0, sizeof(*m));

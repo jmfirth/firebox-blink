@@ -430,7 +430,6 @@ static void Restore(struct Machine *m) {
   memcpy(s->v, frame + fp + 16, sizeof(s->v));
   memcpy(&m->sigaltstack, frame + Context + 16, 24);
   Write32(m->sigaltstack.flags, Read32(m->sigaltstack.flags) & ~SS_ONSTACK_LINUX);
-  m->restored = true;
   atomic_store_explicit(&m->attention, true, memory_order_release);
 }
 

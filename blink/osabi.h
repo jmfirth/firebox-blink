@@ -240,8 +240,8 @@ struct OsMemory {
   u8* (*pin)(struct Machine*, i64, int);
 };
 
-// Installed on System before loading a program. Threads and nested signal
-// handlers share the immutable ABI, never a syscall argument buffer.
+// Installed on System before loading a program. Threads share the
+// immutable ABI, never a syscall argument buffer.
 struct OsAbi {
   const struct OsMemory* memory;
   u64 task_size;
@@ -253,14 +253,6 @@ struct OsAbi {
   void (*clone_args)(u64*, u64*);
   void (*after_fork)(struct Machine*);
   void (*run_thread)(struct Machine*);
-  // Runs a handler to its sigreturn from inside the blocking call it
-  // interrupted. Null when the ABI unwinds that call instead, the way a
-  // kernel returns to user mode. An interrupted call then only claims the
-  // signal (m->sigclaimed) and says whether it may run again
-  // (m->restartable). The ABI delivers once the call has returned and its
-  // result is known, so a call that did part of its work keeps that result,
-  // and only one that ended with EINTR is restarted, under SA_RESTART.
-  void (*run_handler)(struct Machine*);
   int (*arch_prctl)(struct Machine*, int, i64);
   int (*cpu_prctl)(struct Machine*, int, i64);
 

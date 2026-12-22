@@ -222,46 +222,6 @@ const char *GetDirFildesPath(struct System *s, int fildes) {
   return 0;
 }
 
-bool DeliverSignalRecursively(struct Machine *m, int sig) {
-  bool issigsuspend;
-  sigset_t unblock, oldmask;
-  SYS_LOGF("recursing %s", DescribeSignal(sig));
-  if (m->sigdepth >= kMaxSigDepth) {
-    LOGF("exceeded max signal depth");
-    return false;
-  }
-  // we're officially calling a signal handler
-  // run the signal handler code inside the i/o routine
-  // it's very important that no locks are currently held
-  // garbage may exist on the freelist for calls like sendmsg
-  ++m->sigdepth;
-  if ((issigsuspend = m->issigsuspend)) {
-    m->issigsuspend = false;
-  }
-  // firebox#MQ8: the handler is ordinary guest code and runs under the
-  // thread's ordinary host signal mask (the one it was spawned with), not the
-  // all-blocked mask that sigsuspend, epoll_pwait and friends hold around
-  // their host call. Before, a handler entered from inside epoll_pwait ran
-  // with every host signal blocked, so a sigsuspend() in the handler slept on
-  // that mask and SIGSYS, which is how a guest kill/tkill wakes a thread,
-  // could never reach it. That is JavaScriptCore's suspend/resume protocol
-  // (SIGPWR, then sigsuspend until the resumer's second SIGPWR): Claude
-  // Code's main thread slept forever mid-turn.
-  unblock = m->spawn_sigmask;
-  unassert(!pthread_sigmask(SIG_SETMASK, &unblock, &oldmask));
-  m->restored = false;
-  m->insyscall = false;
-  m->system->abi->run_handler(m);
-  m->insyscall = true;
-  m->restored = false;
-  unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
-  if (issigsuspend) {
-    m->issigsuspend = true;
-  }
-  --m->sigdepth;
-  return true;
-}
-
 // Works through the pending signals until one has a handler, and returns
 // it, or 0 when none is left. Signals nothing handles are settled on the
 // way: dropped, or fatal. One of those must never be taken for "no handler
@@ -272,36 +232,24 @@ int SettleSignals(struct Machine *m, bool claim) {
   int sig, found = 0;
   do {
     m->claiming = claim;
-    sig = ConsumeSignal(m, &found, 0);
+    sig = ConsumeSignal(m, &found);
     m->claiming = false;
     if (sig) TerminateSignal(m, sig, 0);
   } while (!found && (m->signals & ~m->sigmask));
   return found;
 }
 
-// A blocking call of an ABI that unwinds was interrupted. Nothing is
-// delivered from in here, as nothing is inside a Linux system call: the
-// handler stays pending and the call returns. What it returns is its own
-// business. Usually EINTR, but a call that already did part of its work
-// reports that (one datagram of two), and a futex wait that was woken
-// reports the wake. The ABI delivers at the call's exit, where the result
-// is known. It runs the call again only if that result is EINTR, the call
-// said it may be restarted and the handler has SA_RESTART. Signals with no
-// handler are settled here, so a call they interrupt just goes on waiting.
-static bool ClaimInterrupt(struct Machine *m, bool restartable) {
-  if (!m->sigclaimed) {
-    if (!SettleSignals(m, true)) return false;
-    m->sigclaimed = true;
-  }
-  m->restartable = restartable;
-  errno = EINTR;
-  return true;
-}
-
+// A blocking call was interrupted: must it end? Nothing is delivered from in
+// here, as nothing is inside a Linux system call: the handler stays pending
+// and the call returns, letting go of its page locks, temporary memory and
+// queue places. What it returns is its own business. Usually EINTR, but a
+// call that already did part of its work reports that (one datagram of two),
+// and a futex wait that was woken reports the wake. The ABI delivers at the
+// call's exit, where the result is known. It has the guest make the call
+// again only if that result is EINTR, the call said it may be restarted and
+// the handler has SA_RESTART. Signals with no handler are settled here, so a
+// call they interrupt just goes on waiting.
 bool CheckInterrupt(struct Machine *m, bool restartable) {
-  i64 ip = m->ip;
-  bool res, restart;
-  int sig, delivered;
   // firebox#MQ8: another thread is running exit_group (or execve, or a fatal
   // signal) and has asked this one to die: KillOtherThreads sets m->killed and
   // interrupts the host call with SIGSYS. The blocking call must give up here,
@@ -319,59 +267,13 @@ bool CheckInterrupt(struct Machine *m, bool restartable) {
     return true;
   }
   RouteSharedSignals(m);  // firebox#MQ8: one may be for this thread
-  if (!m->system->abi->run_handler) return ClaimInterrupt(m, restartable);
-  // an actual i/o call just received EINTR from the kernel
-HandleSomeMoreInterrupts:
-  // determine if there's any signals pending for our guest
-  // The handler's frame saves the result this call will have if the
-  // handler ends it: EINTR, or the work already done by a call that has
-  // done some (recvmmsg with one datagram of two). The dispatcher then
-  // leaves the register alone, so a handler that writes a result into its
-  // saved context has the last word through sigreturn, as on Linux.
-  m->system->abi->result(m, m->partial > 0 ? m->partial : -EINTR_LINUX);
-  m->restartable = restartable && m->partial <= 0;
-  sig = ConsumeSignal(m, &delivered, &restart);
-  m->restartable = false;
-  if (sig) {
-    TerminateSignal(m, sig, 0);
+  if (!m->sigclaimed) {
+    if (!SettleSignals(m, true)) return false;
+    m->sigclaimed = true;
   }
-  if (delivered) {
-    // the handler's own system calls reset these
-    i64 partial = m->partial;
-    u64 sysnum = m->sysnum;
-    bool ran = DeliverSignalRecursively(m, delivered);
-    m->partial = partial;
-    m->sysnum = sysnum;
-    if (ran) {
-      if (restart && restartable) {
-        if (partial <= 0) {
-          // The frame resumed at the SYSCALL, to run it again. If the handler
-          // left that alone the call just goes on; if it chose another place,
-          // the call is over and the guest continues there (firebox#TC6).
-          if (m->ip != ip - kSyscallLength) {
-            errno = EINTR;
-            m->interrupted = true;
-            return true;
-          }
-          m->ip = ip;
-        }
-        // try to consume some more signals while we're here
-        goto HandleSomeMoreInterrupts;
-      } else {
-        // let the i/o routine return eintr
-        errno = EINTR;
-        res = true;
-      }
-    } else {
-      errno = EINTR;
-      res = true;
-    }
-  } else {
-    // no signal is being delivered
-    res = false;
-  }
-  m->interrupted = res;
-  return res;
+  m->restartable = restartable;
+  errno = EINTR;
+  return true;
 }
 
 static struct Futex *FindFutex(struct Machine *m, i64 addr) {
@@ -857,10 +759,9 @@ static int SysFutexWait(struct Machine *m,  //
       rc = EAGAIN;
       break;
     }
-    // A nested handler returns here and the wait goes on to its deadline.
-    // An unwound wait is over. Linux restarts one without a timeout, and
-    // ends a timed one with EINTR whatever the handler's flags.
-    if (CheckInterrupt(m, m->system->abi->run_handler || !timeout_addr)) {
+    // Linux restarts a wait without a timeout, and ends a timed one with
+    // EINTR whatever the handler's flags.
+    if (CheckInterrupt(m, !timeout_addr)) {
       rc = EINTR;
       break;
     }
@@ -2738,7 +2639,6 @@ static i64 SysSendmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
     return -1;
   }
   for (i = 0; i < msgcnt; ++i) {
-    m->partial = i;  // what an interruption of the next message leaves
     if ((rc = SysSendmsg(m, fildes, msgsaddr + i * sizeof(*msgs), flags)) !=
         -1) {
       Write32(word, rc);
@@ -2779,7 +2679,6 @@ static i64 SysRecvmmsg(struct Machine *m, i32 fildes, i64 msgsaddr, u32 msgcnt,
     if ((flags & MSG_WAITFORONE_LINUX) && i) {
       flags2 |= MSG_DONTWAIT_LINUX;
     }
-    m->partial = i;  // what an interruption of the next message leaves
     if ((rc = SysRecvmsg(m, fildes, msgsaddr + i * sizeof(*msgs), flags2)) !=
         -1) {
       Write32(word, rc);
@@ -5055,12 +4954,10 @@ TryAgain:
 
 // A call that waits under a temporary signal mask: sigsuspend, pselect,
 // ppoll, epoll_pwait. A handler entered from it runs under the temporary
-// mask, and its sigreturn must restore the caller's own. An ABI that
-// unwinds delivers at the call's exit: a call that claimed a signal leaves
-// the temporary mask in force for that, the frame takes the caller's mask
-// (Linux's saved_sigmask), and from then on the mask is the handler's.
-// With nested handlers the frame holds the temporary mask, sigreturn puts
-// that back, and the call restores the caller's mask on its way out.
+// mask, and its sigreturn must restore the caller's own. It is delivered at
+// the call's exit: a call that claimed a signal leaves the temporary mask in
+// force for that, the frame takes the caller's mask (Linux's saved_sigmask),
+// and from then on the mask is the handler's.
 static u64 PushSigmask(struct Machine *m, u64 mask) {
   u64 old = m->sigmask;
   m->savedmask = old;
@@ -5071,7 +4968,7 @@ static u64 PushSigmask(struct Machine *m, u64 mask) {
 }
 
 static void PopSigmask(struct Machine *m, u64 old) {
-  if (!m->system->abi->run_handler && m->sigclaimed) return;
+  if (m->sigclaimed) return;
   m->sigmask = old;
   m->tempmask = false;
   SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
@@ -5084,9 +4981,7 @@ static int SigsuspendActual(struct Machine *m, u64 mask) {
   unassert(!sigfillset(&block_host));
   unassert(!pthread_sigmask(SIG_BLOCK, &block_host, &oldmask_host));
   oldmask = PushSigmask(m, mask);
-  m->issigsuspend = true;
   NORESTART(rc, sigsuspend(&oldmask_host));
-  m->issigsuspend = false;
   unassert(!pthread_sigmask(SIG_SETMASK, &oldmask_host, 0));
   PopSigmask(m, oldmask);
   return rc;
@@ -5984,17 +5879,13 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
   }
   m->system->abi->result(m, 0);
   for (;;) {
-    if ((sig = ConsumeSignal(m, &delivered, 0))) {
+    if ((sig = ConsumeSignal(m, &delivered))) {
       TerminateSignal(m, sig, 0);
     }
     if (!delivered) break;
-    if (!m->system->abi->run_handler) {
-      // Each frame holds the state below it, this call's result included,
-      // so the result must not be written over the handler's argument.
-      m->interrupted = true;
-    } else if (!DeliverSignalRecursively(m, delivered)) {
-      break;
-    }
+    // Each frame holds the state below it, this call's result included,
+    // so the result must not be written over the handler's argument.
+    m->interrupted = true;
   }
   return 0;
 }
@@ -6735,7 +6626,6 @@ void OsSyscall(struct Machine *m, const struct OsCall *call,
   // we need to save the current mark, so we don't collect parent's data
   mark = m->freelist.n;
   m->interrupted = false;
-  m->partial = 0;
   switch (service) {
     SYSCALL(3, read, SysRead, STRACE_READ);
     SYSCALL(3, write, SysWrite, STRACE_WRITE);

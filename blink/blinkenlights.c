@@ -3417,7 +3417,7 @@ static void Tui(void) {
           }
           ScrollMemoryViews();
           if (m->signals & ~m->sigmask) {
-            if ((sig = ConsumeSignal(m, 0, 0))) {
+            if ((sig = ConsumeSignal(m, 0))) {
               exit(128 + sig);
             }
           }

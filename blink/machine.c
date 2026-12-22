@@ -2431,7 +2431,6 @@ void Blink(struct Machine *m) {
       Actor(m);
     }
     m->sysdepth = 0;
-    m->sigdepth = 0;
     m->canhalt = false;
     m->nofault = false;
     m->insyscall = false;
