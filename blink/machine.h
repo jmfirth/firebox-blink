@@ -390,6 +390,7 @@ struct System {
   struct Dis *dis;
   struct Dll *filemaps;  // changed with mmap_lock and filemaps_lock held
   u64 filemap_ids;
+  u64 filechecks;  // filemaps_lock
   struct MachineMemstat memstat;
   struct Dll *machines;
   uintptr_t ender;
@@ -620,6 +621,7 @@ static inline bool IsUnloadedPte(u64 pt) {
          (PAGE_RSRV | PAGE_DISK);
 }
 bool LoadFilePage(struct Machine *, i64);
+void FileWritten(struct System *, int);
 void LockMappedFiles(struct System *);
 void UnlockMappedFiles(struct System *);
 u64 AllocateAnonymousPage(struct System *);

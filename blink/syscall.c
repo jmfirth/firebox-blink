@@ -2957,6 +2957,7 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
       SOCKETCALL(true, rc = writev_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetReadAddr(m, addr, rc);
+      if (rc > 0) FileWritten(m->system, fildes);
     }
     FreeIovs(&iv);
   } else {
@@ -3025,6 +3026,7 @@ static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
       RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
       if (rc != -1) SetReadAddr(m, addr, rc);
+      if (rc > 0) FileWritten(m->system, fildes);
     }
     FreeIovs(&iv);
   } else {
@@ -3202,6 +3204,7 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
         } else {
           RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
         }
+        if (rc > 0) FileWritten(m->system, fildes);
         rc = SyncWrite(m, fildes, flags, rc);
       } else {
         rc = 0;
@@ -3278,9 +3281,11 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
       got -= wrote;
     }
   }
+  if (toto) FileWritten(m->system, out_fd);
   return toto;
 OnFailure:
   if (toto) {
+    FileWritten(m->system, out_fd);
     LOGF("sendfile() partial failure: %s", DescribeHostErrno(errno));
     return toto;
   } else {
@@ -3448,6 +3453,7 @@ static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
   if (length > NUMERIC_MAX(off_t)) return eoverflow();
   if (CheckFdAccess(m, fildes, true, EINVAL) == -1) return -1;
   RESTARTABLE(rc = VfsFtruncate(fildes, length));
+  if (!rc) FileWritten(m->system, fildes);
   return rc;
 }
 
@@ -4096,6 +4102,7 @@ static int SysTruncate(struct Machine *m, i64 pathaddr, i64 length) {
   RESTARTABLE(fd = VfsOpen(AT_FDCWD, path, O_RDWR | O_CLOEXEC, 0));
   if (fd == -1) return -1;
   rc = VfsFtruncate(fd, length);
+  if (!rc) FileWritten(m->system, fd);
   VfsClose(fd);
   return rc;
 }

@@ -78,6 +78,7 @@ struct MappedFile {
   _Atomic(int) refs;      // file maps, and loads under way
   bool regular;           // has a size, past which there is no page
   bool forking;           // fork holds the lock
+  u64 checked;            // the FileWritten that looked last (filemaps_lock)
   const void *opened;     // the program's descriptor, to share one handle
   u64 device, inode;
   i64 size;               // as of the last load; a difference means that the
@@ -1138,6 +1139,75 @@ static void UnloadChangedFile(struct System *s, struct MappedFile *f, i64 end,
   UNLOCK(&s->filemaps_lock);
 }
 
+// Looks whether a mapped file changed, with its lock held, and finds the end
+// of its last page. False means that the file cannot be asked.
+static bool CheckFile(struct System *s, struct MappedFile *f, i64 *end,
+                      bool *unloaded, bool *code) {
+  struct stat st;
+  if (VfsFstat(f->fd, &st) == -1) return false;
+  *end = f->regular ? ROUNDUP((i64)st.st_size, 4096) : INT64_MAX;
+  if (st.st_size != f->size || !SameTime(st.st_mtim, f->mtim) ||
+      !SameTime(st.st_ctim, f->ctim)) {
+    NoteFile(f, &st);
+    UnloadChangedFile(s, f, *end, code);
+    *unloaded = true;
+  }
+  return true;
+}
+
+// The program itself changed the file behind this descriptor, which may be one
+// of ours. Its private mappings of the file show that at once, as on Linux.
+void FileWritten(struct System *s, int fildes) {
+  struct Fd *fd;
+  struct Dll *e;
+  struct stat st;
+  struct MappedFile *f;
+  i64 end;
+  u64 device = 0, inode = 0, turn = 0;
+  bool regular = false, unloaded = false, code = false;
+  LOCK(&s->fds.lock);
+  if ((fd = GetFd(&s->fds, fildes))) {
+    if (!fd->kind) {
+      fd->kind = kFdOther;
+      if (!VfsFstat(fildes, &st) && S_ISREG(st.st_mode)) {
+        fd->kind = kFdRegular;
+        fd->device = st.st_dev;
+        fd->inode = st.st_ino;
+      }
+    }
+    regular = fd->kind == kFdRegular;
+    device = fd->device;
+    inode = fd->inode;
+  } else if (!VfsFstat(fildes, &st) && S_ISREG(st.st_mode)) {
+    regular = true;
+    device = st.st_dev;
+    inode = st.st_ino;
+  }
+  UNLOCK(&s->fds.lock);
+  if (!regular) return;
+  // a file mapped through several descriptors has a handle for each
+  for (;;) {
+    LOCK(&s->filemaps_lock);
+    if (!turn) turn = ++s->filechecks;
+    for (f = 0, e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+      f = FILEMAP_CONTAINER(e)->file;
+      if (f && f->inode == inode && f->device == device && f->checked < turn) {
+        f->checked = turn;
+        atomic_fetch_add(&f->refs, 1);
+        break;
+      }
+      f = 0;
+    }
+    UNLOCK(&s->filemaps_lock);
+    if (!f) break;
+    LOCK(&f->lock);
+    CheckFile(s, f, &end, &unloaded, &code);
+    UNLOCK(&f->lock);
+    DropFile(f);
+  }
+  if (unloaded) InvalidateSystem(s, true, code);
+}
+
 // Reads n bytes at off into consecutive or scattered pages. Returns what the
 // file had, which is less than n only at its end, or -1.
 static i64 ReadFilePages(int fd, u8 **page, int pages, i64 off) {
@@ -1179,7 +1249,6 @@ static i64 ReadFilePages(int fd, u8 **page, int pages, i64 off) {
 // through the MAP_PRIVATE mapping."
 bool LoadFilePage(struct Machine *m, i64 virt) {
   u64 id, pt, x;
-  struct stat st;
   struct FileMap *fm;
   struct MappedFile *f;
   int i, first, last, touched, low, high;
@@ -1199,15 +1268,8 @@ bool LoadFilePage(struct Machine *m, i64 virt) {
     return false;
   }
   LOCK(&f->lock);
-  if (VfsFstat(f->fd, &st) == -1) goto Done;
-  end = f->regular ? ROUNDUP((i64)st.st_size, 4096) : INT64_MAX;
-  // Noted before reading: the next load sees a change made during the read.
-  if (st.st_size != f->size || !SameTime(st.st_mtim, f->mtim) ||
-      !SameTime(st.st_ctim, f->ctim)) {
-    NoteFile(f, &st);
-    UnloadChangedFile(s, f, end, &code);
-    unloaded = true;
-  }
+  // Before reading: the next load sees a change made during the read.
+  if (!CheckFile(s, f, &end, &unloaded, &code)) goto Done;
   LOCK(&s->filemaps_lock);
   if (!(fm = GetFileMap(s, virt)) || fm->file != f ||
       !(slot = FindLeafPte(s, virt, &next)) || !IsUnloadedPte(LoadPte(slot))) {

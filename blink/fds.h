@@ -60,6 +60,9 @@ struct Fd {
   int fildes;      // file descriptor
   int oflags;      // host O_XXX constants
   int socktype;    // host SOCK_XXX constants
+  u8 kind;         // of file, asked at the first write (fds.lock)
+  u64 device;      // of a regular file
+  u64 inode;
   DIR *dirstream;  // for getdents() lazilly
   struct Dll elem;
   pthread_mutex_t_ lock;
@@ -71,6 +74,8 @@ struct Fd {
     struct sockaddr_in6 sin6;
   } saddr;
 };
+
+enum { kFdUnknown, kFdRegular, kFdOther };
 
 struct Fds {
   struct Dll *list;
