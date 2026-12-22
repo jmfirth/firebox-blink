@@ -18,6 +18,9 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include "blink/signal.h"
 
+#include <errno.h>
+#include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -73,21 +76,12 @@ bool IsSignalSerious(int sig) {
 }
 
 void DeliverSignal(struct Machine *m, int sig, int code) {
-  DeliverSignalInfo(m, sig, code, 0, 0, 0);
+  DeliverSignalInfo(m, sig, &(struct SigInfo){.code = code});
 }
 
-// delivers a signal that was pending, with the siginfo its sender's record
-// gives (firebox#QBB)
-void DeliverPendingSignal(struct Machine *m, int sig) {
-  int code, pid, uid, status;
-  GetSignalSender(sig, &code, &pid, &uid, &status);
-  DeliverSignalInfo(m, sig, code, pid, uid, status);
-}
-
-void DeliverSignalInfo(struct Machine *m, int sig, int code, int pid, int uid,
-                       int status) {
+void DeliverSignalInfo(struct Machine *m, int sig, const struct SigInfo *si) {
   struct OsAction *hand = &m->system->hands[sig - 1];
-  m->system->abi->deliver(m, sig, code, pid, uid, status);
+  m->system->abi->deliver(m, sig, si);
   // firebox#NA6: SA_RESETHAND makes the handler one-shot. Linux resets the
   // handler to SIG_DFL as it delivers (the flags, SA_RESETHAND included,
   // read back unchanged), so a second signal takes the default action.
@@ -116,13 +110,23 @@ static int NextSignal(u64 signals) {
   return bsf(signals & sync ? signals & sync : signals) + 1;
 }
 
+static u64 SharedDueSignals(struct Machine *);
+
 static int ConsumeSignalImpl(struct Machine *m, int *delivered) {
   int sig;
   i64 handler;
   u64 signals;
+  struct SigInfo si;
+  struct Machine *from;
   if (delivered) *delivered = 0;
-  // look for a pending signal that isn't currently masked
-  while ((signals = m->signals & ~m->sigmask)) {
+  // look for a pending signal that isn't currently masked, the thread's own
+  // before the process's, as Linux's dequeue_signal does
+  while (DueSignals(m)) {
+    from = m;
+    if (!(signals = m->signals & ~m->sigmask)) {
+      from = 0;
+      if (!(signals = SharedDueSignals(m))) continue;
+    }
     sig = NextSignal(signals);
     handler = m->system->hands[sig - 1].handler;
     if (m->claiming && handler != SIG_DFL_LINUX && handler != SIG_IGN_LINUX) {
@@ -130,11 +134,10 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered) {
       if (delivered) *delivered = sig;
       return 0;
     }
-    m->signals &= ~((u64)1 << (sig - 1));
+    if (!TakeSignal(from, sig, &si)) continue;
     if (handler == SIG_DFL_LINUX) {
       if (IsSignalIgnoredByDefault(sig) || IsDiscardedByInit(m->system, sig)) {
         SYS_LOGF("ignoring %s", DescribeSignal(sig));
-        DropSignalSender(sig);
         return 0;
       } else {
         SIG_LOGF("default action is to terminate upon signal %s",
@@ -143,13 +146,12 @@ static int ConsumeSignalImpl(struct Machine *m, int *delivered) {
       }
     } else if (handler == SIG_IGN_LINUX) {
       SYS_LOGF("explicitly ignoring %s", DescribeSignal(sig));
-      DropSignalSender(sig);
       return 0;
     }
     if (delivered) {
       *delivered = sig;
     }
-    DeliverPendingSignal(m, sig);
+    DeliverSignalInfo(m, sig, &si);
     return 0;
   }
   return 0;
@@ -161,129 +163,341 @@ int ConsumeSignal(struct Machine *m, int *delivered) {
   LOCK(&m->system->sig_lock);
   rc = ConsumeSignalImpl(m, delivered);
   UNLOCK(&m->system->sig_lock);
+  // the handler's mask may block a signal that was this thread's to take:
+  // another one takes it now, not when the handler ends
+  if (SharedPendingSignals() & m->sigmask) RouteSharedSignals(m);
   return rc;
 }
 
 // A call's temporary mask is over: a signal only it was blocking is due now,
 // whether it waits for this thread or for the process.
 void CheckUnmasked(struct Machine *m) {
-  if ((m->signals | SharedPendingSignals()) & ~m->sigmask) {
+  if (DueSignals(m)) {
     atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
   }
 }
 
-void EnqueueSignal(struct Machine *m, int sig) {
-  if (m && (1 <= sig && sig <= 64)) {
-    m->signals |= (u64)1 << (sig - 1);
-    if ((m->signals & ~m->sigmask)) {
-      atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
-    }
-    SignalfdNotify(sig);  // firebox#7KG
-  }
-}
+////////////////////////////////////////////////////////////////////////////////
+// pending signals
+//
+// Linux keeps two pending sets, the thread's own (tkill) and the process's
+// (kill, a timer, a child's exit), and an entry with the siginfo for every
+// signal in them. So does this (firebox#YD9). A signal of a number below 32
+// that is already pending in a set is dropped, and the first sender's siginfo
+// stays. Real-time signals queue, each with its own, oldest first.
+//
+// Before, siginfo had one record per signal number for the whole process. Of
+// several threads sent one signal, the first took the record and the others
+// were told SI_KERNEL and pid 0. glibc's cancel handler ignores such a signal
+// and pthread_cancel does not send another, so pthread_join never returned.
+//
+// firebox#MQ8: the process's set belongs to no thread. A signal from outside
+// (a child's SIGCHLD, another process's kill) reaches whichever host thread
+// the host picks, and that guest thread may block it while another waits for
+// it, as Bun's waiter thread waits for SIGCHLD while every other thread blocks
+// it. It stays in the process's set until a thread that does not block it
+// takes it: the leader if it can, as in Linux's complete_signal, else any
+// other. A main thread waiting in pause() for its timer would otherwise wait
+// forever while a worker ran the handler. WakeForSharedSignals wakes them.
+//
+// The entries are changed from the host's signal handler too, so they sit in
+// a fixed pool under a lock that is only held with every host signal blocked.
+// It is a leaf: nothing else is locked under it. The bits (Machine::signals,
+// g_sigshared) change only under it, and may be read without.
 
-// firebox#MQ8: process-directed signals no thread has taken yet: Linux's
-// shared pending set. A signal from outside (a child's SIGCHLD, another
-// process's kill) reaches whichever host thread the host picks, and that guest
-// thread may block it while another guest thread waits for it, as Bun's
-// waiter thread waits for SIGCHLD while every other thread blocks it. Before,
-// Blink queued the signal on the interrupted thread regardless, where it sat
-// until that thread unblocked it, often never: Claude Code noticed its Bash
-// tool's exit minutes late, or not at all. Now it is parked here and handed,
-// outside signal context, to a thread that does not block it, or kept until
-// one unblocks it.
+#define kMaxPending 1024
+
+static struct {
+  _Atomic(bool) lock;
+  int used;  // entries of pool ever handed out
+  struct Machine *leader;
+  struct Pending {
+    struct Pending *next;
+    struct Machine *to;  // null for the process
+    int sig;
+    struct SigInfo si;
+  } *first, *spare, pool[kMaxPending];
+} g_pending;
+
 static _Atomic(u64) g_sigshared;
 
-// Async-signal-safe: called from the host signal handler.
-void EnqueueProcessSignal(struct Machine *m, int sig) {
-  u64 bit;
-  if (!(1 <= sig && sig <= 64)) return;
-  bit = (u64)1 << (sig - 1);
-  if (m && !(m->sigmask & bit)) {
-    EnqueueSignal(m, sig);
-    return;
-  }
-  atomic_fetch_or_explicit(&g_sigshared, bit, memory_order_acq_rel);
-  if (m) atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
-  SignalfdNotify(sig);
+void BlockHostSignals(sigset_t *old) {
+  sigset_t all;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, old);
 }
 
-// Discards sig from every thread's pending set and the process's. The
-// caller holds sig_lock.
+static void LockPending(sigset_t *old) {
+  BlockHostSignals(old);
+  while (atomic_exchange_explicit(&g_pending.lock, true,
+                                  memory_order_acquire)) {
+#ifdef HAVE_SCHED_YIELD
+    sched_yield();
+#endif
+  }
+}
+
+static void UnlockPending(const sigset_t *old) {
+  atomic_store_explicit(&g_pending.lock, false, memory_order_release);
+  pthread_sigmask(SIG_SETMASK, old, 0);
+}
+
+static void SetPendingBit(struct Machine *to, u64 bit) {
+  if (to) {
+    to->signals |= bit;
+  } else {
+    atomic_fetch_or_explicit(&g_sigshared, bit, memory_order_acq_rel);
+  }
+}
+
+static void ClearPendingBit(struct Machine *to, u64 bit) {
+  if (to) {
+    to->signals &= ~bit;
+  } else {
+    atomic_fetch_and_explicit(&g_sigshared, ~bit, memory_order_acq_rel);
+  }
+}
+
+static void ReleasePending(struct Pending **link) {
+  struct Pending *p = *link;
+  *link = p->next;
+  p->next = g_pending.spare;
+  g_pending.spare = p;
+}
+
+// Puts sig into a thread's pending set, or the process's when `to` is null.
+// Without siginfo it is the kernel's (SI_KERNEL). Async-signal-safe.
+int QueueSignal(struct Machine *to, int sig, const struct SigInfo *si) {
+  int rc = 0;
+  sigset_t old;
+  struct Pending *p, **link;
+  u64 bit = (u64)1 << (sig - 1);
+  LockPending(&old);
+  if (sig < SIGRTMIN_LINUX &&
+      ((to ? to->signals : SharedPendingSignals()) & bit)) {
+    // it is pending already, and stays the one it is
+  } else {
+    if ((p = g_pending.spare)) {
+      g_pending.spare = p->next;
+    } else if (g_pending.used < kMaxPending) {
+      p = g_pending.pool + g_pending.used++;
+    }
+    if (p) {
+      p->to = to;
+      p->sig = sig;
+      p->next = 0;
+      p->si = si ? *si : (struct SigInfo){.code = SI_KERNEL_LINUX};
+      for (link = &g_pending.first; *link;) link = &(*link)->next;
+      *link = p;
+      SetPendingBit(to, bit);
+    } else if (sig >= SIGRTMIN_LINUX && si && si->code != SI_USER_LINUX) {
+      // Linux's answer when RLIMIT_SIGPENDING is used up
+      errno = EAGAIN;
+      rc = -1;
+    } else {
+      SetPendingBit(to, bit);  // the signal still arrives, without a sender
+    }
+  }
+  UnlockPending(&old);
+  return rc;
+}
+
+// Takes the oldest pending sig out of a set, and tells who sent it. False if
+// there is none, because another thread was faster.
+bool TakeSignal(struct Machine *to, int sig, struct SigInfo *si) {
+  bool got;
+  sigset_t old;
+  struct Pending **link;
+  u64 bit = (u64)1 << (sig - 1);
+  *si = (struct SigInfo){.code = SI_USER_LINUX};
+  LockPending(&old);
+  if ((got = !!((to ? to->signals : SharedPendingSignals()) & bit))) {
+    for (link = &g_pending.first; *link; link = &(*link)->next) {
+      if ((*link)->to == to && (*link)->sig == sig) {
+        *si = (*link)->si;
+        ReleasePending(link);
+        break;
+      }
+    }
+    // real-time signals may have more behind it
+    for (; *link; link = &(*link)->next) {
+      if ((*link)->to == to && (*link)->sig == sig) break;
+    }
+    if (!*link) ClearPendingBit(to, bit);
+  }
+  UnlockPending(&old);
+  return got;
+}
+
+// Discards sig from every thread's pending set and the process's.
 void DropPendingSignal(struct System *s, int sig) {
+  sigset_t old;
   struct Dll *e;
+  struct Pending **link;
   u64 bit = (u64)1 << (sig - 1);
   LOCK(&s->machines_lock);
-  for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
-    MACHINE_CONTAINER(e)->signals &= ~bit;
+  LockPending(&old);
+  for (link = &g_pending.first; *link;) {
+    if ((*link)->sig == sig) {
+      ReleasePending(link);
+    } else {
+      link = &(*link)->next;
+    }
   }
+  for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {
+    ClearPendingBit(MACHINE_CONTAINER(e), bit);
+  }
+  ClearPendingBit(0, bit);
+  UnlockPending(&old);
   UNLOCK(&s->machines_lock);
-  atomic_fetch_and_explicit(&g_sigshared, ~bit, memory_order_acq_rel);
-  DropSignalSender(sig);
+}
+
+// A thread is gone, and what was pending for it alone goes with it.
+void ForgetPendingSignals(struct Machine *m) {
+  sigset_t old;
+  struct Pending **link;
+  LockPending(&old);
+  for (link = &g_pending.first; *link;) {
+    if ((*link)->to == m) {
+      ReleasePending(link);
+    } else {
+      link = &(*link)->next;
+    }
+  }
+  m->signals = 0;
+  if (g_pending.leader == m) g_pending.leader = 0;
+  UnlockPending(&old);
+}
+
+// A fork child starts with no pending signals. It is alone, and the lock may
+// have been held by a thread that exists only in the parent.
+void ClearPendingSignals(struct Machine *m) {
+  sigset_t all, old;
+  sigfillset(&all);
+  pthread_sigmask(SIG_SETMASK, &all, &old);
+  g_pending.first = 0;
+  g_pending.spare = 0;
+  g_pending.used = 0;
+  g_pending.leader = m;
+  m->signals = 0;
+  atomic_store_explicit(&g_sigshared, 0, memory_order_release);
+  UnlockPending(&old);
+}
+
+// execve keeps the caller's signal mask and what is pending for it. The
+// process's own set needs nothing.
+void InheritSignals(struct Machine *m, struct Machine *old) {
+  sigset_t was;
+  struct Pending *p;
+  LockPending(&was);
+  for (p = g_pending.first; p; p = p->next) {
+    if (p->to == old) p->to = m;
+  }
+  m->signals = old->signals;
+  old->signals = 0;
+  UnlockPending(&was);
+  m->sigmask = old->sigmask;
+  CheckUnmasked(m);
 }
 
 u64 SharedPendingSignals(void) {
   return atomic_load_explicit(&g_sigshared, memory_order_acquire);
 }
 
-// Takes the lowest shared pending signal in mask; 0 if none.
-int TakeSharedSignal(u64 mask) {
-  u64 bits, bit;
-  while ((bits = atomic_load_explicit(&g_sigshared, memory_order_acquire) &
-                 mask)) {
-    bit = bits & -bits;
-    if (atomic_fetch_and_explicit(&g_sigshared, ~bit, memory_order_acq_rel) &
-        bit) {
-      return bsf(bit) + 1;
+// The process's pending signals that this thread is to take: those it does not
+// block, less those the leader takes.
+static u64 SharedDueSignals(struct Machine *m) {
+  u64 due;
+  sigset_t old;
+  if ((due = SharedPendingSignals() & ~m->sigmask)) {
+    LockPending(&old);
+    if (g_pending.leader && g_pending.leader != m) {
+      due &= g_pending.leader->sigmask;
     }
+    UnlockPending(&old);
+  }
+  return due;
+}
+
+// The signals this thread would take now, from its own set and the process's.
+u64 DueSignals(struct Machine *m) {
+  return (m->signals & ~m->sigmask) | SharedDueSignals(m);
+}
+
+// The thread whose id is the process's.
+void SetSignalLeader(struct Machine *m) {
+  sigset_t old;
+  LockPending(&old);
+  g_pending.leader = m;
+  UnlockPending(&old);
+}
+
+// Takes the lowest process-directed pending signal in mask; 0 if none.
+int TakeSharedSignal(u64 mask, struct SigInfo *si) {
+  int sig;
+  u64 bits;
+  while ((bits = SharedPendingSignals() & mask)) {
+    sig = bsf(bits) + 1;
+    if (TakeSignal(0, sig, si)) return sig;
   }
   return 0;
 }
 
-// A fork child starts with no pending signals.
-void ClearSharedSignals(void) {
-  atomic_store_explicit(&g_sigshared, 0, memory_order_release);
+int EnqueueSignal(struct Machine *m, int sig, const struct SigInfo *si) {
+  if (!m || !(1 <= sig && sig <= 64)) return 0;
+  if (QueueSignal(m, sig, si) == -1) return -1;
+  if ((m->signals & ~m->sigmask)) {
+    atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
+  }
+  SignalfdNotify(sig);  // firebox#7KG
+  return 0;
 }
 
-static void TakeInto(struct Machine *m, u64 want) {
-  u64 got;
-  int sig;
-  got = atomic_fetch_and_explicit(&g_sigshared, ~want, memory_order_acq_rel) &
-        want;
-  while (got) {
-    sig = bsf(got) + 1;
-    got &= got - 1;
-    EnqueueSignal(m, sig);
-  }
+// Async-signal-safe: called from the host signal handler. The thread it
+// interrupted takes the signal, or finds one that will.
+int EnqueueProcessSignal(struct Machine *m, int sig, const struct SigInfo *si) {
+  if (!(1 <= sig && sig <= 64)) return 0;
+  if (QueueSignal(0, sig, si) == -1) return -1;
+  if (m) atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
+  SignalfdNotify(sig);
+  return 0;
 }
 
-// Hands the shared pending signals to threads that do not block them: this
-// one first, then any other, which is woken the way tkill wakes it. Not
-// async-signal-safe (takes machines_lock).
-void RouteSharedSignals(struct Machine *m) {
-  u64 want;
-  struct Dll *e;
-  struct Machine *m2;
-  if (!atomic_load_explicit(&g_sigshared, memory_order_acquire)) return;
-  if ((want = atomic_load_explicit(&g_sigshared, memory_order_acquire) &
-              ~m->sigmask)) {
-    TakeInto(m, want);
-  }
-  if (!atomic_load_explicit(&g_sigshared, memory_order_acquire)) return;
+// Wakes, for each of the process's pending signals in `want`, one thread that
+// does not block it, the way tkill wakes it: the leader if it can take it, as
+// Linux's complete_signal does. The caller holds machines_lock.
+void WakeForSharedSignals(struct System *s, struct Machine *except, u64 want) {
 #ifdef HAVE_THREADS
-  LOCK(&m->system->machines_lock);
-  for (e = dll_first(m->system->machines); e;
-       e = dll_next(m->system->machines, e)) {
-    m2 = MACHINE_CONTAINER(e);
-    if (m2 == m) continue;
-    if ((want = atomic_load_explicit(&g_sigshared, memory_order_acquire) &
-                ~m2->sigmask)) {
-      TakeInto(m2, want);
-      pthread_kill(m2->thread, SIGSYS);
+  u64 mine;
+  int leader;
+  struct Dll *e;
+  struct Machine *m;
+  for (leader = 1; leader >= 0; --leader) {
+    for (e = dll_first(s->machines); e && want; e = dll_next(s->machines, e)) {
+      m = MACHINE_CONTAINER(e);
+      if (m == except || leader != (m->tid == s->pid)) continue;
+      if (!(mine = want & ~m->sigmask)) continue;
+      atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
+      pthread_kill(m->thread, SIGSYS);
+      want &= ~mine;
     }
   }
-  UNLOCK(&m->system->machines_lock);
 #endif
+}
+
+// Sees to it that the process's pending signals reach a thread that does not
+// block them: this one, else another. Not async-signal-safe.
+void RouteSharedSignals(struct Machine *m) {
+  u64 want, mine;
+  if (!(want = SharedPendingSignals())) return;
+  if ((mine = SharedDueSignals(m))) {
+    atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
+    want &= ~mine;
+  }
+  if (!want) return;
+  LOCK(&m->system->machines_lock);
+  WakeForSharedSignals(m->system, m, want);
+  UNLOCK(&m->system->machines_lock);
 }
 
 // The flag goes down before the look, and up again if there was something, so
@@ -303,7 +517,7 @@ void CheckForSignals(struct Machine *m) {
     m->selfmodifying = false;
     atomic_store_explicit(&m->attention, true, memory_order_release);
 #endif
-  } else if (m->signals & ~m->sigmask) {
+  } else if (DueSignals(m)) {
     atomic_store_explicit(&m->attention, true, memory_order_release);
     if ((sig = ConsumeSignal(m, 0))) {
       TerminateSignal(m, sig, 0);

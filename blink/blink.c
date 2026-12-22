@@ -271,6 +271,7 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
     }
     memcpy(m->system->rlim, old->system->rlim, sizeof(old->system->rlim));
     m->system->dflcaught = old->system->dflcaught;  // firebox#PME
+    InheritSignals(m, old);
     LoadProgram(m, execfn, prog, argv, envp, NULL);
     m->system->fds.list = old->system->fds.list;
     old->system->fds.list = 0;

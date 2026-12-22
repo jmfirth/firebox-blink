@@ -123,6 +123,7 @@ enum OsService {
   kOs_getsid = 0x07C,
   kOs_rt_sigpending = 0x07F,
   kOs_rt_sigtimedwait = 0x080,
+  kOs_rt_sigqueueinfo = 0x081,
   kOs_rt_sigsuspend = 0x082,
   kOs_sigaltstack = 0x083,
   kOs_utime = 0x084,
@@ -195,6 +196,7 @@ enum OsService {
   kOs_pipe2 = 0x125,
   kOs_preadv = 0x127,
   kOs_pwritev = 0x128,
+  kOs_rt_tgsigqueueinfo = 0x129,
   kOs_recvmmsg = 0x12B,
   kOs_prlimit = 0x12E,
   kOs_sendmmsg = 0x133,
@@ -240,6 +242,8 @@ struct OsMemory {
   u8* (*pin)(struct Machine*, i64, int);
 };
 
+struct SigInfo;
+
 // Installed on System before loading a program. Threads share the
 // immutable ABI, never a syscall argument buffer.
 struct OsAbi {
@@ -268,8 +272,8 @@ struct OsAbi {
   int (*peek_action)(struct Machine*, i64, struct OsAction*);
   int (*put_action)(struct Machine*, i64, const struct OsAction*);
   int (*validate_handler)(struct Machine*, const struct OsAction*);
-  int (*put_info)(struct Machine*, i64, int, int, int, int, int);
-  void (*deliver)(struct Machine*, int, int, int, int, int);
+  int (*put_info)(struct Machine*, i64, int, const struct SigInfo*);
+  void (*deliver)(struct Machine*, int, const struct SigInfo*);
   void (*restore)(struct Machine*);
   // The smallest alternate stack sigaltstack accepts: the architecture's
   // MINSIGSTKSZ, sized to hold its signal frame.

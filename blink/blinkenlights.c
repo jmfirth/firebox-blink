@@ -818,7 +818,7 @@ static void OnSigSys(int sig) {
 }
 
 static void OnSigWinch(int sig, siginfo_t *si, void *uc) {
-  EnqueueSignal(m, SIGWINCH_LINUX);
+  EnqueueSignal(m, SIGWINCH_LINUX, 0);
   action |= WINCHED;
 }
 
@@ -854,7 +854,7 @@ static void OnSigCont(int sig, siginfo_t *si, void *uc) {
     TuiRejuvinate();
     Redraw(true);
   }
-  EnqueueSignal(m, SIGCONT);
+  EnqueueSignal(m, SIGCONT, 0);
 }
 
 static void ResolveBreakpoints(void) {
@@ -3264,7 +3264,7 @@ static void Exec(void) {
             break;
           } else {
             action &= ~INT;
-            EnqueueSignal(m, SIGINT_LINUX);
+            EnqueueSignal(m, SIGINT_LINUX, 0);
           }
         }
       }
@@ -3365,7 +3365,7 @@ static void Tui(void) {
                        SIG_DFL_LINUX &&
                    m->system->hands[SIGINT_LINUX - 1].handler !=
                        SIG_IGN_LINUX) {
-          EnqueueSignal(m, SIGINT_LINUX);
+          EnqueueSignal(m, SIGINT_LINUX, 0);
           action |= STEP;
         } else {
           SetStatus("press q to quit");
@@ -3416,7 +3416,7 @@ static void Tui(void) {
             writesize = m->writesize;
           }
           ScrollMemoryViews();
-          if (m->signals & ~m->sigmask) {
+          if (DueSignals(m)) {
             if ((sig = ConsumeSignal(m, 0))) {
               exit(128 + sig);
             }

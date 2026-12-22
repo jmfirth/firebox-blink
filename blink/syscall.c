@@ -235,7 +235,7 @@ int SettleSignals(struct Machine *m, bool claim) {
     sig = ConsumeSignal(m, &found);
     m->claiming = false;
     if (sig) TerminateSignal(m, sig, 0);
-  } while (!found && (m->signals & ~m->sigmask));
+  } while (!found && DueSignals(m));
   return found;
 }
 
@@ -379,6 +379,7 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
     SysExitGroup(m, rc);
   } else {
     ClearChildTid(m);
+    BlockHostSignals(0);  // the host is to give them to another thread
     FreeMachine(m);
     pthread_exit(0);
   }
@@ -389,6 +390,7 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
 
 static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
   int pid, newpid = 0;
+  sigset_t oldmask;
   _Atomic(int) *ctid_ptr;
   unassert(!m->path.jb);
 #ifdef BLINK_A64
@@ -424,6 +426,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     LOCK(&g_ptelock);
 #endif
   }
+  // A signal may be sent to the child as soon as it exists. The host keeps it
+  // until the child has cleared what it inherited from its parent.
+  BlockHostSignals(&oldmask);
   pid = fork();
 #ifdef __HAIKU__
   // haiku wipes tls after fork() in child
@@ -466,7 +471,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
              m->system->pid, m->tid, newpid, newpid);
     m->tid = m->system->pid = newpid;
     m->system->isfork = true;
-    ClearSharedSignals();  // a fork child starts with none pending
+    ClearPendingSignals(m);  // a fork child starts with none pending
     RemoveOtherThreads(m->system);
     // a vfork child shares its parent's memory on Linux, so the advice
     // about what a child inherits applies only to a real fork
@@ -486,6 +491,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
       }
     }
   }
+  unassert(!pthread_sigmask(SIG_SETMASK, &oldmask, 0));
   return pid;
 }
 
@@ -503,6 +509,7 @@ static void *OnSpawn(void *arg) {
   struct Machine *m = (struct Machine *)arg;
   THR_LOGF("pid=%d tid=%d OnSpawn", m->system->pid, m->tid);
   m->thread = pthread_self();
+  g_machine = m;  // for the host's signal handler, from the next line on
   if (!(rc = sigsetjmp(m->onhalt, 1))) {
     m->canhalt = true;
     unassert(!pthread_sigmask(SIG_SETMASK, &m->spawn_sigmask, 0));
@@ -579,6 +586,12 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
   if (flags & CLONE_CHILD_SETTID_LINUX) {
     atomic_store_explicit(ctid_ptr, Little32(tid), memory_order_release);
   }
+  // Before the thread runs, as on Linux. glibc has its id stored and, at its
+  // exit, cleared in the same word. Stored after the start, it could come
+  // after the exit, and pthread_join waited for a thread that was gone.
+  if (flags & CLONE_PARENT_SETTID_LINUX) {
+    atomic_store_explicit(ptid_ptr, Little32(tid), memory_order_release);
+  }
   m->system->abi->result(m2, 0);
   m->system->abi->set_stack(m2, stack);
   m2->spawn_sigmask = oldss;
@@ -590,9 +603,6 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
     FreeMachine(m2);
     unassert(!pthread_sigmask(SIG_SETMASK, &oldss, 0));
     return eagain();
-  }
-  if (flags & CLONE_PARENT_SETTID_LINUX) {
-    atomic_store_explicit(ptid_ptr, Little32(tid), memory_order_release);
   }
   unassert(!pthread_sigmask(SIG_SETMASK, &oldss, 0));
   return tid;
@@ -2362,9 +2372,10 @@ static i64 HandleSigpipe(struct Machine *m, i64 rc, int flags) {
     // signal is never ignored at generation, SIG_IGN included: the
     // disposition is applied when it is delivered (ConsumeSignal drops it).
     LOCK(&m->system->sig_lock);
-    RecordSignalSender(SIGPIPE_LINUX, SI_USER_LINUX, m->system->pid, getuid(),
-                       0);
-    EnqueueSignal(m, SIGPIPE_LINUX);
+    EnqueueSignal(m, SIGPIPE_LINUX,
+                  &(struct SigInfo){.code = SI_USER_LINUX,
+                                    .pid = m->system->pid,
+                                    .uid = getuid()});
     UNLOCK(&m->system->sig_lock);
     errno = EPIPE;
   } else if (rc == -1 && errno == EPIPE && !(flags & MSG_NOSIGNAL_LINUX)) {
@@ -2383,8 +2394,10 @@ static i64 HandleSigpipe(struct Machine *m, i64 rc, int flags) {
         m->interrupted = true;
         m->system->abi->result(m, -EPIPE_LINUX);
         // Linux sends it as the writer itself would (SI_USER, our pid)
-        DeliverSignalInfo(m, SIGPIPE_LINUX, SI_USER_LINUX, m->system->pid,
-                          getuid(), 0);
+        DeliverSignalInfo(m, SIGPIPE_LINUX,
+                          &(struct SigInfo){.code = SI_USER_LINUX,
+                                            .pid = m->system->pid,
+                                            .uid = getuid()});
         break;
     }
     UNLOCK(&m->system->sig_lock);
@@ -4738,21 +4751,25 @@ static ssize_t SysGetrandom(struct Machine *m, i64 a, size_t n, int f) {
 }
 
 void OnSignal(int sig, siginfo_t *si, void *uc) {
-  SIG_LOGF("OnSignal(%s)", DescribeSignal(UnXlatSignal(sig)));
-  // a sender Blink recorded itself (a self-directed kill or tkill) is
-  // exact and kept; otherwise report what the host saw (firebox#QBB)
+  struct SigInfo info = {.code = SI_KERNEL_LINUX};
+  int gsig = UnXlatSignal(sig);
+  SIG_LOGF("OnSignal(%s)", DescribeSignal(gsig));
+  // the guest is told what the host saw (firebox#QBB)
   if (si) {
-    int gsig = UnXlatSignal(sig), code = UnXlatSiCode(gsig, si->si_code);
-    int status = 0;
+    info.code = UnXlatSiCode(gsig, si->si_code);
+    info.pid = si->si_pid;
+    info.uid = si->si_uid;
     if (sig == SIGCHLD) {
-      status = code == CLD_EXITED_LINUX ? si->si_status
-                                        : UnXlatSignal(si->si_status);
+      info.value = (u32)(info.code == CLD_EXITED_LINUX
+                             ? si->si_status
+                             : UnXlatSignal(si->si_status));
+    } else if (info.code == SI_QUEUE_LINUX) {
+      info.value = (uintptr_t)si->si_value.sival_ptr;
     }
-    RecordHostSignalSender(gsig, code, si->si_pid, si->si_uid, status);
   }
   // firebox#MQ8: a host signal is process-directed; it goes to a guest thread
   // that does not block it, not simply to the one the host interrupted
-  EnqueueProcessSignal(g_machine, UnXlatSignal(sig));
+  EnqueueProcessSignal(g_machine, gsig, &info);
 }
 
 // Gives the host the disposition that makes the guest's come true. The guest
@@ -5128,15 +5145,15 @@ static int SysSigsuspend(struct Machine *m, i64 maskaddr, i64 sigsetsize) {
 
 // The lowest signal of `set` pending for this thread, or else for the
 // process (firebox#MQ8's shared set), taken out of the pending set.
-static int TakeWaitedSignal(struct Machine *m, u64 set) {
+static int TakeWaitedSignal(struct Machine *m, u64 set, struct SigInfo *si) {
   int sig = 0;
   u64 bits;
   LOCK(&m->system->sig_lock);
   if ((bits = m->signals & set)) {
     sig = bsf(bits) + 1;
-    m->signals &= ~((u64)1 << (sig - 1));
+    TakeSignal(m, sig, si);
   } else {
-    sig = TakeSharedSignal(set);
+    sig = TakeSharedSignal(set, si);
   }
   UNLOCK(&m->system->sig_lock);
   return sig;
@@ -5145,8 +5162,7 @@ static int TakeWaitedSignal(struct Machine *m, u64 set) {
 // rt_sigtimedwait (firebox#PME): takes a pending signal of `set` without
 // running its handler, waiting up to the timeout for one to arrive. A signal
 // outside the set that is delivered meanwhile ends the wait with EINTR, after
-// its handler ran. Blink keeps one pending instance per signal, so two sends
-// of one signal before the wait are one, as for a classic signal on Linux.
+// its handler ran.
 // The wait sleeps in steps, so a process-directed signal the host handed to
 // another thread is seen within one step. Before, this was ENOSYS, and so was
 // every sigtimedwait, sigwaitinfo and sigwait.
@@ -5154,7 +5170,8 @@ static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
                            i64 tsaddr, u64 sigsetsize) {
   u64 set;
   u8 word[8];
-  int sig, code, pid, uid, status;
+  int sig;
+  struct SigInfo si;
   struct timespec ts, now, wait, deadline;
   if (sigsetsize != 8) return einval();
   if (OsCopyIn(m, word, setaddr, 8) == -1) return -1;
@@ -5167,7 +5184,7 @@ static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
     deadline = GetMaxTime();
   }
   CatchBlockedDefaults(m, set);  // a waited-for signal must reach Blink
-  while (!(sig = TakeWaitedSignal(m, set))) {
+  while (!(sig = TakeWaitedSignal(m, set, &si))) {
     if (CheckInterrupt(m, false)) return -1;
     if (CompareTime((now = GetTime()), deadline) >= 0) return eagain();
     wait = SubtractTime(deadline, now);
@@ -5176,10 +5193,8 @@ static int SysSigtimedwait(struct Machine *m, i64 setaddr, i64 infoaddr,
     }
     nanosleep(&wait, 0);
   }
-  GetSignalSender(sig, &code, &pid, &uid, &status);  // taken with the signal
-  if (infoaddr) {
-    if (m->system->abi->put_info(m, infoaddr, sig, code, pid, uid, status) == -1)
-      return -1;
+  if (infoaddr && m->system->abi->put_info(m, infoaddr, sig, &si) == -1) {
+    return -1;
   }
   return sig;
 }
@@ -5930,13 +5945,22 @@ static int SysPpoll(struct Machine *m, i64 fdsaddr, u64 nfds, i64 timeoutaddr,
   return rc;
 }
 
+// Enters the handlers of all signals that are due, at the exit of a call that
+// succeeded. Each frame holds the state below it, the call's result included,
+// so the result must not be written over the handler's argument.
+static void DeliverDueSignals(struct Machine *m) {
+  m->system->abi->result(m, 0);
+  while (SettleSignals(m, false)) {
+    m->interrupted = true;
+  }
+}
+
 static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
                           i64 oldsetaddr, u64 sigsetsize) {
   u64 set;
   u8 word[8];
   sigset_t ss;
   const u8 *neu;
-  int sig, delivered;
   if (sigsetsize != 8) {
     return einval();
   }
@@ -5977,95 +6001,15 @@ static int SysSigprocmask(struct Machine *m, int how, i64 setaddr,
     CatchBlockedDefaults(m, m->sigmask);  // firebox#PME
     RouteSharedSignals(m);  // firebox#MQ8: a shared pending one may be ours now
   }
-  m->system->abi->result(m, 0);
-  for (;;) {
-    if ((sig = ConsumeSignal(m, &delivered))) {
-      TerminateSignal(m, sig, 0);
-    }
-    if (!delivered) break;
-    // Each frame holds the state below it, this call's result included,
-    // so the result must not be written over the handler's argument.
-    m->interrupted = true;
-  }
+  DeliverDueSignals(m);
   return 0;
 }
 
 static int SysSigpending(struct Machine *m, i64 setaddr) {
   u8 word[8];
   // the thread's own pending signals and the process's (firebox#MQ8)
-  Write64(word, m->signals | SharedPendingSignals());
+  Write64(word, (m->signals | SharedPendingSignals()) & m->sigmask);
   return OsCopyOut(m, setaddr, word, 8);
-}
-
-static int SendSignalToThread(struct Machine *, int, int, int);
-
-#ifdef HAVE_THREADS
-// Picks the thread a signal sent to this process goes to, as Linux's
-// complete_signal does: the leader if it does not block the signal, else the
-// calling thread, else another thread that does not. Returns 0 when every
-// thread blocks it: it is then pending for the process, not for one thread
-// (firebox#NA6), so any thread's sigpending, sigwait or signalfd sees it.
-static int PickSignalThread(struct Machine *m, int sig) {
-  int tid = 0;
-  struct Dll *e;
-  struct Machine *m2;
-  u64 bit = (u64)1 << (sig - 1);
-  // Linux's complete_signal: kill(getpid()) names the thread-group leader,
-  // which takes it if it does not block it; then the caller (firebox#PME:
-  // the caller went first, so a thread's kill(getpid()) never interrupted
-  // the main thread's sigtimedwait as it does on Linux)
-  LOCK(&m->system->machines_lock);
-  for (e = dll_first(m->system->machines); e;
-       e = dll_next(m->system->machines, e)) {
-    m2 = MACHINE_CONTAINER(e);
-    if (m2->tid == m->system->pid && !(m2->sigmask & bit)) {
-      UNLOCK(&m->system->machines_lock);
-      return m2->tid;
-    }
-  }
-  UNLOCK(&m->system->machines_lock);
-  if (!(m->sigmask & bit)) return m->tid;
-  LOCK(&m->system->machines_lock);
-  for (e = dll_first(m->system->machines); e;
-       e = dll_next(m->system->machines, e)) {
-    m2 = MACHINE_CONTAINER(e);
-    if (!(m2->sigmask & bit)) {
-      tid = m2->tid;
-      break;
-    }
-  }
-  UNLOCK(&m->system->machines_lock);
-  return tid;
-}
-#endif
-
-static int SysKill(struct Machine *m, int pid, int sig) {
-  if (sig && (pid == m->system->pid || pid == 0 || pid == -1)) {
-    RecordSignalSender(sig, SI_USER_LINUX, m->system->pid, getuid(), 0);
-  }
-#ifdef HAVE_THREADS
-  // A signal this process sends itself is routed by Blink, not the host:
-  // the host may hand it to any of its threads, including one whose guest
-  // thread has already exited (it is then lost) or one that cannot wake the
-  // thread that should take it (firebox#7KG). Stop, kill and the job-control
-  // signals keep the host path, which acts on the whole process. The signals
-  // Blink keeps for itself on the host (SEGV, PIPE, FPE, ...) are routed here
-  // too (firebox#NA6): on the host path SIGPIPE was ignored and SIGFPE had no
-  // handler, so `trap ... PIPE; kill -PIPE $$` never ran the trap.
-  if (sig && pid == m->system->pid && sig != SIGKILL_LINUX &&
-      sig != SIGSTOP_LINUX && sig != SIGCONT_LINUX && sig != SIGTSTP_LINUX &&
-      sig != SIGTTIN_LINUX && sig != SIGTTOU_LINUX) {
-    int tid;
-    if ((tid = PickSignalThread(m, sig))) {
-      return SendSignalToThread(m, tid, sig, SI_USER_LINUX);
-    }
-    // every thread blocks it: the process's shared pending set (the sender
-    // is recorded above), as a signal from another process would be
-    EnqueueProcessSignal(m, sig);
-    return 0;
-  }
-#endif
-  return kill(pid, sig ? XlatSignal(sig) : 0);
 }
 
 static bool IsValidThreadId(struct System *s, int tid) {
@@ -6073,110 +6017,177 @@ static bool IsValidThreadId(struct System *s, int tid) {
          (kMinThreadId <= tid && tid < kMinThreadId + kMaxThreadIds);
 }
 
-// tkill, and kill() of this process once routed to a thread; code is the
-// si_code the receiver sees (SI_TKILL or SI_USER)
-static int SendSignalToThread(struct Machine *m, int tid, int sig, int code) {
-#if defined(HAVE_FORK) || defined(HAVE_THREADS)
-  bool found;
-  int rc, err;
-  if (tid < 0) return einval();
-  if (!(0 <= sig && sig <= 64)) {
-    LOGF("tkill(%d, %d) failed due to bogus signal", tid, sig);
-    return einval();
-  }
-  if (sig) RecordSignalSender(sig, code, m->system->pid, getuid(), 0);
-  // trigger signal immediately if possible
+// Sends sig to a thread of this process, into its own pending set.
+static int SendSignalToThread(struct Machine *m, int tid, int sig,
+                              const struct SigInfo *si) {
+#ifdef HAVE_THREADS
+  int err = 0;
+  bool found = false;
+  struct Dll *e;
+  struct Machine *m2;
+#endif
   if (tid == m->tid) {
+    if (!sig) return 0;
     if (sig == SIGSTOP_LINUX || sig == SIGKILL_LINUX) {
       return raise(XlatSignal(sig));
-    } else if (~m->sigmask & ((u64)1 << (sig - 1))) {
-      LOCK(&m->system->sig_lock);
-      switch (m->system->hands[sig - 1].handler) {
-        case SIG_DFL_LINUX:
-          if (!IsSignalIgnoredByDefault(sig) &&
-              !IsDiscardedByInit(m->system, sig)) {  // firebox#NA6
-            UNLOCK(&m->system->sig_lock);
-            TerminateSignal(m, sig, 0);
-            return 0;
-          }
-          // fallthrough
-        case SIG_IGN_LINUX:
-          DropSignalSender(sig);
-          rc = 0;
-          break;
-        default:
-          m->system->abi->result(m, 0);
-          m->interrupted = true;
-          DeliverPendingSignal(m, sig);
-          rc = -1;
-          break;
-      }
-      UNLOCK(&m->system->sig_lock);
-      return rc;
-    } else {
-      EnqueueSignal(m, sig);  // blocked: pending, and seen by signalfd
-      return 0;
     }
-  }
-  if (!IsValidThreadId(m->system, tid)) {
-    LOGF("tkill(%d, %d) failed due to bogus thread id", tid, sig);
-    return esrch();
-  }
-  err = 0;
-  found = 0;
-#ifndef DISABLE_THREADS
-  {
-    struct Dll *e;
-    LOCK(&m->system->machines_lock);
-    for (e = dll_first(m->system->machines); e;
-         e = dll_next(m->system->machines, e)) {
-      struct Machine *m2;
-      m2 = MACHINE_CONTAINER(e);
-      if (m2->tid == tid) {
-        if (sig == SIGKILL_LINUX || sig == SIGSTOP_LINUX) {
-          // firebox#NA6: these act on the whole process, and only the host
-          // knows whether it may (a namespace's init discards both when they
-          // come from inside it). Queued here, the target took the default
-          // action itself: it killed its siblings, freed its machine, and
-          // re-raised into a host that discarded the signal for pid 1, so the
-          // run ended as SIGSEGV. As the calling-thread case does, after the
-          // thread id has been checked.
-          found = true;
-          break;
-        }
-        if (sig) {
-          EnqueueSignal(m2, sig);
-          err = pthread_kill(m2->thread, SIGSYS);
-        } else {
-          err = pthread_kill(m2->thread, 0);
-        }
-        found = true;
-        break;
-      }
-    }
-    UNLOCK(&m->system->machines_lock);
-  }
-#endif
-  if (!found) {
-    // the sender is recorded already
-    return kill(tid, sig ? XlatSignal(sig) : 0);
-  }
-  if (sig == SIGKILL_LINUX || sig == SIGSTOP_LINUX) {
-    return kill(m->system->pid, XlatSignal(sig));
-  }
-  if (!err) {
+    if (QueueSignal(m, sig, si) == -1) return -1;
+    SignalfdNotify(sig);
+    // its handler is entered before the call returns, unless it is blocked
+    if (~m->sigmask & ((u64)1 << (sig - 1))) DeliverDueSignals(m);
     return 0;
-  } else {
+  }
+#ifdef HAVE_THREADS
+  LOCK(&m->system->machines_lock);
+  for (e = dll_first(m->system->machines); e;
+       e = dll_next(m->system->machines, e)) {
+    m2 = MACHINE_CONTAINER(e);
+    if (m2->tid != tid) continue;
+    found = true;
+    // firebox#NA6: these act on the whole process, and only the host
+    // knows whether it may (a namespace's init discards both when they
+    // come from inside it). Queued here, the target took the default
+    // action itself: it killed its siblings, freed its machine, and
+    // re-raised into a host that discarded the signal for pid 1, so the
+    // run ended as SIGSEGV. As the calling-thread case does, after the
+    // thread id has been checked.
+    if (sig == SIGKILL_LINUX || sig == SIGSTOP_LINUX) break;
+    if (!sig) {
+      err = pthread_kill(m2->thread, 0);
+    } else if (QueueSignal(m2, sig, si) == -1) {
+      err = errno;
+    } else {
+      atomic_store_explicit(&m2->attention, true, memory_order_seq_cst);
+      SignalfdNotify(sig);
+      err = pthread_kill(m2->thread, SIGSYS);
+    }
+    break;
+  }
+  UNLOCK(&m->system->machines_lock);
+  if (found) {
+    if (sig == SIGKILL_LINUX || sig == SIGSTOP_LINUX) {
+      return kill(m->system->pid, XlatSignal(sig));
+    }
+    if (!err) return 0;
     errno = err;
     return -1;
   }
+#endif
+  // the leader exits before its process: it stays a zombie, which any signal
+  // can be sent to
+  return tid == m->system->pid ? 0 : esrch();
+}
+
+// A signal this process sends itself is routed by Blink, not the host:
+// the host may hand it to any of its threads, including one whose guest
+// thread has already exited (it is then lost) or one that cannot wake the
+// thread that should take it (firebox#7KG). Stop, kill and the job-control
+// signals keep the host path, which acts on the whole process. The signals
+// Blink keeps for itself on the host (SEGV, PIPE, FPE, ...) are routed here
+// too (firebox#NA6): on the host path SIGPIPE was ignored and SIGFPE had no
+// handler, so `trap ... PIPE; kill -PIPE $$` never ran the trap.
+static bool IsRoutedByBlink(struct Machine *m, int pid, int sig) {
+#ifdef HAVE_THREADS
+  return pid == m->system->pid && 1 <= sig && sig <= 64 &&
+         sig != SIGKILL_LINUX && sig != SIGSTOP_LINUX && sig != SIGCONT_LINUX &&
+         sig != SIGTSTP_LINUX && sig != SIGTTIN_LINUX && sig != SIGTTOU_LINUX;
 #else
-  return SysKill(m, tid, sig);
-#endif /* HAVE_THREADS */
+  return false;
+#endif
+}
+
+// Sends a signal to this process. It is pending for the process before a
+// thread is chosen, so it can't be lost with a thread that exits.
+static int SendSignalToProcess(struct Machine *m, int sig,
+                               const struct SigInfo *si) {
+  if (QueueSignal(0, sig, si) == -1) return -1;
+  SignalfdNotify(sig);
+  if (DueSignals(m) & ((u64)1 << (sig - 1))) {
+    // its handler is entered before the call returns
+    DeliverDueSignals(m);
+  } else {
+    LOCK(&m->system->machines_lock);
+    WakeForSharedSignals(m->system, m, (u64)1 << (sig - 1));
+    UNLOCK(&m->system->machines_lock);
+  }
+  return 0;
+}
+
+static int SysKill(struct Machine *m, int pid, int sig) {
+  if (IsRoutedByBlink(m, pid, sig)) {
+    return SendSignalToProcess(m, sig,
+                               &(struct SigInfo){.code = SI_USER_LINUX,
+                                                 .pid = m->system->pid,
+                                                 .uid = getuid()});
+  }
+  return kill(pid, sig ? XlatSignal(sig) : 0);
 }
 
 static int SysTkill(struct Machine *m, int tid, int sig) {
-  return SendSignalToThread(m, tid, sig, SI_TKILL_LINUX);
+  if (tid < 1) return einval();
+  if (!(0 <= sig && sig <= 64)) return einval();
+  if (tid != m->tid && !IsValidThreadId(m->system, tid)) return esrch();
+  return SendSignalToThread(m, tid, sig,
+                            &(struct SigInfo){.code = SI_TKILL_LINUX,
+                                              .pid = m->system->pid,
+                                              .uid = getuid()});
+}
+
+// The siginfo of sigqueue() and pthread_sigqueue(). Only its own process may
+// be told that the kernel, kill() or tkill() sent a signal.
+static int LoadSigInfo(struct Machine *m, int pid, i64 addr,
+                       struct SigInfo *si) {
+  u8 b[128];
+  if (OsCopyIn(m, b, addr, sizeof(b)) == -1) return -1;
+  si->err = Read32(b + 4);
+  si->code = Read32(b + 8);
+  si->pid = Read32(b + 16);
+  si->uid = Read32(b + 20);
+  si->value = Read64(b + 24);
+  if ((si->code >= 0 || si->code == SI_TKILL_LINUX) && pid != m->system->pid) {
+    return eperm();
+  }
+  return 0;
+}
+
+// To another process the host carries it, as SI_QUEUE from this one: with the
+// value as wide as the host's pointer, and no other si_code.
+static int QueueToOtherProcess(int pid, int sig, const struct SigInfo *si) {
+#if defined(__linux__) || defined(__wasi__)
+  int syssig = 0;
+  union sigval v;
+  if (si->code != SI_QUEUE_LINUX) {
+    LOGF("si_code %d can't be sent to another process", si->code);
+    return enosys();
+  }
+  if (sig && (syssig = XlatSignal(sig)) == -1) return -1;
+  v.sival_ptr = (void *)(uintptr_t)si->value;
+  return sigqueue(pid, syssig, v);
+#else
+  return enosys();
+#endif
+}
+
+static int SysSigqueueinfo(struct Machine *m, int pid, int sig, i64 addr) {
+  struct SigInfo si;
+  if (LoadSigInfo(m, pid, addr, &si) == -1) return -1;
+  if (!(0 <= sig && sig <= 64)) return einval();
+  if (IsRoutedByBlink(m, pid, sig)) return SendSignalToProcess(m, sig, &si);
+  return QueueToOtherProcess(pid, sig, &si);
+}
+
+static int SysTgsigqueueinfo(struct Machine *m, int pid, int tid, int sig,
+                             i64 addr) {
+  struct SigInfo si;
+  if (pid < 1 || tid < 1) return einval();
+  if (LoadSigInfo(m, pid, addr, &si) == -1) return -1;
+  if (!(0 <= sig && sig <= 64)) return einval();
+  if (pid == m->system->pid) return SendSignalToThread(m, tid, sig, &si);
+  // the host reaches another process's leader through the process, and has no
+  // call for its other threads
+  if (tid == pid) return QueueToOtherProcess(pid, sig, &si);
+  if (kill(pid, 0) == -1) return -1;
+  return enosys();
 }
 
 static int SysTgkill(struct Machine *m, int pid, int tid, int sig) {
@@ -6813,6 +6824,8 @@ void OsSyscall(struct Machine *m, const struct OsCall *call,
     SYSCALL(2, setregid, SysSetregid, STRACE_SETREGID);
     SYSCALL(2, rt_sigsuspend, SysSigsuspend, STRACE_SIGSUSPEND);
     SYSCALL(4, rt_sigtimedwait, SysSigtimedwait, STRACE_4);
+    SYSCALL(3, rt_sigqueueinfo, SysSigqueueinfo, STRACE_3);
+    SYSCALL(4, rt_tgsigqueueinfo, SysTgsigqueueinfo, STRACE_4);
     SYSCALL(2, sigaltstack, SysSigaltstack, STRACE_2);
     SYSCALL(3, mknod, SysMknod, STRACE_3);
     SYSCALL(2, arch_prctl, abi->arch_prctl, STRACE_2);

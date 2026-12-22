@@ -107,6 +107,7 @@ static enum OsService Decode(u64 n) {
     case 135: return kOs_rt_sigprocmask;
     case 136: return kOs_rt_sigpending;
     case 137: return kOs_rt_sigtimedwait;
+    case 138: return kOs_rt_sigqueueinfo;
     case 139: return kOs_rt_sigreturn;
     case 140: return kOs_setpriority;
     case 141: return kOs_getpriority;
@@ -165,6 +166,7 @@ static enum OsService Decode(u64 n) {
     case 226: return kOs_mprotect;
     case 227: return kOs_msync;
     case 233: return kOs_madvise;
+    case 240: return kOs_rt_tgsigqueueinfo;
     case 242: return kOs_accept4;
     case 243: return kOs_recvmmsg;
     case 260: return kOs_wait4;
@@ -287,25 +289,25 @@ static int Validate(struct Machine *m, const struct OsAction *a) {
   return 0; // AArch64 defaults to the kernel-supplied trampoline.
 }
 
-static void Info(u8 *p, int sig, int code, int pid, int uid, int status) {
+static void Info(u8 *p, int sig, const struct SigInfo *si) {
   Write32(p, sig);
-  Write32(p + 8, code);
-  Write32(p + 16, pid);
-  Write32(p + 20, uid);
-  if (sig == SIGCHLD_LINUX) Write32(p + 24, status);
+  Write32(p + 4, si->err);
+  Write32(p + 8, si->code);
+  Write32(p + 16, si->pid);
+  Write32(p + 20, si->uid);
+  Write64(p + 24, si->value);
 }
-static int PutInfo(struct Machine *m, i64 addr, int sig, int code, int pid,
-                   int uid, int status) {
+static int PutInfo(struct Machine *m, i64 addr, int sig,
+                   const struct SigInfo *si) {
   u8 info[128] = {0};
-  Info(info, sig, code, pid, uid, status);
+  Info(info, sig, si);
   return OsCopyOut(m, addr, info, sizeof(info));
 }
 
 // rt_sigframe = siginfo, ucontext (176 bytes before uc_mcontext),
 // sigcontext (288 before the aligned extension area), records, terminator.
 enum { Context = 128, Sc = Context + 176, Ext = Sc + 288, Frame = Ext + 4096 };
-static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
-                    int status) {
+static void Deliver(struct Machine *m, int sig, const struct SigInfo *si) {
   // The frame record {x29, x30} sits directly above the frame, and x29
   // points at it, so an unwinder can walk out of the handler.
   u8 frame[Frame + 16] = {0};
@@ -321,8 +323,8 @@ static void Deliver(struct Machine *m, int sig, int code, int pid, int uid,
   // back in x0 (Finish sets m->restartable for exactly that case).
   bool again = m->restartable && (a->flags & SA_RESTART_LINUX);
   m->restartable = false;
-  Info(frame, sig, code, pid, uid, status);
-  if (code > 0 && (sig == SIGILL_LINUX || sig == SIGSEGV_LINUX ||
+  Info(frame, sig, si);
+  if (si->code > 0 && (sig == SIGILL_LINUX || sig == SIGSEGV_LINUX ||
                    sig == SIGBUS_LINUX || sig == SIGTRAP_LINUX ||
                    sig == SIGFPE_LINUX)) {
     Write64(frame + 16, m->faultaddr);
@@ -603,7 +605,10 @@ static void Step(struct Machine *m) {
                (stop.si_code == 2 ? 15 : 7);
     if (stop.signo == SIGBUS_LINUX && stop.si_code == 1)
       m->esr = 0x92000021 | (stop.access == A64_WRITE ? 64 : 0);
-    if (FLAG_strace || stop.signo == SIGILL_LINUX)
+    // a program that handles SIGILL, as one that probes the CPU does, must
+    // not find a line in its output that Linux doesn't print
+    if (FLAG_strace || (stop.signo == SIGILL_LINUX &&
+                        m->system->hands[SIGILL_LINUX - 1].handler <= 1))
       fprintf(stderr, "a64 signal %d pc=%" PRIx64 " addr=%" PRIx64
               " insn=%08x\n", stop.signo, stop.pc, stop.address, stop.instruction);
     DeliverSignalToUser(m, stop.signo, stop.si_code);
