@@ -327,7 +327,7 @@ static void ClearChildTid(struct Machine *m) {
   _Atomic(int) *ctid;
   if (m->ctid) {
     THR_LOGF("ClearChildTid(%#" PRIx64 ")", m->ctid);
-    if ((ctid = (_Atomic(int) *)OsWord(m, m->ctid))) {
+    if ((ctid = (_Atomic(int) *)OsReadWrite(m, m->ctid, sizeof(int)))) {
       atomic_store_explicit(ctid, 0, memory_order_seq_cst);
     } else {
       THR_LOGF("invalid clear child tid address %#" PRIx64, m->ctid);
@@ -418,7 +418,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #endif
     // firebox#YZF: process-wide locks another thread may hold when we fork
     // (a page walk on a 32-bit host, a page fault); neither is held while
-    // taking any lock above, so they come last
+    // taking any lock above, so they come last. A thread that loads a page of
+    // a file takes the page pool's lock.
+    LockMappedFiles(m->system);
     LockHostPages();
 #if !CAN_64BIT
     LOCK(&g_ptelock);
@@ -435,6 +437,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     UNLOCK(&g_ptelock);
 #endif
     UnlockHostPages();
+    UnlockMappedFiles(m->system);
 #ifdef HAVE_JIT
     UNLOCK(&m->system->jit.lock);
 #endif
@@ -477,7 +480,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     m->system->abi->after_fork(m);
     if ((flags & (CLONE_CHILD_SETTID_LINUX | CLONE_CHILD_CLEARTID_LINUX)) &&
         !(ctid & (sizeof(i32) - 1)) &&
-        (ctid_ptr = (_Atomic(i32) *)OsWord(m, ctid))) {
+        (ctid_ptr = (_Atomic(i32) *)OsReadWrite(m, ctid, sizeof(i32)))) {
       if (flags & CLONE_CHILD_SETTID_LINUX) {
         atomic_store_explicit(ctid_ptr, Little32(newpid), memory_order_release);
       }

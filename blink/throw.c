@@ -93,8 +93,12 @@ void HaltMachine(struct Machine *m, int code) {
       break;
     case kMachineSegmentationFault:
       RestoreIp(m);
-      DeliverSignalToUser(m, SIGSEGV_LINUX,
-                          m->segvcode ? m->segvcode : SEGV_MAPERR_LINUX);
+      if (m->segvcode & kSegvBus) {
+        DeliverSignalToUser(m, SIGBUS_LINUX, m->segvcode & ~kSegvBus);
+      } else {
+        DeliverSignalToUser(m, SIGSEGV_LINUX,
+                            m->segvcode ? m->segvcode : SEGV_MAPERR_LINUX);
+      }
       break;
     case 1:
     case 3:
