@@ -18,7 +18,6 @@
 ╚─────────────────────────────────────────────────────────────────────────────*/
 #include <errno.h>
 #include <fcntl.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -75,8 +74,9 @@ bool MoveErrorFd(int fd) {
   return true;
 }
 
+// A program may be started with descriptor 2 closed (`prog 2>&-`), or with a
+// full table. It runs all the same, and our own messages go nowhere (-1).
 void WriteErrorInit(void) {
   if (g_errfd) return;
   g_errfd = DupOwnFd(2);
-  if (g_errfd == -1) exit(200);
 }
