@@ -265,8 +265,14 @@ void RouteSharedSignals(struct Machine *m) {
 #endif
 }
 
+// The flag goes down before the look, and up again if there was something, so
+// the next look finds what is left. Lowering it after finding nothing lost a
+// signal queued in between: a thread that makes no system calls did not run
+// its handler until another signal came (firebox#TC6).
 void CheckForSignals(struct Machine *m) {
   int sig;
+  atomic_store_explicit(&m->attention, false, memory_order_seq_cst);
+  atomic_thread_fence(memory_order_seq_cst);
   RouteSharedSignals(m);
   if (atomic_load_explicit(&m->killed, memory_order_acquire)) {
     SysExit(m, 0);
@@ -274,12 +280,12 @@ void CheckForSignals(struct Machine *m) {
   } else if (m->selfmodifying) {
     FlushSmcQueue(m);
     m->selfmodifying = false;
+    atomic_store_explicit(&m->attention, true, memory_order_release);
 #endif
   } else if (m->signals & ~m->sigmask) {
+    atomic_store_explicit(&m->attention, true, memory_order_release);
     if ((sig = ConsumeSignal(m, 0))) {
       TerminateSignal(m, sig, 0);
     }
-  } else {
-    atomic_store_explicit(&m->attention, false, memory_order_relaxed);
   }
 }
