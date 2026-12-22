@@ -129,6 +129,29 @@ static size_t GetBigSize(size_t n) {
   return ROUNDUP(n, z);
 }
 
+#ifdef __wasm__
+int32_t __wasilibc_shm_file(uint32_t op, int fd, uint64_t len, uint64_t *out);
+#define kShmFileHold 9
+#endif
+
+// Returns a handle on the open file behind `fd`, or -1. close() ends it.
+static int HoldOpenFile(int fd) {
+#ifdef __wasm__
+  // The host's reference to an open file (firebox#FE3) is no descriptor: the
+  // program cannot see its number, and closing it drops no fcntl lock. A flock
+  // stays held while it lives, as it does on Linux while the file is mapped.
+  // A runtime that does not know it answers EINVAL.
+  uint64_t ref;
+  int e = __wasilibc_shm_file(kShmFileHold, fd, 0, &ref);
+  if (!e) return (int)ref;
+  if (e != EINVAL) {
+    errno = e;
+    return -1;
+  }
+#endif
+  return VfsFcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd);
+}
+
 static void DropFile(struct MappedFile *f) {
   if (f && atomic_fetch_sub(&f->refs, 1) == 1) {
     VfsClose(f->fd);
@@ -1013,9 +1036,7 @@ static struct MappedFile *HoldFile(struct System *s, int fd) {
     }
   }
   if (!(f = (struct MappedFile *)calloc(1, sizeof(*f)))) return 0;
-  // firebox#FE3: closing a duplicate drops the fcntl locks the program holds
-  // on the file, and its number is one the program can see.
-  if ((f->fd = VfsFcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd)) == -1) {
+  if ((f->fd = HoldOpenFile(fd)) == -1) {
     free(f);
     return 0;
   }
