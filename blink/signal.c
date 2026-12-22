@@ -176,7 +176,7 @@ void EnqueueSignal(struct Machine *m, int sig) {
   if (m && (1 <= sig && sig <= 64)) {
     m->signals |= (u64)1 << (sig - 1);
     if ((m->signals & ~m->sigmask)) {
-      atomic_store_explicit(&m->attention, true, memory_order_release);
+      atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
     }
     SignalfdNotify(sig);  // firebox#7KG
   }
@@ -204,7 +204,7 @@ void EnqueueProcessSignal(struct Machine *m, int sig) {
     return;
   }
   atomic_fetch_or_explicit(&g_sigshared, bit, memory_order_acq_rel);
-  if (m) atomic_store_explicit(&m->attention, true, memory_order_release);
+  if (m) atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
   SignalfdNotify(sig);
 }
 
