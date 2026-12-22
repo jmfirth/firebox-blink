@@ -417,6 +417,14 @@
 #define SCHED_IDLE_LINUX     5
 #define SCHED_DEADLINE_LINUX 6
 
+#define RWF_HIPRI_LINUX    0x001
+#define RWF_DSYNC_LINUX    0x002
+#define RWF_SYNC_LINUX     0x004
+#define RWF_NOWAIT_LINUX   0x008
+#define RWF_APPEND_LINUX   0x010
+#define RWF_NOAPPEND_LINUX 0x020
+#define RWF_NOSIGNAL_LINUX 0x100
+
 #define MSG_OOB_LINUX          0x00000001  // send, recv [portable]
 #define MSG_PEEK_LINUX         0x00000002  // recv       [portable]
 #define MSG_DONTROUTE_LINUX    0x00000004  // send       [portable]

@@ -3030,49 +3030,123 @@ static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
   return rc;
 }
 
+static int SysFsync(struct Machine *, i32);
+static int SysFdatasync(struct Machine *, i32);
+
+// Decides whether preadv2() or pwritev2() may honor these flags, with the
+// errors Linux gives. A flag that can't be honored is refused, never ignored.
+//
+// - RWF_HIPRI is a polling hint and RWF_[D]SYNC only matters to writes, so
+//   Linux accepts them everywhere, and here SyncWrite() does the syncing.
+// - RWF_NOWAIT promises not to block. Linux refuses it for terminals, FIFOs
+//   and many filesystems with EOPNOTSUPP, which callers take as a cue to poll
+//   and read. The host can promise it for a socket, by MSG_DONTWAIT, and for a
+//   pipe that is non-blocking already. A blocking pipe is refused, though Linux
+//   serves it: a read after a poll waits if another reader takes the data first.
+// - RWF_APPEND on a file which isn't O_APPEND needs seek and write as one
+//   step, and RWF_NOAPPEND on one that is needs the reverse. The host has
+//   neither.
+static int CheckRwFlags(struct Machine *m, i32 fildes, bool issocket,
+                        i64 offset, u32 flags, bool writing) {
+  int oflags;
+  struct stat st;
+  if (!flags) return 0;
+  if (offset != -1 && VfsSeek(fildes, 0, SEEK_CUR) == -1) return -1;
+  if (flags & ~(RWF_HIPRI_LINUX | RWF_DSYNC_LINUX | RWF_SYNC_LINUX |
+                RWF_NOWAIT_LINUX | RWF_APPEND_LINUX | RWF_NOAPPEND_LINUX |
+                RWF_NOSIGNAL_LINUX)) {
+    return eopnotsupp();
+  }
+  if ((flags & RWF_APPEND_LINUX) && (flags & RWF_NOAPPEND_LINUX)) {
+    return einval();
+  }
+  if (!(flags & (RWF_NOWAIT_LINUX | RWF_APPEND_LINUX | RWF_NOAPPEND_LINUX))) {
+    return 0;
+  }
+  if ((oflags = VfsFcntl(fildes, F_GETFL, 0)) == -1) return -1;
+  // the host has no answer for an eventfd, which is neither file nor pipe
+  if (VfsFstat(fildes, &st) == -1) st.st_mode = 0;
+  if ((flags & RWF_NOWAIT_LINUX) && !issocket &&
+      !(S_ISFIFO(st.st_mode) && (oflags & O_NONBLOCK))) {
+    return eopnotsupp();
+  }
+  if (writing && S_ISREG(st.st_mode) &&
+      (((flags & RWF_APPEND_LINUX) && !(oflags & O_APPEND)) ||
+       ((flags & RWF_NOAPPEND_LINUX) && (oflags & O_APPEND)))) {
+    return eopnotsupp();
+  }
+  return 0;
+}
+
+// Makes a pwritev2() with RWF_DSYNC or RWF_SYNC durable before it returns.
+static i64 SyncWrite(struct Machine *m, i32 fildes, u32 flags, i64 rc) {
+  struct stat st;
+  if (rc <= 0 || !(flags & (RWF_DSYNC_LINUX | RWF_SYNC_LINUX))) return rc;
+  if (VfsFstat(fildes, &st) == -1 || !S_ISREG(st.st_mode)) return rc;
+  if ((flags & RWF_SYNC_LINUX ? SysFsync(m, fildes)
+                              : SysFdatasync(m, fildes)) == -1) {
+    return -1;
+  }
+  return rc;
+}
+
+// The flags are the sixth argument. The fifth is the high half of the
+// position, which 64-bit Linux ignores: the fourth holds all of it.
 static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
-                      i64 offset, i32 flags) {
+                      i64 offset, i64 offset_hi, u32 flags) {
   i64 rc;
   int oflags;
+  bool issocket;
   struct Fd *fd;
   struct Iovs iv;
+#ifndef DISABLE_SOCKETS
+  struct msghdr msg;
+#endif
 #ifdef BLINK_A64
   struct GuestProc *proc = 0;
 #endif
   ssize_t (*readv_impl)(int, const struct iovec *, int);
-  if (flags) {
-    LOGF("%s flags not supported yet: %#" PRIx32, "preadv2", flags);
-    return einval();
-  }
+  if (offset < -1) return einval();
   if (iovlen > IOV_MAX_LINUX) return einval();
+  if (offset > NUMERIC_MAX(off_t)) return eoverflow();
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
     unassert(readv_impl = fd->cb->readv);
 #ifdef BLINK_A64
-    if ((proc = fd->proc)) ++proc->refs;
+    if ((proc = fd->proc) && !(flags & ~RWF_HIPRI_LINUX)) ++proc->refs;
 #endif
     oflags = fd->oflags;
+    issocket = !!fd->socktype;
   } else {
     readv_impl = 0;
     oflags = 0;
+    issocket = false;
   }
   UNLOCK(&m->system->fds.lock);
   if (!fd) return -1;
   if ((oflags & O_ACCMODE) == O_WRONLY) return ebadf();
 #ifdef BLINK_A64
-  if (proc) return ReadGuestProc(m, fildes, proc, iovaddr, iovlen, offset, true);
+  if (proc) {
+    if (flags & ~RWF_HIPRI_LINUX) return eopnotsupp();
+    return ReadGuestProc(m, fildes, proc, iovaddr, iovlen, offset, true);
+  }
 #endif
   if (iovlen) {
     InitIovs(&iv);
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
       if (iv.i) {
-        if (offset == -1) {
+        if (CheckRwFlags(m, fildes, issocket, offset, flags, false) == -1) {
+          rc = -1;
+#ifndef DISABLE_SOCKETS
+        } else if (issocket && (flags & RWF_NOWAIT_LINUX)) {
+          memset(&msg, 0, sizeof(msg));
+          msg.msg_iov = iv.p;
+          msg.msg_iovlen = iv.i;
+          SOCKETCALL(false, rc = VfsRecvmsg(fildes, &msg, MSG_DONTWAIT));
+#endif
+        } else if (offset == -1) {
           SOCKETCALL(false, rc = readv_impl(fildes, iv.p, iv.i));
-        } else if (offset < 0) {
-          return einval();
-        } else if (offset > NUMERIC_MAX(off_t)) {
-          return eoverflow();
         } else {
           RESTARTABLE(rc = VfsPreadv(fildes, iv.p, iv.i, offset));
         }
@@ -3088,25 +3162,30 @@ static i64 SysPreadv2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
 }
 
 static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
-                       i64 offset, i32 flags) {
+                       i64 offset, i64 offset_hi, u32 flags) {
   i64 rc;
   int oflags;
+  bool issocket;
   struct Fd *fd;
   struct Iovs iv;
+#ifndef DISABLE_SOCKETS
+  struct msghdr msg;
+#endif
   ssize_t (*writev_impl)(int, const struct iovec *, int);
-  if (flags) {
-    LOGF("%s flags not supported yet: %#" PRIx32, "pwritev2", flags);
-    return einval();
-  }
+  int sigpipeflags = flags & RWF_NOSIGNAL_LINUX ? MSG_NOSIGNAL_LINUX : 0;
+  if (offset < -1) return einval();
   if (iovlen > IOV_MAX_LINUX) return einval();
+  if (offset > NUMERIC_MAX(off_t)) return eoverflow();
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, fildes))) {
     unassert(fd->cb);
     unassert(writev_impl = fd->cb->writev);
     oflags = fd->oflags;
+    issocket = !!fd->socktype;
   } else {
     writev_impl = 0;
     oflags = 0;
+    issocket = false;
   }
   UNLOCK(&m->system->fds.lock);
   if (!fd) return -1;
@@ -3115,16 +3194,23 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
     InitIovs(&iv);
     if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_READ)) != -1) {
       if (iv.i) {
-        if (offset == -1) {
+        if (CheckRwFlags(m, fildes, issocket, offset, flags, true) == -1) {
+          rc = -1;
+#ifndef DISABLE_SOCKETS
+        } else if (issocket && (flags & RWF_NOWAIT_LINUX)) {
+          memset(&msg, 0, sizeof(msg));
+          msg.msg_iov = iv.p;
+          msg.msg_iovlen = iv.i;
+          SOCKETCALL(true, rc = VfsSendmsg(fildes, &msg, MSG_DONTWAIT));
+          rc = HandleSigpipe(m, rc, sigpipeflags);
+#endif
+        } else if (offset == -1) {
           SOCKETCALL(true, rc = writev_impl(fildes, iv.p, iv.i));
-          rc = HandleSigpipe(m, rc, 0);
-        } else if (offset < 0) {
-          return einval();
-        } else if (offset > NUMERIC_MAX(off_t)) {
-          return eoverflow();
+          rc = HandleSigpipe(m, rc, sigpipeflags);
         } else {
           RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
         }
+        rc = SyncWrite(m, fildes, flags, rc);
       } else {
         rc = 0;
       }
@@ -3137,23 +3223,23 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
 }
 
 static i64 SysReadv(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen) {
-  return SysPreadv2(m, fildes, iovaddr, iovlen, -1, 0);
+  return SysPreadv2(m, fildes, iovaddr, iovlen, -1, 0, 0);
 }
 
 static i64 SysWritev(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen) {
-  return SysPwritev2(m, fildes, iovaddr, iovlen, -1, 0);
+  return SysPwritev2(m, fildes, iovaddr, iovlen, -1, 0, 0);
 }
 
 static i64 SysPreadv(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                      i64 offset) {
   if (offset < 0) return einval();
-  return SysPreadv2(m, fildes, iovaddr, iovlen, offset, 0);
+  return SysPreadv2(m, fildes, iovaddr, iovlen, offset, 0, 0);
 }
 
 static i64 SysPwritev(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
                       i64 offset) {
   if (offset < 0) return einval();
-  return SysPwritev2(m, fildes, iovaddr, iovlen, offset, 0);
+  return SysPwritev2(m, fildes, iovaddr, iovlen, offset, 0, 0);
 }
 
 static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
@@ -6826,8 +6912,8 @@ void OsSyscall(struct Machine *m, const struct OsCall *call,
     SYSCALL(5, ppoll, SysPpoll, STRACE_5);
     SYSCALL(5, renameat2, SysRenameat2, STRACE_RENAMEAT2);
     SYSCALL(3, getrandom, SysGetrandom, STRACE_GETRANDOM);
-    SYSCALL(5, preadv2, SysPreadv2, STRACE_PREADV2);
-    SYSCALL(5, pwritev2, SysPwritev2, STRACE_PWRITEV2);
+    SYSCALL(6, preadv2, SysPreadv2, STRACE_PREADV2);
+    SYSCALL(6, pwritev2, SysPwritev2, STRACE_PWRITEV2);
     SYSCALL(3, close_range, SysCloseRange, STRACE_3);
 #ifdef HAVE_EPOLL_PWAIT1
     SYSCALL(1, epoll_create, SysEpollCreate, STRACE_1);
