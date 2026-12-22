@@ -969,6 +969,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   i64 ti, pt, end, pages, level, entry;
   bool executable_code_was_made_non_executable;
   bool privfile = false;
+  u8 *whole = 0;
   struct ContiguousMemoryRanges ranges;
 
   // we determine these
@@ -1004,6 +1005,22 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     }
     if (offset & (pagesize - 1)) {
       return FailDueToHostAlignment(offset, pagesize, "file offset");
+    }
+  }
+
+  // Ask the host for a shared mapping before anything is changed, so that a
+  // refusal is an error for the program and not its end. One host mapping
+  // serves the whole range. Its pages are released one by one, which a host
+  // with larger pages than the guest's cannot do: there each guest page gets
+  // its own below.
+  if (shared && !HasLinearMapping() && pagesize == 4096) {
+    if (!(whole = (u8 *)AllocateBig(
+              ROUNDUP(size, 4096), sysprot,
+              MAP_SHARED | (fd == -1 ? MAP_ANONYMOUS_ : 0), fd,
+              fd == -1 ? 0 : offset))) {
+      LOGF("host refused shared mapping of %#" PRIx64 " bytes: %s", size,
+           DescribeHostErrno(errno));
+      return -1;
     }
   }
 
@@ -1185,7 +1202,10 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       for (;;) {
         uintptr_t real;
         if (flags & PAGE_MAP) {
-          if (flags & PAGE_MUG) {
+          if (whole) {
+            real = (uintptr_t)whole;
+            whole += 4096;
+          } else if (flags & PAGE_MUG) {
             void *mug;
             off_t mugoff;
             int mugflags;
