@@ -1831,23 +1831,53 @@ static int SysMsync(struct Machine *m, i64 virt, u64 size, int flags) {
   return SyncVirtual(m->system, virt, size, flags);
 }
 
+// The host has descriptors open that aren't the guest's: Blink's log, for one.
+static bool IsGuestFd(struct Machine *m, int fildes) {
+  bool res;
+  LOCK(&m->system->fds.lock);
+  res = !!GetFd(&m->system->fds, fildes);  // leaves EBADF if not
+  UNLOCK(&m->system->fds.lock);
+  return res;
+}
+
+// Enters a duplicate the host has made, in place of what had its number.
+static void AddDup(struct Machine *m, int fildes, int newfildes, bool cloexec) {
+  int oflags;
+  struct Fd *fd;
+  LOCK(&m->system->fds.lock);
+  if ((fd = GetFd(&m->system->fds, newfildes))) {
+    dll_remove(&m->system->fds.list, &fd->elem);
+    FreeFd(fd);
+  }
+  // Another thread may have closed the original since. The duplicate stays.
+  fd = GetFd(&m->system->fds, fildes);
+  oflags = fd ? fd->oflags : VfsFcntl(newfildes, F_GETFL, 0);
+  oflags = (oflags & ~O_CLOEXEC) | (cloexec ? O_CLOEXEC : 0);
+  unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
+  UNLOCK(&m->system->fds.lock);
+}
+
+// Makes room for a dup2() or dup3() onto a number that Blink itself uses.
+static bool ClaimFd(struct Machine *m, int fildes, int newfildes) {
+  if (!IsGuestFd(m, fildes)) return false;
+  if (!IsGuestFd(m, newfildes)) {
+    MoveErrorFd(newfildes);
+    MoveLogFd(newfildes);
+  }
+  return true;
+}
+
 static int SysDup1(struct Machine *m, i32 fildes) {
   int lim;
-  int oflags;
   int newfildes;
-  struct Fd *fd;
-  if (fildes < 0) return ebadf();
+  if (!IsGuestFd(m, fildes)) return ebadf();
   if (!(lim = GetFileDescriptorLimit(m->system))) return emfile();
   if ((newfildes = VfsDup(fildes)) != -1) {
     if (newfildes >= lim) {
       VfsClose(newfildes);
       return emfile();
     }
-    LOCK(&m->system->fds.lock);
-    unassert(fd = GetFd(&m->system->fds, fildes));
-    oflags = fd->oflags & ~O_CLOEXEC;
-    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
-    UNLOCK(&m->system->fds.lock);
+    AddDup(m, fildes, newfildes, false);
   }
   return newfildes;
 }
@@ -1871,45 +1901,31 @@ static int Dup3(struct Machine *m, int fildes, int newfildes, int flags) {
 #endif
 
 static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
-  int rc, oflags;
-  struct Fd *fd;
+  int rc;
   if (newfildes < 0) {
     LOGF("dup2() ebadf");
     return ebadf();
   }
   if (fildes == newfildes) {
     // no-op system call, but still must validate
-    LOCK(&m->system->fds.lock);
-    if (GetFd(&m->system->fds, fildes)) {
-      rc = fildes;
-    } else {
-      rc = -1;
-    }
-    UNLOCK(&m->system->fds.lock);
+    rc = IsGuestFd(m, fildes) ? fildes : -1;
   } else if (newfildes >= GetFileDescriptorLimit(m->system)) {
     return ebadf();
+  } else if (!ClaimFd(m, fildes, newfildes)) {
+    return ebadf();
   } else if ((rc = Dup2(m, fildes, newfildes)) != -1) {
-    LOCK(&m->system->fds.lock);
-    if ((fd = GetFd(&m->system->fds, newfildes))) {
-      dll_remove(&m->system->fds.list, &fd->elem);
-      FreeFd(fd);
-    }
-    unassert(fd = GetFd(&m->system->fds, fildes));
-    oflags = fd->oflags & ~O_CLOEXEC;
-    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
-    UNLOCK(&m->system->fds.lock);
+    AddDup(m, fildes, newfildes, false);
   }
   return rc;
 }
 
 static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
   int rc;
-  int oflags;
-  struct Fd *fd;
   if (newfildes < 0) return ebadf();
   if (fildes == newfildes) return einval();
   if (flags & ~O_CLOEXEC_LINUX) return einval();
   if (newfildes >= GetFileDescriptorLimit(m->system)) return ebadf();
+  if (!ClaimFd(m, fildes, newfildes)) return ebadf();
 #ifdef HAVE_DUP3
   if ((rc = Dup3(m, fildes, newfildes, XlatOpenFlags(flags))) != -1) {
 #else
@@ -1918,39 +1934,21 @@ static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
       unassert(!VfsFcntl(newfildes, F_SETFD, FD_CLOEXEC));
     }
 #endif
-    LOCK(&m->system->fds.lock);
-    if ((fd = GetFd(&m->system->fds, newfildes))) {
-      dll_remove(&m->system->fds.list, &fd->elem);
-      FreeFd(fd);
-    }
-    unassert(fd = GetFd(&m->system->fds, fildes));
-    oflags = fd->oflags & ~O_CLOEXEC;
-    if (flags & O_CLOEXEC_LINUX) {
-      oflags |= O_CLOEXEC;
-    }
-    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
-    UNLOCK(&m->system->fds.lock);
+    AddDup(m, fildes, newfildes, flags & O_CLOEXEC_LINUX);
   }
   return rc;
 }
 
 static int SysDupf(struct Machine *m, i32 fildes, i32 minfildes, int cmd) {
-  struct Fd *fd;
-  int lim, oflags, newfildes;
+  int lim, newfildes;
+  if (!IsGuestFd(m, fildes)) return ebadf();
   if (minfildes >= (lim = GetFileDescriptorLimit(m->system))) return emfile();
   if ((newfildes = VfsFcntl(fildes, cmd, minfildes)) != -1) {
     if (newfildes >= lim) {
       VfsClose(newfildes);
       return emfile();
     }
-    LOCK(&m->system->fds.lock);
-    unassert(fd = GetFd(&m->system->fds, fildes));
-    oflags = fd->oflags & ~O_CLOEXEC;
-    if (cmd == F_DUPFD_CLOEXEC) {
-      oflags |= O_CLOEXEC;
-    }
-    unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
-    UNLOCK(&m->system->fds.lock);
+    AddDup(m, fildes, newfildes, cmd == F_DUPFD_CLOEXEC);
   }
   return newfildes;
 }
