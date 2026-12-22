@@ -605,7 +605,10 @@ static void Step(struct Machine *m) {
                (stop.si_code == 2 ? 15 : 7);
     if (stop.signo == SIGBUS_LINUX && stop.si_code == 1)
       m->esr = 0x92000021 | (stop.access == A64_WRITE ? 64 : 0);
-    if (FLAG_strace || stop.signo == SIGILL_LINUX)
+    // a program that handles SIGILL, as one that probes the CPU does, must
+    // not find a line in its output that Linux doesn't print
+    if (FLAG_strace || (stop.signo == SIGILL_LINUX &&
+                        m->system->hands[SIGILL_LINUX - 1].handler <= 1))
       fprintf(stderr, "a64 signal %d pc=%" PRIx64 " addr=%" PRIx64
               " insn=%08x\n", stop.signo, stop.pc, stop.address, stop.instruction);
     DeliverSignalToUser(m, stop.signo, stop.si_code);
