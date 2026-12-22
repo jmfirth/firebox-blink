@@ -4971,6 +4971,7 @@ static void PopSigmask(struct Machine *m, u64 old) {
   if (m->sigclaimed) return;
   m->sigmask = old;
   m->tempmask = false;
+  CheckUnmasked(m);
   SIG_LOGF("sigmask pop %" PRIx64, m->sigmask);
 }
 

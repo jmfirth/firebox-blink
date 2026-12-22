@@ -66,6 +66,7 @@ static void X86Finish(struct Machine* m) {
     m->sigmask = m->savedmask;
     m->tempmask = false;
   }
+  CheckUnmasked(m);
 }
 
 void OpSyscall(P) {

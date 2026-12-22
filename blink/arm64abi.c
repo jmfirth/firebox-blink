@@ -490,6 +490,7 @@ static void Finish(struct Machine *m) {
     m->sigmask = m->savedmask;
     m->tempmask = false;
   }
+  CheckUnmasked(m);
 }
 
 static void Service(struct Machine *m) {

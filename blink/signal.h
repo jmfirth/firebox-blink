@@ -20,6 +20,7 @@ void DeliverSignalInfo(struct Machine *, int, int, int, int, int);
 void DeliverPendingSignal(struct Machine *, int);
 void TerminateSignal(struct Machine *, int, int);
 int ConsumeSignal(struct Machine *, int *);
+void CheckUnmasked(struct Machine *);
 void DeliverSignalToUser(struct Machine *, int, int);
 
 #endif /* BLINK_SIGNAL_H_ */

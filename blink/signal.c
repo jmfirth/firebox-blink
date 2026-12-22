@@ -164,6 +164,14 @@ int ConsumeSignal(struct Machine *m, int *delivered) {
   return rc;
 }
 
+// A call's temporary mask is over: a signal only it was blocking is due now,
+// whether it waits for this thread or for the process.
+void CheckUnmasked(struct Machine *m) {
+  if ((m->signals | SharedPendingSignals()) & ~m->sigmask) {
+    atomic_store_explicit(&m->attention, true, memory_order_seq_cst);
+  }
+}
+
 void EnqueueSignal(struct Machine *m, int sig) {
   if (m && (1 <= sig && sig <= 64)) {
     m->signals |= (u64)1 << (sig - 1);
