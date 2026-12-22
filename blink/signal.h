@@ -28,6 +28,7 @@ void DropPendingSignal(struct System *, int);
 void ForgetPendingSignals(struct Machine *);
 void ClearPendingSignals(struct Machine *);
 void SetSignalLeader(struct Machine *);
+void InheritSignals(struct Machine *, struct Machine *);
 void WakeForSharedSignals(struct System *, struct Machine *, u64);
 void RouteSharedSignals(struct Machine *);
 u64 SharedPendingSignals(void);

@@ -380,6 +380,22 @@ void ClearPendingSignals(struct Machine *m) {
   UnlockPending(&old);
 }
 
+// execve keeps the caller's signal mask and what is pending for it. The
+// process's own set needs nothing.
+void InheritSignals(struct Machine *m, struct Machine *old) {
+  sigset_t was;
+  struct Pending *p;
+  LockPending(&was);
+  for (p = g_pending.first; p; p = p->next) {
+    if (p->to == old) p->to = m;
+  }
+  m->signals = old->signals;
+  old->signals = 0;
+  UnlockPending(&was);
+  m->sigmask = old->sigmask;
+  CheckUnmasked(m);
+}
+
 u64 SharedPendingSignals(void) {
   return atomic_load_explicit(&g_sigshared, memory_order_acquire);
 }
