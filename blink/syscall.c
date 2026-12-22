@@ -579,6 +579,12 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
   if (flags & CLONE_CHILD_SETTID_LINUX) {
     atomic_store_explicit(ctid_ptr, Little32(tid), memory_order_release);
   }
+  // Before the thread runs, as on Linux. glibc has its id stored and, at its
+  // exit, cleared in the same word. Stored after the start, it could come
+  // after the exit, and pthread_join waited for a thread that was gone.
+  if (flags & CLONE_PARENT_SETTID_LINUX) {
+    atomic_store_explicit(ptid_ptr, Little32(tid), memory_order_release);
+  }
   m->system->abi->result(m2, 0);
   m->system->abi->set_stack(m2, stack);
   m2->spawn_sigmask = oldss;
@@ -590,9 +596,6 @@ static int SysSpawn(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
     FreeMachine(m2);
     unassert(!pthread_sigmask(SIG_SETMASK, &oldss, 0));
     return eagain();
-  }
-  if (flags & CLONE_PARENT_SETTID_LINUX) {
-    atomic_store_explicit(ptid_ptr, Little32(tid), memory_order_release);
   }
   unassert(!pthread_sigmask(SIG_SETMASK, &oldss, 0));
   return tid;
