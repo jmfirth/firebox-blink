@@ -49,6 +49,10 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __wasm__
+#include <wasi/api.h>
+#include <wasi/libc.h>
+#endif
 
 #include "blink/ancillary.h"
 #include "blink/assert.h"
@@ -304,10 +308,88 @@ static int FutexWakeLocked(struct Futex *f, int count, u32 bitset) {
   return n;
 }
 
-static int SysFutexWake(struct Machine *m, i64 uaddr, u32 count, u32 bitset) {
+#ifdef __wasm__
+// A futex another process can reach (firebox#QF6). Blink's own table names a
+// futex by its guest address and belongs to one process, so a wake in another
+// process found nobody: the waiter noticed the changed word at its next look,
+// up to 50 ms later, and the waker was told that it woke none. The host knows
+// which object a word is in, whatever address each process maps it at and
+// whether that process is emulated or not. So a wait or a wake without
+// FUTEX_PRIVATE_FLAG on a shared mapping is the host's. Everything else stays
+// in the table: a private operation and one on the same word that isn't
+// private don't meet on Linux either.
+//
+// The host's wait has no bitset and no requeue. Where either matters, all
+// sleepers are woken and look again, which futex(2) allows.
+
+// The host's address of the word if that is so, else null.
+static u8 *GetSharedFutex(struct Machine *m, i64 uaddr, i32 op) {
+  u8 *mem;
+  u64 pte;
+  int e = errno;
+  if (op & FUTEX_PRIVATE_FLAG_LINUX) return 0;
+  if ((mem = OsWord(m, uaddr))) {
+    LOCK(&m->system->mmap_lock);
+    pte = LoadLeafPte(m->system, uaddr);
+    UNLOCK(&m->system->mmap_lock);
+    if ((pte & (PAGE_V | PAGE_MUG)) != (PAGE_V | PAGE_MUG)) mem = 0;
+  }
+  errno = e;
+  return mem;
+}
+
+static int WakeSharedFutex(u8 *mem, u32 count, u32 bitset) {
+  u32 n;
+  __wasi_bool_t woken = __WASI_BOOL_FALSE;
+  if (bitset != 0xffffffff) count = INT_MAX;
+  for (n = 0; n < count; ++n) {
+    if (n == kFutexWaiterMax) {
+      // sleepers that come back at once would keep us here
+      (void)!__wasi_futex_wake_all((u32 *)mem, &woken);
+      break;
+    }
+    if (__wasi_futex_wake((u32 *)mem, &woken) || !woken) break;
+  }
+  return n;
+}
+
+static int WaitSharedFutex(struct Machine *m, u8 *mem, u32 expect,
+                           struct timespec deadline, bool restartable) {
+  bool slept, woken;
+  struct timespec now;
+  bool forever = !CompareTime(deadline, GetMaxTime());
+  for (slept = woken = false;; slept = true) {
+    if (m->killed) return eagain();
+    // After a sleep a changed word is a wake, also when a signal came with it:
+    // its handler runs at the next look, and the wake isn't lost.
+    if (Load32(mem) != expect) return slept ? 0 : eagain();
+    if (CheckInterrupt(m, restartable)) return eintr();
+    if (woken) return 0;
+    if (CompareTime((now = GetTime()), deadline) >= 0) {
+      errno = ETIMEDOUT;
+      return -1;
+    }
+    // A signal that comes between the check above and the host's wait isn't
+    // lost: the host ends the wait at once if one came since this thread's
+    // last wait there. 0 is a wake or a signal.
+    woken = !__wasilibc_futex_wait_wasix(
+        mem, 0, expect,
+        forever ? -1 : ToNanoseconds(SubtractTime(deadline, now)));
+  }
+}
+#endif
+
+static int SysFutexWake(struct Machine *m, i64 uaddr, i32 op, u32 count,
+                        u32 bitset) {
   int rc = 0;
   struct Futex *f;
   if (!count) return 0;
+#ifdef __wasm__
+  u8 *mem;
+  if ((mem = GetSharedFutex(m, uaddr, op))) {
+    return WakeSharedFutex(mem, count, bitset);
+  }
+#endif
   LOCK(&g_bus->futexes.lock);
   if ((f = FindFutex(m, uaddr))) {
     LOCK(&f->lock);
@@ -333,7 +415,7 @@ static void ClearChildTid(struct Machine *m) {
       THR_LOGF("invalid clear child tid address %#" PRIx64, m->ctid);
     }
   }
-  SysFutexWake(m, m->ctid, INT_MAX, -1);
+  if (m->ctid) SysFutexWake(m, m->ctid, 0, INT_MAX, -1);
 #endif
 }
 
@@ -736,6 +818,11 @@ static int SysFutexWait(struct Machine *m,  //
     deadline = GetMaxTime();
   }
   if (!(mem = OsWord(m, uaddr))) return -1;
+#ifdef __wasm__
+  if (GetSharedFutex(m, uaddr, op)) {
+    return WaitSharedFutex(m, mem, expect, deadline, !timeout_addr);
+  }
+#endif
   LOCK(&g_bus->futexes.lock);
   if (Load32(mem) != expect) {
     UNLOCK(&g_bus->futexes.lock);
@@ -825,8 +912,8 @@ static int SysFutexWait(struct Machine *m,  //
 // FUTEX_REQUEUE and FUTEX_CMP_REQUEUE: wake up to nwake sleepers at uaddr,
 // then move up to nmove of the rest to uaddr2, where they sleep until a wake
 // there. Returns how many were woken or moved.
-static int SysFutexRequeue(struct Machine *m, i64 uaddr, int nwake, int nmove,
-                           i64 uaddr2, bool cmp, u32 val3) {
+static int SysFutexRequeue(struct Machine *m, i64 uaddr, i32 op, int nwake,
+                           int nmove, i64 uaddr2, bool cmp, u32 val3) {
   u8 *mem;
   int n = 0;
   struct Dll *e, *next;
@@ -835,6 +922,13 @@ static int SysFutexRequeue(struct Machine *m, i64 uaddr, int nwake, int nmove,
   if (nwake < 0 || nmove < 0) return einval();
   if (uaddr2 & 3) return einval();
   if (cmp && !(mem = OsWord(m, uaddr))) return -1;
+#ifdef __wasm__
+  u8 *word;
+  if ((word = GetSharedFutex(m, uaddr, op))) {
+    if (cmp && Load32(word) != val3) return eagain();
+    return WakeSharedFutex(word, MIN((u32)nwake + (u32)nmove, INT_MAX), -1);
+  }
+#endif
   LOCK(&g_bus->futexes.lock);
   if (cmp && Load32(mem) != val3) {
     UNLOCK(&g_bus->futexes.lock);
@@ -901,8 +995,8 @@ static int SysFutexRequeue(struct Machine *m, i64 uaddr, int nwake, int nmove,
 // also wake up to nwake2 there. The decoding and the order of its failures
 // (an unknown operation before the store, an unknown comparison after it)
 // are Linux's.
-static int SysFutexWakeOp(struct Machine *m, i64 uaddr, int nwake, int nwake2,
-                          i64 uaddr2, u32 encoded) {
+static int SysFutexWakeOp(struct Machine *m, i64 uaddr, i32 fop, int nwake,
+                          int nwake2, i64 uaddr2, u32 encoded) {
   u8 *mem;
   int n, op, cmp, oparg, cmparg, old, neu, hit;
   if (uaddr2 & 3) return einval();
@@ -971,8 +1065,8 @@ static int SysFutexWakeOp(struct Machine *m, i64 uaddr, int nwake, int nwake2,
       return enosys();
   }
   UNLOCK(&g_bus->futexes.lock);
-  n = nwake > 0 ? SysFutexWake(m, uaddr, nwake, -1) : 0;
-  if (hit && nwake2 > 0) n += SysFutexWake(m, uaddr2, nwake2, -1);
+  n = nwake > 0 ? SysFutexWake(m, uaddr, fop, nwake, -1) : 0;
+  if (hit && nwake2 > 0) n += SysFutexWake(m, uaddr2, fop, nwake2, -1);
   return n;
 }
 
@@ -1012,7 +1106,7 @@ static int SysFutex(struct Machine *m,  //
     case FUTEX_WAIT_LINUX:
       return SysFutexWait(m, uaddr, op, val, timeout_addr, -1);
     case FUTEX_WAKE_LINUX:
-      return SysFutexWake(m, uaddr, val, -1);
+      return SysFutexWake(m, uaddr, op, val, -1);
     case FUTEX_WAIT_BITSET_LINUX:
       // firebox#MQ8: an absolute timeout, on CLOCK_MONOTONIC unless
       // FUTEX_CLOCK_REALTIME
@@ -1020,13 +1114,15 @@ static int SysFutex(struct Machine *m,  //
       return SysFutexWait(m, uaddr, op, val, timeout_addr, val3);
     case FUTEX_WAKE_BITSET_LINUX:
       if (!val3) return einval();
-      return SysFutexWake(m, uaddr, val, val3);
+      return SysFutexWake(m, uaddr, op, val, val3);
     case FUTEX_REQUEUE_LINUX:
-      return SysFutexRequeue(m, uaddr, val, timeout_addr, uaddr2, false, 0);
+      return SysFutexRequeue(m, uaddr, op, val, timeout_addr, uaddr2, false,
+                             0);
     case FUTEX_CMP_REQUEUE_LINUX:
-      return SysFutexRequeue(m, uaddr, val, timeout_addr, uaddr2, true, val3);
+      return SysFutexRequeue(m, uaddr, op, val, timeout_addr, uaddr2, true,
+                             val3);
     default:  // FUTEX_WAKE_OP
-      return SysFutexWakeOp(m, uaddr, val, timeout_addr, uaddr2, val3);
+      return SysFutexWakeOp(m, uaddr, op, val, timeout_addr, uaddr2, val3);
   }
 }
 
@@ -1047,7 +1143,7 @@ static void UnlockRobustFutex(struct Machine *m, u64 futex_addr,
     owner = value & FUTEX_TID_MASK_LINUX;
     if (ispending && !owner) {
       THR_LOGF("unlocking pending ownerless futex");
-      SysFutexWake(m, futex_addr, 1, -1);
+      SysFutexWake(m, futex_addr, 0, 1, -1);
       return;
     }
     if (owner && owner != m->tid) {
@@ -1063,7 +1159,7 @@ static void UnlockRobustFutex(struct Machine *m, u64 futex_addr,
       THR_LOGF("successfully unlocked robust futex");
       if (value & FUTEX_WAITERS_LINUX) {
         THR_LOGF("waking robust futex waiters");
-        SysFutexWake(m, futex_addr, 1, -1);
+        SysFutexWake(m, futex_addr, 0, 1, -1);
       }
       return;
     } else {
