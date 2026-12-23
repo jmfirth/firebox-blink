@@ -6552,9 +6552,9 @@ static i32 SysSetresgid(struct Machine *m,  //
                         u32 real,           //
                         u32 effective,      //
                         u32 saved) {
-#ifdef HAVE_SETRESGID
+#ifdef HAVE_SETRESUID  // configure asks once for both
   return setresgid(real, effective, saved);
-#elif defined(HAVE_SETREGID)
+#elif defined(HAVE_SETREUID)
   // we're going to assume "saved gids" don't exist if the platform
   // doesn't provide the api for changing them. this lets us ignore
   // complexity regarding how setrgid() vs. setresgid() impact gids
