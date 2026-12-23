@@ -441,6 +441,7 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
       m->system->exitcode = rc;
       HaltMachine(m, kMachineExitTrap);
     }
+    CollectPageLocks(m);  // or the release would wait for our own
     // The host takes the memory back at once. Freeing all of it page by page
     // first took a seventh of `claude --version`.
     ReleaseSharedFiles(m->system);
