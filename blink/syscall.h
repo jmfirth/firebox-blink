@@ -64,6 +64,7 @@ int SysClose(struct Machine *, i32);
 int SysCloseRange(struct Machine *, u32, u32, u32);
 int SysDup(struct Machine *, i32, i32, i32, i32);
 int SysOpenat(struct Machine *, i32, i64, i32, i32);
+void FileMayHaveShrunk(struct Machine *);
 #ifdef BLINK_A64
 struct GuestProc;
 i64 ReadGuestProc(struct Machine *, int, struct GuestProc *, i64, u64, i64,

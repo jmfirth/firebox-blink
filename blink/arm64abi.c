@@ -1,5 +1,6 @@
 #ifdef BLINK_A64
 #include <inttypes.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -554,6 +555,17 @@ static bool Refill(struct Machine *m, A64Stop *stop) {
   }
   u8 *page = GetPageAddress(m->system, pte, false);
   if (!page) return false;
+  // A page of a shared mapping can lie past its file's end. Only the host
+  // knows, and its SIGBUS inside the core would lose the program counter. So
+  // the page is touched here, where the registers stand at the instruction.
+  if ((pte & PAGE_MUG) && (prot & A64_READ)) {
+    m->faultaddr = stop->address;
+    m->esr = 0x92000007 | (stop->access == A64_WRITE ? 64 : 0);
+    m->canhalt = true;
+    (void)*(volatile u8 *)page;
+    m->canhalt = false;
+    m->esr = 0;
+  }
   // Bind reads alone until the first write charges a zero or COW page.
   if ((pte & PAGE_COLD) || (pte & (PAGE_DISK | PAGE_MUG | PAGE_COW)) == PAGE_DISK)
     prot &= ~A64_WRITE;
@@ -617,6 +629,13 @@ static void Step(struct Machine *m) {
 
 static void Run(struct Machine *m) {
   g_machine = m;
+  if (sigsetjmp(m->onhalt, 1)) {  // from the touch in Refill
+    UNLOCK(&m->system->mmap_lock);
+    m->ip = m->arm.pc;
+    m->canhalt = false;
+    DeliverSignalToUser(m, SIGBUS_LINUX, BUS_ADRERR_LINUX);
+  }
+  m->canhalt = false;
   for (;;) Step(m);
 }
 
