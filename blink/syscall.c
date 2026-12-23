@@ -3353,9 +3353,10 @@ static i64 SysPwritev(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
 
 static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
                        u64 count) {
+  int err;
   i64 position;
   u64 toto, offset;
-  ssize_t got, wrote;
+  ssize_t got, sent, wrote;
   u8 *buf, *offsetp = 0;
   size_t chunk, maxchunk = 16384;
   if (CheckFdAccess(m, out_fd, true, EBADF) == -1) return -1;
@@ -3393,12 +3394,21 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
       got = VfsRead(in_fd, buf, chunk);
     }
     if (got == -1) goto OnFailure;
-    if (offsetp) Write64(offsetp, offset + toto + got);
     if (got == 0) break;
-    while (got > 0) {
-      if ((wrote = VfsWrite(out_fd, buf, got)) == -1) goto OnFailure;
+    // A socket or pipe can take less than we have, and then nothing more. The
+    // program goes on from the offset or the file position, so these count
+    // what was sent, not what was read.
+    for (sent = 0; sent < got; sent += wrote) {
+      if ((wrote = VfsWrite(out_fd, buf + sent, got - sent)) == -1) {
+        if (!offsetp) {
+          err = errno;
+          VfsSeek(in_fd, sent - got, SEEK_CUR);
+          errno = err;
+        }
+        goto OnFailure;
+      }
       toto += wrote;
-      got -= wrote;
+      if (offsetp) Write64(offsetp, offset + toto);
     }
   }
   if (toto) FileWritten(m->system, out_fd, position, -1, toto);
