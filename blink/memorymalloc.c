@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -516,6 +517,7 @@ void FreeSystem(struct System *s) {
   free(s->elf.exe);
   FreeFileMaps(s);
   unassert(!pthread_mutex_destroy(&s->filemaps_lock));
+  free(s->locked);
 #ifdef HAVE_JIT
   DestroyJit(&s->jit);
 #endif
@@ -894,6 +896,68 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
   }
 }
 
+// firebox#P3J: which of the guest's pages are locked, as Linux counts them:
+// each page once, however often it was locked, until it is unlocked or
+// unmapped. The host's mlock() can't say. It sees Blink's memory, where a
+// guest page is part of a larger host page or isn't there yet. All of this
+// runs with mmap_lock held.
+long CountLocked(const struct System *s, i64 a, i64 b) {
+  i64 pages = 0;
+  for (int i = 0; i < s->lockedcount; ++i) {
+    i64 lo = MAX(a, s->locked[i].a), hi = MIN(b, s->locked[i].b);
+    if (lo < hi) pages += (hi - lo) / 4096;
+  }
+  return pages;
+}
+
+void SetLocked(struct System *s, i64 a, i64 b, bool lock) {
+  int n = 0;
+  struct LockedRange *p, left = {0}, right = {0};
+  if (a >= b || (!lock && !s->lockedcount)) return;
+  if (s->lockedcount + 2 > s->lockedspace) {
+    s->lockedspace = s->lockedspace * 2 + 8;
+    unassert(p = (struct LockedRange *)realloc(s->locked,
+                                               s->lockedspace * sizeof(*p)));
+    s->locked = p;
+  }
+  // ranges that [a,b) meets give way, and what stays of them is put back
+  p = s->locked;
+  int at = 0;
+  for (int i = 0; i < s->lockedcount; ++i) {
+    struct LockedRange e = p[i];
+    if (lock ? e.b < a : e.b <= a) {
+      p[n++] = e;
+      at = n;
+    } else if (lock ? e.a > b : e.a >= b) {
+      p[n++] = e;
+    } else if (lock) {
+      a = MIN(a, e.a);
+      b = MAX(b, e.b);
+    } else {
+      if (e.a < a) left = (struct LockedRange){e.a, a};
+      if (e.b > b) right = (struct LockedRange){b, e.b};
+    }
+  }
+  if (lock) left = (struct LockedRange){a, b};
+  struct LockedRange put[2] = {left, right};
+  int k = (left.b != 0) + (right.b != 0);
+  if (!left.b) put[0] = right;
+  memmove(p + at + k, p + at, (n - at) * sizeof(*p));
+  memcpy(p + at, put, k * sizeof(*p));
+  s->lockedcount = n + k;
+}
+
+// Whether `size` more bytes may be locked. Root holds CAP_IPC_LOCK.
+bool MayLockMore(struct System *s, u64 size) {
+  struct rlimit lim;
+  if (!geteuid() || getrlimit(RLIMIT_MEMLOCK, &lim) ||
+      lim.rlim_cur == RLIM_INFINITY) {
+    return true;
+  }
+  u64 max = lim.rlim_cur / 4096, held = CountLocked(s, 0, 0x800000000000);
+  return held <= max && size / 4096 <= max - held;
+}
+
 static void AddPageToRanges(struct ContiguousMemoryRanges *ranges, i64 virt,
                             i64 end) {
   if (!(ranges->i && ranges->p[ranges->i - 1].b == virt)) {
@@ -926,6 +990,7 @@ static void RemoveVirtual(struct System *s, i64 virt, i64 size,
   unsigned pi, p1;
   unassert(!(virt & 4095));
   MEM_LOGF("RemoveVirtual(%#" PRIx64 ", %#" PRIx64 ")", virt, size);
+  SetLocked(s, virt, ROUNDUP(virt + size, 4096), false);
   for (pde = 0, end = virt + size; virt < end; virt += (u64)1 << i) {
     for (pt = s->cr3, i = 39;; i -= 9) {
       pi = p1 = (virt >> i) & 511;
@@ -1930,6 +1995,23 @@ static u8 *NextLeafPte(struct System *s, u8 *slot, i64 virt, i64 *next) {
   return FindLeafPte(s, virt, next);
 }
 
+// mlockall(MCL_CURRENT): every page that is mapped now.
+void LockAllVirtual(struct System *s) {
+  u8 *slot = 0;
+  i64 v = 0, run = -1, next;
+  while (v < 0x800000000000) {
+    slot = NextLeafPte(s, slot, v, &next);
+    bool mapped = slot && (LoadPte(slot) & PAGE_V);
+    if (mapped && run == -1) run = v;
+    if (!mapped && run != -1) {
+      SetLocked(s, run, v, true);
+      run = -1;
+    }
+    v = slot ? v + 4096 : next;
+  }
+  if (run != -1) SetLocked(s, run, v, true);
+}
+
 #ifdef BLINK_A64
 // Only smaps needs a per-VMA walk. Skip holes at the highest missing
 // level, and never fault pages in to answer a query. Caller holds mmap_lock.
@@ -1949,6 +2031,7 @@ void GuestSmaps(struct System *s, struct Buffer *out, bool detail) {
       continue;
     }
     i64 start = v;
+    bool locked = !!CountLocked(s, v, v + 4096);
     struct FileMap *fm = pt & PAGE_FILE ? GetFileMap(s, v) : 0;
     u64 off = fm && fm->offset >= 0 ? fm->offset + v - fm->virt : 0;
     long rss = 0, anon = 0;
@@ -1962,7 +2045,8 @@ void GuestSmaps(struct System *s, struct Buffer *out, bool detail) {
       if (v >= 0x800000000000 || !(slot = FindLeafPte(s, v, &next))) break;
       page = LoadPte(slot);
     } while ((page & PAGE_V) && !((page ^ pt) & same) &&
-             (!(page & PAGE_FILE) || GetFileMap(s, v) == fm));
+             (!(page & PAGE_FILE) || GetFileMap(s, v) == fm) &&
+             (!s->lockedcount || !!CountLocked(s, v, v + 4096) == locked));
     u64 dev = fm ? fm->device : 0;
     AppendFmt(out, "%08" PRIx64 "-%08" PRIx64 " %c%c%c%c %08" PRIx64
                    " %02x:%02x %" PRIu64 " ",
@@ -1983,8 +2067,9 @@ void GuestSmaps(struct System *s, struct Buffer *out, bool detail) {
       continue;
     }
     AppendFmt(out, "\nSize: %16" PRId64 " kB\nKernelPageSize:        4 kB\n"
-                   "MMUPageSize:           4 kB\nRss: %17ld kB\nAnonymous: %11ld kB\n",
-              (v - start) >> 10, rss, anon);
+                   "MMUPageSize:           4 kB\nRss: %17ld kB\nAnonymous: %11ld kB\n"
+                   "Locked: %14ld kB\n",
+              (v - start) >> 10, rss, anon, locked ? rss : 0);
   }
 }
 
@@ -2099,6 +2184,13 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
     v += 4096;
   }
   set = clear = 0;
+  // locked pages keep their contents and stay in memory
+  if ((advice == MADV_DONTNEED_LINUX || advice == MADV_FREE_LINUX ||
+       advice == MADV_REMOVE_LINUX || advice == MADV_COLD_LINUX ||
+       advice == MADV_PAGEOUT_LINUX) &&
+      CountLocked(s, virt, virt + size)) {
+    return einval();
+  }
   switch (advice) {
     case MADV_DONTNEED_LINUX:
     case MADV_DONTNEED_LOCKED_LINUX:
@@ -2413,6 +2505,13 @@ void MoveVirtual(struct System *s, i64 from, i64 to, i64 size, bool keep) {
     }
     unassert(!FreeVirtual(s, to + (v - from), run - v));
     MoveRun(s, v, to + (v - from), run - v, keep);
+    if (s->lockedcount) {  // a lock goes with its pages
+      for (i64 x = v; x < run; x += 4096) {
+        if (!CountLocked(s, x, x + 4096)) continue;
+        SetLocked(s, x, x + 4096, false);
+        SetLocked(s, x - from + to, x - from + to + 4096, true);
+      }
+    }
     v = run;
   }
 }

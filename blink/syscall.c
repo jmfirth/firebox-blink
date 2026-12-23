@@ -562,6 +562,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     // a vfork child shares its parent's memory on Linux, so the advice
     // about what a child inherits applies only to a real fork
     if (!(flags & CLONE_VM_LINUX)) ApplyForkAdvice(m);
+    m->system->lockedcount = m->system->lockfuture = 0;
 #ifdef BLINK_A64
     m->system->vm_peak = m->system->vss;
 #endif
@@ -1258,9 +1259,17 @@ static i32 SysSetRobustList(struct Machine *m, i64 head_addr, u64 len) {
 }
 
 static int ValidateAffinityPid(struct Machine *m, int pid) {
+  bool ours = false;
   if (pid < 0) return esrch();
-  if (pid && pid != m->tid && pid != m->system->pid) return eperm();
-  return 0;
+  if (!pid || pid == m->tid || pid == m->system->pid) return 0;
+  LOCK(&m->system->machines_lock);
+  for (struct Dll *e = dll_first(m->system->machines); e && !ours;
+       e = dll_next(m->system->machines, e)) {
+    ours = MACHINE_CONTAINER(e)->tid == pid;
+  }
+  UNLOCK(&m->system->machines_lock);
+  if (!ours && kill(pid, 0) == -1 && errno == ESRCH) return -1;
+  return eperm();
 }
 
 static int SysSchedSetaffinity(struct Machine *m,  //
@@ -1282,7 +1291,7 @@ static int SysSchedSetaffinity(struct Machine *m,  //
       CPU_SET(i, &sysmask);
     }
   }
-  return sched_setaffinity(pid, sizeof(sysmask), &sysmask);
+  return sched_setaffinity(0, sizeof(sysmask), &sysmask);
 #else
   return 0;  // do nothing
 #endif
@@ -1298,9 +1307,11 @@ static int SysSchedGetaffinity(struct Machine *m,  //
   u8 *mask;
   size_t i, n;
   cpu_set_t sysmask;
-  n = MIN(cpusetsize, CPU_SETSIZE / 8) * 8;
+  // Linux fills as many whole words as it has processors for
+  n = MIN(ROUNDUP(GetCpuCount(), 64), CPU_SETSIZE);
+  if (cpusetsize < n / 8 || (cpusetsize & 7)) return einval();
   if (!(mask = (u8 *)AddToFreeList(m, malloc(n / 8)))) return -1;
-  rc = sched_getaffinity(pid, sizeof(sysmask), &sysmask);
+  rc = sched_getaffinity(0, sizeof(sysmask), &sysmask);
   unassert(rc == 0 || rc == -1);
   if (!rc) {
     rc = n / 8;
@@ -1555,7 +1566,9 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
     } else if (addr > m->system->brk) {
       size = addr - m->system->brk;
       CleanseMemory(m->system, size);
-      if (m->system->rss < GetMaxRss(m->system)) {
+      if (m->system->lockfuture && !MayLockMore(m->system, size)) {
+        // the break stays
+      } else if (m->system->rss < GetMaxRss(m->system)) {
         if (size / 4096 + m->system->vss < GetMaxVss(m->system)) {
           if (ReserveVirtual(m->system, m->system->brk, addr - m->system->brk,
                              PAGE_FILE | PAGE_RW | PAGE_U | PAGE_XD, -1, 0, 0,
@@ -1567,6 +1580,9 @@ static i64 SysBrk(struct Machine *m, i64 addr) {
             }
             MEM_LOGF("increased break %" PRIx64 " -> %" PRIx64, m->system->brk,
                      addr);
+            if (m->system->lockfuture) {
+              SetLocked(m->system, m->system->brk, addr, true);
+            }
             m->system->brk = addr;
           }
         } else {
@@ -1615,15 +1631,27 @@ int GetOflags(struct Machine *m, int fildes) {
   return oflags;
 }
 
+// Whether this program may lock memory at all: root, or a limit above 0.
+static bool MayLock(void) {
+  struct rlimit lim;
+  return !geteuid() || getrlimit(RLIMIT_MEMLOCK, &lim) || lim.rlim_cur;
+}
+
 static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
                        int flags, int fildes, i64 offset) {
   u64 key;
   int oflags;
   bool fixedmap;
+  bool lock = false;
   i64 newautomap;
   if (!IsValidAddrSize(virt, size)) return einval();
   if (flags & MAP_GROWSDOWN_LINUX) return enotsup();
   if ((key = Prot2Page(prot)) == (u64)-1) return einval();
+  if ((flags & MAP_LOCKED_LINUX) && !MayLock()) return eperm();
+  if ((flags & MAP_LOCKED_LINUX) || m->system->lockfuture) {
+    lock = true;
+    if (!MayLockMore(m->system, ROUNDUP(size, 4096))) return eagain();
+  }
 #ifdef BLINK_A64
   if (!(flags & MAP_ANONYMOUS_LINUX)) {
     // these proc files cannot be mapped on Linux either
@@ -1702,6 +1730,9 @@ static i64 SysMmapImpl(struct Machine *m, i64 virt, i64 size, int prot,
 CreateTheMap:
   virt = ReserveVirtual(m->system, virt, size, key, fildes, offset,
                         !!(flags & MAP_SHARED_LINUX), fixedmap);
+  if (virt != -1 && lock) {
+    SetLocked(m->system, virt, virt + ROUNDUP(size, 4096), true);
+  }
   if (virt != -1 && newautomap != -1) {
     m->system->automap = newautomap;
   }
@@ -1756,6 +1787,9 @@ static int MremapGrow(struct System *s, i64 virt, u64 old_size, u64 new_size,
                      pt & (PAGE_PROT | PAGE_NOFORK | PAGE_WIPE),
                      -1, 0, false, false) == -1) {
     return -1;
+  }
+  if (CountLocked(s, virt, virt + 4096)) {
+    SetLocked(s, virt + old_size, virt + new_size, true);
   }
   return 0;
 }
@@ -1837,6 +1871,10 @@ static i64 MremapImpl(struct Machine *m, i64 addr, u64 old_size, u64 new_size,
         (new_size - old_size) / 4096 + s->vss > GetMaxVss(s)) {
       return enomem();
     }
+    if (new_size > old_size && CountLocked(s, addr, addr + 4096) &&
+        !MayLockMore(s, new_size - old_size)) {
+      return eagain();
+    }
   }
   if (newaddr) {
     // mremap_to()
@@ -1900,6 +1938,106 @@ static i64 SysMremap(struct Machine *m, i64 addr, u64 old_size, u64 new_size,
   UNLOCK(&m->system->mmap_lock);
   END_NO_PAGE_FAULTS;
   return res;
+}
+
+// firebox#P3J: mlock(2) and its relatives, as Linux 7.0 answers them
+// (mm/mlock.c). What a program can see of a lock is the count: against
+// RLIMIT_MEMLOCK, in VmLck, and in the calls that refuse locked pages.
+// A locked page is also present, so mlock() faults it in, and a range that
+// can't be is ENOMEM. The lock then stands all the same, as on Linux.
+
+// Locks or unlocks the pages from `a` to `b`, up to the first hole.
+static int LockRange(struct System *s, i64 a, i64 b, bool lock) {
+  i64 v = a;
+  while (v < b && (LoadLeafPte(s, v) & PAGE_V)) v += 4096;
+  SetLocked(s, a, v, lock);
+  return v < b ? enomem() : 0;
+}
+
+static int FaultIn(struct Machine *m, i64 a, i64 b) {
+  for (; a < b; a += 4096) {
+    u64 pt = LoadLeafPte(m->system, a);
+    if (!(pt & PAGE_U)) return enomem();
+    if (HasLinearMapping()) continue;  // the host has it already
+    u64 need = (pt & PAGE_RW) && !(pt & PAGE_MUG) ? PAGE_RW : PAGE_U;
+    if (!LookupAddress2(m, a, need, need)) return eagain();
+  }
+  return 0;
+}
+
+static int LockMemory(struct Machine *m, i64 virt, u64 size, bool present) {
+  int rc;
+  i64 a = virt & -4096;
+  struct System *s = m->system;
+  if (!MayLock()) return eperm();
+  size = ROUNDUP(size + (virt & 4095), 4096);
+  if (!size) return 0;
+  LOCK(&s->mmap_lock);
+  if (size > s->abi->task_size || (u64)a > s->abi->task_size - size) {
+    rc = (u64)a + size < size ? einval() : enomem();
+  } else if (!MayLockMore(s, size - CountLocked(s, a, a + size) * 4096)) {
+    rc = enomem();
+  } else if (!(rc = LockRange(s, a, a + size, true)) && present) {
+    rc = FaultIn(m, a, a + size);
+  }
+  UNLOCK(&s->mmap_lock);
+  return rc;
+}
+
+static int SysMlock(struct Machine *m, i64 virt, u64 size) {
+  return LockMemory(m, virt, size, true);
+}
+
+static int SysMlock2(struct Machine *m, i64 virt, u64 size, int flags) {
+  if (flags & ~MLOCK_ONFAULT_LINUX) return einval();
+  return LockMemory(m, virt, size, !flags);
+}
+
+static int SysMunlock(struct Machine *m, i64 virt, u64 size) {
+  int rc;
+  i64 a = virt & -4096;
+  struct System *s = m->system;
+  size = ROUNDUP(size + (virt & 4095), 4096);
+  if (!size) return 0;
+  if ((u64)a + size < size) return einval();
+  if (size > s->abi->task_size || (u64)a > s->abi->task_size - size) {
+    return enomem();
+  }
+  LOCK(&s->mmap_lock);
+  rc = LockRange(s, a, a + size, false);
+  UNLOCK(&s->mmap_lock);
+  return rc;
+}
+
+// Pages that are already mapped aren't faulted in: Linux ignores what that
+// step answers here, so a program can't rely on it.
+static int SysMlockall(struct Machine *m, int flags) {
+  int rc = 0;
+  struct System *s = m->system;
+  if (!flags || flags == MCL_ONFAULT_LINUX ||
+      (flags &
+       ~(MCL_CURRENT_LINUX | MCL_FUTURE_LINUX | MCL_ONFAULT_LINUX))) {
+    return einval();
+  }
+  if (!MayLock()) return eperm();
+  LOCK(&s->mmap_lock);
+  if ((flags & MCL_CURRENT_LINUX) &&
+      !MayLockMore(s, (s->vss - CountLocked(s, 0, s->abi->task_size)) * 4096)) {
+    rc = enomem();
+  } else {
+    s->lockfuture = flags & MCL_FUTURE_LINUX;
+    if (flags & MCL_CURRENT_LINUX) LockAllVirtual(s);
+  }
+  UNLOCK(&s->mmap_lock);
+  return rc;
+}
+
+static int SysMunlockall(struct Machine *m) {
+  struct System *s = m->system;
+  LOCK(&s->mmap_lock);
+  s->lockedcount = s->lockfuture = 0;
+  UNLOCK(&s->mmap_lock);
+  return 0;
 }
 
 static int XlatMsyncFlags(int flags) {
@@ -3469,18 +3607,18 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
   if (!fd->dirstream && !(fd->dirstream = VfsOpendir(fd->fildes))) {
     return -1;
   }
-  for (i = 0; i + sizeof(rec) <= size; i += reclen) {
+  for (i = 0; !i || i + sizeof(rec) <= size; i += reclen) {
+#ifdef HAVE_SEEKDIR
+    long before = VfsTelldir(fd->dirstream);
+#endif
+    if (!(ent = VfsReaddir(fd->dirstream))) break;
+    // d_off is where the entry after this one is.
     // telldir() can actually return negative on ARM/MIPS/i386
 #ifdef HAVE_SEEKDIR
-    long tell;
-    errno = 0;
-    tell = VfsTelldir(fd->dirstream);
-    unassert(tell != -1 || errno == 0);
-    off = tell;
+    off = VfsTelldir(fd->dirstream);
 #else
     off = -1;
 #endif
-    if (!(ent = VfsReaddir(fd->dirstream))) break;
     len = strlen(ent->d_name);
     if (len + 1 > sizeof(rec.name)) {
       LOGF("ignoring %zu byte d_name: %s", len, ent->d_name);
@@ -3521,6 +3659,12 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
     }
 #endif
     reclen = ROUNDUP(8 + 8 + 2 + 1 + len + 1, 8);
+    if (reclen > size) {  // only the first one can be too long, see above
+#ifdef HAVE_SEEKDIR
+      VfsSeekdir(fd->dirstream, before);
+#endif
+      return einval();
+    }
     memset(&rec, 0, sizeof(rec));
     Write64(rec.ino, ent->d_ino);
     Write64(rec.off, off);
@@ -3578,12 +3722,16 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
     } else {
 #ifdef HAVE_SEEKDIR
       VfsSeekdir(fd->dirstream, offset);
-      rc = 0;
+      rc = offset;
 #else
       LOGF("host platform doesn't support seekdir()");
       rc = enotsup();
 #endif
     }
+#ifdef HAVE_SEEKDIR
+  } else if (whence == SEEK_CUR_LINUX && !offset) {
+    rc = VfsTelldir(fd->dirstream);
+#endif
   } else {
     rc = einval();
   }
@@ -5418,10 +5566,11 @@ static int SysClockSettime(struct Machine *m, int clock, i64 ts) {
   struct timespec ht;
   const struct timespec_linux *gt;
   if (XlatClock(clock, &sysclock) == -1) return -1;
-  if ((gt = (const struct timespec_linux *)OsRead(m, ts, sizeof(*gt)))) {
-    ht.tv_sec = Read64(gt->sec);
-    ht.tv_nsec = Read64(gt->nsec);
+  if (!(gt = (const struct timespec_linux *)OsRead(m, ts, sizeof(*gt)))) {
+    return -1;
   }
+  ht.tv_sec = Read64(gt->sec);
+  ht.tv_nsec = Read64(gt->nsec);
   return clock_settime(sysclock, &ht);
 }
 #endif
@@ -5436,7 +5585,7 @@ static int SysClockGetres(struct Machine *m, int clock, i64 ts) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
       Write64(gtimespec.nsec, htimespec.tv_nsec);
-      OsCopyOut(m, ts, &gtimespec, sizeof(gtimespec));
+      rc = OsCopyOut(m, ts, &gtimespec, sizeof(gtimespec));
     }
   }
   return rc;
@@ -5458,7 +5607,7 @@ static int SysGettimeofday(struct Machine *m, i64 tv, i64 tz) {
   if ((rc = gettimeofday(&htimeval, htimezonep)) != -1) {
     Write64(gtimeval.sec, htimeval.tv_sec);
     Write64(gtimeval.usec, htimeval.tv_usec);
-    if (OsCopyOut(m, tv, &gtimeval, sizeof(gtimeval)) == -1) {
+    if (tv && OsCopyOut(m, tv, &gtimeval, sizeof(gtimeval)) == -1) {
       return -1;
     }
     // "If tzp is not a null pointer, the behavior is unspecified."
@@ -6391,6 +6540,7 @@ static i32 SysGetgroups(struct Machine *m, i32 size, i64 addr) {
   u8 i32buf[4];
   int i, ngroups;
   long ngroups_max;
+  if (size < 0) return einval();
   if (!size) {
     return getgroups(0, 0);
   } else {
@@ -6400,7 +6550,8 @@ static i32 SysGetgroups(struct Machine *m, i32 size, i64 addr) {
 #ifdef __APPLE__
     ngroups_max = size;
 #else
-    ngroups_max = sysconf(_SC_NGROUPS_MAX);
+    // the libc may state POSIX's old 32, also where it takes more
+    ngroups_max = MAX(sysconf(_SC_NGROUPS_MAX), 65536);
 #endif
     size = MIN(size, ngroups_max);
     if (!OsValid(m, addr, (size_t)size * 4, PROT_WRITE)) return -1;
@@ -6422,6 +6573,8 @@ static i32 SysSetgroups(struct Machine *m, i32 size, i64 addr) {
   int i;
   gid_t *group;
   const u8 *group_linux;
+  if (size < 0 || size > 65536) return einval();
+  if (!size) return setgroups(0, 0);
   if (!(group_linux = (const u8 *)OsRead(m, addr, (size_t)size * 4)) ||
       !(group = (gid_t *)AddToFreeList(m, malloc(size * sizeof(gid_t))))) {
     return -1;
@@ -6458,9 +6611,9 @@ static i32 SysSetresgid(struct Machine *m,  //
                         u32 real,           //
                         u32 effective,      //
                         u32 saved) {
-#ifdef HAVE_SETRESGID
+#ifdef HAVE_SETRESUID  // configure asks once for both
   return setresgid(real, effective, saved);
-#elif defined(HAVE_SETREGID)
+#elif defined(HAVE_SETREUID)
   // we're going to assume "saved gids" don't exist if the platform
   // doesn't provide the api for changing them. this lets us ignore
   // complexity regarding how setrgid() vs. setresgid() impact gids
@@ -6897,6 +7050,11 @@ void OsSyscall(struct Machine *m, const struct OsCall *call,
     SYSCALL(5, mremap, SysMremap, STRACE_5);
     SYSCALL(6, pselect6, SysPselect, STRACE_6);
     SYSCALL(3, msync, SysMsync, STRACE_3);
+    SYSCALL(2, mlock, SysMlock, STRACE_2);
+    SYSCALL(3, mlock2, SysMlock2, STRACE_3);
+    SYSCALL(2, munlock, SysMunlock, STRACE_2);
+    SYSCALL(1, mlockall, SysMlockall, STRACE_1);
+    SYSCALL(0, munlockall, SysMunlockall, STRACE_0);
     SYSCALL(3, mprotect, SysMprotect, STRACE_MPROTECT);
     SYSCALL(2, munmap, SysMunmap, STRACE_MUNMAP);
     SYSCALL(4, rt_sigaction, SysSigaction, STRACE_SIGACTION);

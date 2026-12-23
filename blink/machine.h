@@ -347,6 +347,10 @@ struct OsAction {
 #include "os_iface.h"
 #endif
 
+struct LockedRange {
+  i64 a, b;
+};
+
 struct System {
 #ifdef BLINK_A64
   u64 auxv[48];
@@ -388,6 +392,9 @@ struct System {
   long codesize;
   _Atomic(long) rss;
   _Atomic(long) vss;
+  struct LockedRange *locked;  // mlock(): sorted, apart, never touching
+  int lockedcount, lockedspace;
+  int lockfuture;  // mlockall(MCL_FUTURE): what is mapped from now on, too
   struct Dis *dis;
   struct Dll *filemaps;  // changed with mmap_lock and filemaps_lock held
   u64 filemap_ids;
@@ -722,6 +729,10 @@ int ClassifyOp(u64) pureconst;
 void Terminate(P, void (*)(struct Machine *, u64));
 long GetMaxRss(struct System *);
 long GetMaxVss(struct System *);
+long CountLocked(const struct System *, i64, i64);
+void SetLocked(struct System *, i64, i64, bool);
+void LockAllVirtual(struct System *);
+bool MayLockMore(struct System *, u64);
 
 void FlushSmcQueue(struct Machine *);
 bool IsPageInSmcQueue(struct Machine *, i64);

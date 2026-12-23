@@ -398,11 +398,13 @@ static bool GuestRecord(struct Machine *m, const struct GuestProc *proc,
       AppendFmt(b, "%ld %ld %ld %ld 0 %ld 0\n", (long)s->vss, rss, file + shmem,
                 text, s->vm_data + s->vm_stack);
     } else {
-      AppendFmt(b, "VmPeak:\t%8ld kB\nVmSize:\t%8ld kB\nVmRSS:\t%8ld kB\n"
+      AppendFmt(b, "VmPeak:\t%8ld kB\nVmSize:\t%8ld kB\n"
+                   "VmLck:\t%8ld kB\nVmRSS:\t%8ld kB\n"
                    "RssAnon:\t%8ld kB\nRssFile:\t%8ld kB\nRssShmem:\t%8ld kB\n"
                    "VmData:\t%8ld kB\nVmStk:\t%8ld kB\nVmExe:\t%8ld kB\n"
                    "VmLib:\t%8ld kB\n",
-                s->vm_peak * 4, (long)s->vss * 4, rss * 4, anon * 4, file * 4,
+                s->vm_peak * 4, (long)s->vss * 4,
+                CountLocked(s, 0, s->abi->task_size) * 4, rss * 4, anon * 4, file * 4,
                 shmem * 4, s->vm_data * 4, s->vm_stack * 4, text * 4,
                 (s->vm_exec > text ? s->vm_exec - text : 0) * 4);
     }
