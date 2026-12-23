@@ -226,6 +226,7 @@ static void EmitName(struct FbxWasmBuffer *b, const char *s) {
 
 #define WASM_OP_END         0x0Bu
 #define WASM_OP_RETURN      0x0Fu
+#define WASM_OP_ELSE        0x05u
 #define WASM_OP_IF          0x04u /* firebox#735 — MMU-miss bailout guard */
 #define WASM_OP_CALL        0x10u
 /* #695 — control-flow opcodes for the self-loop chain (§4 of the chaining
@@ -2778,6 +2779,66 @@ static void EmitGuestVaTranslateFailCond(struct FbxWasmBuffer *body,
 
 }
 
+/* firebox#6ZA: x86 keeps a thread's loads in order, and its stores, for every
+ * other thread and process to see; an ARM host doesn't for plain accesses. So a
+ * guest access is atomic, as in blink/bus.c. wasm traps on a misaligned atomic:
+ * such an access is plain, with a fence after a load and before a store. */
+enum { ORDER_LOAD, ORDER_STORE };
+
+static void EmitAccessOp(struct FbxWasmBuffer *b, int store, int atomic,
+                         u8 width) {
+  static const u8 kOps[2][2][4] = {
+      {{WASM_OP_I64_LOAD8U, WASM_OP_I64_LOAD16U, WASM_OP_I64_LOAD32U,
+        WASM_OP_I64_LOAD},
+       {0x14, 0x15, 0x16, 0x11}},
+      {{WASM_OP_I64_STORE8, WASM_OP_I64_STORE16, WASM_OP_I64_STORE32,
+        WASM_OP_I64_STORE},
+       {0x1B, 0x1C, 0x1D, 0x18}}};
+  u32 log2 = width == 1 ? 0 : width == 2 ? 1 : width == 4 ? 2 : 3;
+  if (atomic) fbx_wasm_buffer_u8(b, 0xFE);
+  fbx_wasm_buffer_u8(b, kOps[store][atomic][log2]);
+  fbx_wasm_buffer_uleb(b, log2);
+  fbx_wasm_buffer_uleb(b, 0);
+}
+
+static void EmitFence(struct FbxWasmBuffer *b) {
+  fbx_wasm_buffer_u8(b, 0xFE); /* atomic.fence */
+  fbx_wasm_buffer_u8(b, 0x03);
+  fbx_wasm_buffer_u8(b, 0x00);
+}
+
+static void EmitHostOffset(struct FbxWasmBuffer *b, u32 off, int wide) {
+  fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_GET);
+  fbx_wasm_buffer_uleb(b, off);
+  if (wide) fbx_wasm_buffer_u8(b, WASM_OP_I32_WRAP_I64);
+}
+
+/* A load pushes the zero-extended i64 at the host offset in local `off` (an
+ * i64 local if `wide`, else i32); a store writes local `val` there. */
+static void EmitOrderedAccess(struct FbxWasmBuffer *b, int store, u32 off,
+                              int wide, u32 val, u8 width) {
+  int atomic;
+  if (width > 1) {
+    EmitHostOffset(b, off, wide);
+    fbx_wasm_buffer_u8(b, WASM_OP_I32_CONST);
+    fbx_wasm_buffer_sleb(b, width - 1);
+    fbx_wasm_buffer_u8(b, WASM_OP_I32_AND);
+    fbx_wasm_buffer_u8(b, WASM_OP_IF);
+    fbx_wasm_buffer_u8(b, store ? WASM_BLOCKTYPE_EMPTY : WASM_VALTYPE_I64);
+  }
+  for (atomic = width == 1; atomic < 2; ++atomic) {
+    if (store && !atomic) EmitFence(b);
+    EmitHostOffset(b, off, wide);
+    if (store) {
+      fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_GET);
+      fbx_wasm_buffer_uleb(b, val);
+    }
+    EmitAccessOp(b, store, atomic, width);
+    if (!store && !atomic) EmitFence(b);
+    if (width > 1) fbx_wasm_buffer_u8(b, atomic ? WASM_OP_END : WASM_OP_ELSE);
+  }
+}
+
 static void EmitGuestVaHostOffset(struct FbxWasmBuffer *body, u32 mmu_va,
                                   u32 mmu_entry) {
   /* host_offset = (i32)(entry & PAGE_TA) + (i32)(va & 4095). */
@@ -3070,29 +3131,11 @@ static void EmitLoadMem(struct FbxWasmBuffer *body, u32 dst_local,
   EmitMemEffectiveVa(body, s);
   EmitGuestVaToHostOffsetOrBailout(body, /*need_rw=*/0, width, mmu_va,
                                    mmu_entry, bailout_pc_slot);
-  switch (width) {
-    case 1:
-      fbx_wasm_buffer_u8(body, WASM_OP_I64_LOAD8U);
-      fbx_wasm_buffer_uleb(body, 0);
-      fbx_wasm_buffer_uleb(body, 0);
-      break;
-    case 2:
-      fbx_wasm_buffer_u8(body, WASM_OP_I64_LOAD16U);
-      fbx_wasm_buffer_uleb(body, 1);
-      fbx_wasm_buffer_uleb(body, 0);
-      break;
-    case 4:
-      fbx_wasm_buffer_u8(body, WASM_OP_I64_LOAD32U);
-      fbx_wasm_buffer_uleb(body, 2);
-      fbx_wasm_buffer_uleb(body, 0);
-      break;
-    case 8:
-    default:
-      fbx_wasm_buffer_u8(body, WASM_OP_I64_LOAD);
-      fbx_wasm_buffer_uleb(body, 3);
-      fbx_wasm_buffer_uleb(body, 0);
-      break;
-  }
+  /* the translation is done with mmu_entry: it carries the host offset */
+  fbx_wasm_buffer_u8(body, WASM_OP_I64_EXTEND_I32_U);
+  fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_SET);
+  fbx_wasm_buffer_uleb(body, mmu_entry);
+  EmitOrderedAccess(body, ORDER_LOAD, mmu_entry, 1, 0, width);
   fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_SET);
   fbx_wasm_buffer_uleb(body, dst_local);
 }
@@ -3110,31 +3153,11 @@ static void EmitStoreMem(struct FbxWasmBuffer *body, u32 val_local,
   EmitMemEffectiveVa(body, s);
   EmitGuestVaToHostOffsetOrBailout(body, /*need_rw=*/1, width, mmu_va,
                                    mmu_entry, bailout_pc_slot);
-  fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_GET);
-  fbx_wasm_buffer_uleb(body, val_local);
-  switch (width) {
-    case 1:
-      fbx_wasm_buffer_u8(body, WASM_OP_I64_STORE8);
-      fbx_wasm_buffer_uleb(body, 0);
-      fbx_wasm_buffer_uleb(body, 0);
-      break;
-    case 2:
-      fbx_wasm_buffer_u8(body, WASM_OP_I64_STORE16);
-      fbx_wasm_buffer_uleb(body, 1);
-      fbx_wasm_buffer_uleb(body, 0);
-      break;
-    case 4:
-      fbx_wasm_buffer_u8(body, WASM_OP_I64_STORE32);
-      fbx_wasm_buffer_uleb(body, 2);
-      fbx_wasm_buffer_uleb(body, 0);
-      break;
-    case 8:
-    default:
-      fbx_wasm_buffer_u8(body, WASM_OP_I64_STORE);
-      fbx_wasm_buffer_uleb(body, 3);
-      fbx_wasm_buffer_uleb(body, 0);
-      break;
-  }
+  /* the translation is done with mmu_entry: it carries the host offset */
+  fbx_wasm_buffer_u8(body, WASM_OP_I64_EXTEND_I32_U);
+  fbx_wasm_buffer_u8(body, WASM_OP_LOCAL_SET);
+  fbx_wasm_buffer_uleb(body, mmu_entry);
+  EmitOrderedAccess(body, ORDER_STORE, mmu_entry, 1, val_local, width);
 }
 
 /* Lower a CALL_DIRECT IR inst.
@@ -4641,28 +4664,6 @@ static void RegionEa(struct RegionEmit *r, u32 base, int has_index, u32 index,
   }
 }
 
-static void RegionLoadOp(struct FbxWasmBuffer *b, u8 width) {
-  switch (width) {
-    case 1:
-      fbx_wasm_buffer_u8(b, WASM_OP_I64_LOAD8U);
-      fbx_wasm_buffer_uleb(b, 0);
-      break;
-    case 2:
-      fbx_wasm_buffer_u8(b, WASM_OP_I64_LOAD16U);
-      fbx_wasm_buffer_uleb(b, 1);
-      break;
-    case 4:
-      fbx_wasm_buffer_u8(b, WASM_OP_I64_LOAD32U);
-      fbx_wasm_buffer_uleb(b, 2);
-      break;
-    default:
-      fbx_wasm_buffer_u8(b, WASM_OP_I64_LOAD);
-      fbx_wasm_buffer_uleb(b, 3);
-      break;
-  }
-  fbx_wasm_buffer_uleb(b, 0);
-}
-
 /* Consume the guest VA on the stack; leave the i32 host offset of a
  * `width`-byte access, or exit the region with the access uncommitted.  On a
  * failed inline translation the region refills the slot (tlb_fill) and
@@ -4733,29 +4734,6 @@ static void RegionCtxConst(struct RegionEmit *r, u32 k) {
   fbx_wasm_buffer_uleb(b, FBX_T2_CTX_OFF_CONST(k));
 }
 
-static void RegionStoreOp(struct FbxWasmBuffer *b, u8 width) {
-  switch (width) {
-    case 1:
-      fbx_wasm_buffer_u8(b, WASM_OP_I64_STORE8);
-      fbx_wasm_buffer_uleb(b, 0);
-      break;
-    case 2:
-      fbx_wasm_buffer_u8(b, WASM_OP_I64_STORE16);
-      fbx_wasm_buffer_uleb(b, 1);
-      break;
-    case 4:
-      fbx_wasm_buffer_u8(b, WASM_OP_I64_STORE32);
-      fbx_wasm_buffer_uleb(b, 2);
-      break;
-    default:
-      fbx_wasm_buffer_u8(b, WASM_OP_I64_STORE);
-      fbx_wasm_buffer_uleb(b, 3);
-      break;
-  }
-  fbx_wasm_buffer_uleb(b, 0);
-}
-
-#define WASM_OP_ELSE 0x05u
 #define WASM_OP_I32_GT_U 0x4Bu
 
 /* The log entry at l_logp: {width w, the w bytes at l_off}. */
@@ -4772,7 +4750,7 @@ static void RegionLogWindow(struct RegionEmit *r, u8 w) {
   fbx_wasm_buffer_uleb(b, r->l_logp);
   fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_GET);
   fbx_wasm_buffer_uleb(b, r->l_off);
-  RegionLoadOp(b, w);
+  EmitAccessOp(b, /*store=*/0, /*atomic=*/0, w);
   fbx_wasm_buffer_u8(b, WASM_OP_I64_STORE);
   fbx_wasm_buffer_uleb(b, 3);
   fbx_wasm_buffer_uleb(b, 8);
@@ -4843,11 +4821,15 @@ static void RegionMemWrite(struct RegionEmit *r, u32 i, u64 cur_pc, u8 width,
   fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_SET);
   fbx_wasm_buffer_uleb(b, r->l_off);
   if (r->log) RegionLogStore(r, i, cur_pc, width);
-  fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_GET);
-  fbx_wasm_buffer_uleb(b, r->l_off);
-  fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_GET);
-  fbx_wasm_buffer_uleb(b, val_local);
-  RegionStoreOp(b, width);
+  EmitOrderedAccess(b, ORDER_STORE, r->l_off, 0, val_local, width);
+}
+
+/* Consume the guest VA on the stack and push the `width` bytes there. */
+static void RegionMemRead(struct RegionEmit *r, u32 i, u64 cur_pc, u8 width) {
+  RegionTranslate(r, i, cur_pc, /*need_rw=*/0, width);
+  fbx_wasm_buffer_u8(r->body, WASM_OP_LOCAL_SET);
+  fbx_wasm_buffer_uleb(r->body, r->l_off);
+  EmitOrderedAccess(r->body, ORDER_LOAD, r->l_off, 0, 0, width);
 }
 
 /* rsp += delta (64-bit stack: PUSH/POP/CALL/RET without 0x66, which the
@@ -4878,8 +4860,7 @@ static void RegionPopTmp(struct RegionEmit *r, u32 i, u64 cur_pc) {
   struct FbxWasmBuffer *b = r->body;
   fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_GET);
   fbx_wasm_buffer_uleb(b, RegionG(r, FBX_GREG_RSP));
-  RegionTranslate(r, i, cur_pc, /*need_rw=*/0, 8);
-  RegionLoadOp(b, 8);
+  RegionMemRead(r, i, cur_pc, 8);
   fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_SET);
   fbx_wasm_buffer_uleb(b, r->l_tmp);
   RegionBumpRsp(r, 8);
@@ -5370,8 +5351,7 @@ static int RegionEmitMember(struct RegionEmit *r, u32 i) {
       case FBX_IR_OP_LOAD: {
         u8 w = RegionWidth(p->width);
         RegionMemEa(r, p, /*index_in_dst=*/0);
-        RegionTranslate(r, i, cur_pc, /*need_rw=*/0, w);
-        RegionLoadOp(b, w);
+        RegionMemRead(r, i, cur_pc, w);
         fbx_wasm_buffer_u8(b, WASM_OP_LOCAL_SET);
         fbx_wasm_buffer_uleb(b, VregLocal(p->dst));
         break;
