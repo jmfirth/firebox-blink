@@ -3046,7 +3046,15 @@ static int RxParse(struct RxModule *x, const u8 *d, size_t n) {
 static int RxSkipImm(u8 op, const u8 **p) {
   switch (op) {
     case 0x02: case 0x03: case 0x04:
-      (*p)++; /* blocktype: the emitter only uses 0x40 */
+      (*p)++; /* blocktype: the emitter uses 0x40 and i64 */
+      return 1;
+    case 0xFE:
+      if (*(*p)++ == 0x03) {
+        (*p)++;
+      } else {
+        RxUleb(p);
+        RxUleb(p);
+      }
       return 1;
     case 0x0C: case 0x0D: case 0x10: case 0x20: case 0x21: case 0x22:
       RxUleb(p);
@@ -3137,7 +3145,8 @@ static u64 RxRun(struct RxModule *x, u32 fi, const u64 *args, int depth) {
         FAIL("unreachable executed");
       case 0x02: case 0x03: case 0x04: {
         const u8 *els, *end;
-        if (*p++ != 0x40) FAIL("blocktype");
+        if (*p != 0x40 && !(op == 0x04 && *p == 0x7E)) FAIL("blocktype");
+        p++;
         end = RxFindEnd(p, f->end, &els);
         if (!end) FAIL("no end");
         lab[nl].body = p;
@@ -3224,6 +3233,31 @@ static u64 RxRun(struct RxModule *x, u32 fi, const u64 *args, int depth) {
       case 0x22: loc[RxUleb(&p)] = st[sp - 1]; break;
       case 0x41: PUSH(I32(RxSleb(&p))); break;
       case 0x42: PUSH(RxSleb(&p)); break;
+      case 0xFE: { /* firebox#6ZA: atomic accesses, which trap off their size */
+        static const u8 kWidth[] = {8, 0, 0, 1, 2, 4, 0, 8, 0, 0, 1, 2, 4};
+        u8 sub = *p++;
+        u64 off, a, v = 0;
+        u32 w;
+        if (sub == 0x03) {
+          p++;
+          break;
+        }
+        w = sub >= 0x11 && sub <= 0x1D ? kWidth[sub - 0x11] : 0;
+        if (!w) FAIL("atomic opcode %#x", sub);
+        if (1u << RxUleb(&p) != w) FAIL("atomic alignment");
+        off = RxUleb(&p);
+        if (sub >= 0x18) v = POP();
+        a = (u32)POP() + off;
+        if (a % w) FAIL("misaligned atomic at %#llx", (unsigned long long)a);
+        if (!RxMem(x, a, w)) return 0;
+        if (sub >= 0x18) {
+          memcpy(x->mem + a, &v, w);
+        } else {
+          memcpy(&v, x->mem + a, w);
+          PUSH(v);
+        }
+        break;
+      }
       default:
         if (op >= 0x28 && op <= 0x3E) {
           u64 off, a, v = 0;
@@ -3847,7 +3881,8 @@ TEST(FbxRegionExec, CmovAndTestMemoryImmediate) {
 
 TEST(FbxRegionExec, ReadModifyWriteMemory) {
   /* firebox#T3R3: `op [m], r`, `op [m], imm`, INC/DEC/NEG/NOT [m] against
-   * kAlu on the same operands: the memory written and the flags.  Then the
+   * kAlu on the same operands: the memory written and the flags, at every
+   * alignment (firebox#6ZA: a misaligned access has a path of its own).  Then the
    * same `add [m], 1` on the read-only page leaves at the instruction with
    * memory and flags untouched. */
   static const struct {
@@ -3870,14 +3905,17 @@ TEST(FbxRegionExec, ReadModifyWriteMemory) {
       {3, {0xf7, 0x57, 0x04}, 4, ALU_NOT, 4, 0},
   };
   static const char kData[] = "region-data:0123456789abcdef";
-  unsigned k;
-  for (k = 0; k < sizeof t / sizeof t[0]; ++k) {
+  unsigned k, n;
+  for (n = 0; n < 8 * sizeof t / sizeof t[0]; ++n) {
     struct RgInsn b[2];
     const struct RgInsn *blocks[1] = {b};
-    unsigned lens[1] = {2}, len = t[k].len;
+    unsigned lens[1] = {2}, len, off;
     struct Machine m0, om;
     struct RxRun r;
     u64 x = 0, z, got = 0;
+    k = n / 8;
+    len = t[k].len;
+    off = t[k].off + n % 8;
     memset(b, 0, sizeof b);
     b[0].ip = RX_CODE;
     b[0].len = (u8)len;
@@ -3889,20 +3927,20 @@ TEST(FbxRegionExec, ReadModifyWriteMemory) {
     RxMachine(&m0);
     m0.flags = 0x202 | 0x8d5 | (0x33u << 24);
     RxSetG(&m0, 3, 0x8000000180000081ull);
-    RxSetG(&m0, 7, RX_DATA_VA);
+    RxSetG(&m0, 7, RX_DATA_VA + n % 8);
     om = m0;
-    memcpy(&x, kData + t[k].off, t[k].w);
+    memcpy(&x, kData + off, t[k].w);
     z = (u64)kAlu[t[k].alu][t[k].w == 1 ? 0 : t[k].w == 2 ? 1 : t[k].w == 4 ? 2 : 3](
         &om, x, t[k].y);
     RxExec(blocks, lens, 1, &m0, 0, &r);
-    if (r.err) fprintf(stderr, "rmw case %u: %s\n", k, r.why);
+    if (r.err) fprintf(stderr, "rmw case %u+%u: %s\n", k, n % 8, r.why);
     ASSERT_EQ(0, r.err);
-    memcpy(&got, &r.frames[0][t[k].off], t[k].w);
+    memcpy(&got, &r.frames[0][off], t[k].w);
     EXPECT_EQ(t[k].w == 8 ? z : z & ((1ull << (8 * t[k].w)) - 1), got);
     EXPECT_EQ(om.flags, r.m.flags);
     EXPECT_EQ(RX_CODE + len, r.m.ip);
-    EXPECT_EQ(0, memcmp(r.frames[0] + t[k].off + t[k].w,
-                        kData + t[k].off + t[k].w, 4));
+    EXPECT_EQ(0, memcmp(r.frames[0] + off + t[k].w,
+                        kData + off + t[k].w, 4));
   }
   {
     static const struct RgInsn ro[] = {{RX_CODE, 3, {0x83, 0x07, 0x01}},
