@@ -1960,7 +1960,10 @@ static int FaultIn(struct Machine *m, i64 a, i64 b) {
     if (!(pt & PAGE_U)) return enomem();
     if (HasLinearMapping()) continue;  // the host has it already
     u64 need = (pt & PAGE_RW) && !(pt & PAGE_MUG) ? PAGE_RW : PAGE_U;
-    if (!LookupAddress2(m, a, need, need)) return eagain();
+    if (!LookupAddress2(m, a, need, need)) {
+      // EFAULT is a page past the end of its file, else memory ran out
+      return errno == EFAULT ? enomem() : eagain();
+    }
   }
   return 0;
 }
