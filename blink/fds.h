@@ -54,7 +54,7 @@ void DropGuestProc(struct GuestProc *);
 #endif
 
 struct Fd {
-  u64 id;          // no two of a process ever share one
+  u64 id;          // no two of a process ever share one, also over execve
 #ifdef BLINK_A64
   struct GuestProc *proc;
 #endif
@@ -80,7 +80,6 @@ enum { kFdUnknown, kFdRegular, kFdOther };
 
 struct Fds {
   struct Dll *list;
-  u64 ids;
   pthread_mutex_t_ lock;
 };
 

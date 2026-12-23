@@ -391,7 +391,7 @@ struct System {
   struct Dis *dis;
   struct Dll *filemaps;  // changed with mmap_lock and filemaps_lock held
   u64 filemap_ids;
-  u64 filechecks;  // filemaps_lock
+  u64 mappedfiles;  // how many handles there were (filemaps_lock)
   struct MachineMemstat memstat;
   struct Dll *machines;
   uintptr_t ender;

@@ -79,7 +79,7 @@ struct MappedFile {
   _Atomic(int) refs;      // file maps, and loads under way
   bool regular;           // has a size, past which there is no page
   bool forking;           // fork holds the lock
-  u64 checked;            // the FileWritten that looked last (filemaps_lock)
+  u64 serial;             // from 1, in the order they were made
   u64 opened;             // Fd::id of the program's descriptor, or zero
   u64 device, inode;      // may be another file's too: see FileWritten
   i64 size;               // as of the last load; a difference means that the
@@ -1085,6 +1085,9 @@ static struct MappedFile *HoldFile(struct System *s, int fd) {
   f->device = st.st_dev;
   f->inode = st.st_ino;
   NoteFile(f, &st);
+  LOCK(&s->filemaps_lock);
+  f->serial = ++s->mappedfiles;
+  UNLOCK(&s->filemaps_lock);
   return f;
 }
 
@@ -1228,27 +1231,30 @@ static bool IdentifyFile(struct System *s, int fildes, u64 *device,
   return regular;
 }
 
-// Returns the next handle on a file that `turn` did not see yet, or null. A
-// file mapped through several descriptors has a handle for each. A handle on
+// Returns the next handle on a file after the one numbered `*last`, or null. A
+// file mapped through several descriptors has a handle for each. The caller
+// keeps its place itself: with a mark in the handle, two threads that write at
+// once would each skip what the other one looked at. A handle on
 // another file with the same numbers may be among them. For that one nothing
 // happens but a look at it and, at worst, a page read again.
 static struct MappedFile *NextHandle(struct System *s, u64 device, u64 inode,
-                                     u64 *turn) {
+                                     u64 *last) {
   struct Dll *e;
-  struct MappedFile *f = 0;
+  struct MappedFile *f, *next = 0;
   LOCK(&s->filemaps_lock);
-  if (!*turn) *turn = ++s->filechecks;
   for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
     f = FILEMAP_CONTAINER(e)->file;
-    if (f && f->inode == inode && f->device == device && f->checked < *turn) {
-      f->checked = *turn;
-      atomic_fetch_add(&f->refs, 1);
-      break;
+    if (f && f->inode == inode && f->device == device && f->serial > *last &&
+        (!next || f->serial < next->serial)) {
+      next = f;
     }
-    f = 0;
+  }
+  if (next) {
+    *last = next->serial;
+    atomic_fetch_add(&next->refs, 1);
   }
   UNLOCK(&s->filemaps_lock);
-  return f;
+  return next;
 }
 
 // The program is about to write to this descriptor. If it also maps the file,
@@ -1258,10 +1264,10 @@ static struct MappedFile *NextHandle(struct System *s, u64 device, u64 inode,
 i64 FileBeforeWrite(struct System *s, int fildes) {
   i64 end;
   struct MappedFile *f;
-  u64 device, inode, turn = 0;
+  u64 device, inode, last = 0;
   bool mapped = false, unloaded = false, code = false;
   if (!IdentifyFile(s, fildes, &device, &inode)) return -1;
-  while ((f = NextHandle(s, device, inode, &turn))) {
+  while ((f = NextHandle(s, device, inode, &last))) {
     mapped = true;
     LOCK(&f->lock);
     CheckFile(s, f, &end, &unloaded, &code);
@@ -1284,12 +1290,12 @@ void FileWritten(struct System *s, int fildes, i64 position, i64 offset,
   struct stat st;
   i64 end, from, to;
   struct MappedFile *f;
-  u64 device, inode, turn = 0;
+  u64 device, inode, last = 0;
   bool known = false, unloaded = false, code = false;
   if (!IdentifyFile(s, fildes, &device, &inode)) return;
   from = 0;
   to = INT64_MAX;
-  while ((f = NextHandle(s, device, inode, &turn))) {
+  while ((f = NextHandle(s, device, inode, &last))) {
     if (!known) {
       known = true;
       if (offset == -1) {

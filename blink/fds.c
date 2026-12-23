@@ -36,9 +36,12 @@
 #include "blink/thread.h"
 #include "blink/vfs.h"
 
+// Counts for the host process, not for a System: execve makes a new System
+// and hands it the old descriptors. Fork copies it, along with the mappings.
+static _Atomic(u64) g_fdids;
+
 void InitFds(struct Fds *fds) {
   fds->list = 0;
-  fds->ids = 0;
   unassert(!pthread_mutex_init(&fds->lock, 0));
 }
 
@@ -47,7 +50,7 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
   if (fildes >= 0) {
     if ((fd = (struct Fd *)calloc(1, sizeof(*fd)))) {
       dll_init(&fd->elem);
-      fd->id = ++fds->ids;
+      fd->id = atomic_fetch_add(&g_fdids, 1) + 1;
       fd->cb = &kFdCbHost;
       fd->fildes = fildes;
       fd->oflags = oflags;
