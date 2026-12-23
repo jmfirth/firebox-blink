@@ -459,8 +459,9 @@ static int Mincore(struct Machine *m, u64 addr, u64 len, u64 vec) {
       // In core means the guest has a page there. A file page counts
       // before its first touch, as one in the page cache does on Linux,
       // and so does an anonymous page that was only read.
-      bytes[i] = !(pte & PAGE_RSRV) &&
-                 (!(pte & PAGE_COLD) || (pte & (PAGE_DISK | PAGE_SEEN)));
+      bytes[i] = IsUnloadedPte(pte) ||
+                 (!(pte & PAGE_RSRV) &&
+                  (!(pte & PAGE_COLD) || (pte & (PAGE_DISK | PAGE_SEEN))));
     }
     int rc = OsCopyOut(m, vec, bytes, n);
     UNLOCK(&m->system->mmap_lock);
@@ -540,12 +541,19 @@ static void Service(struct Machine *m) {
 // A miss is serviced here, never from the interpreter. The mmap mutex
 // serializes runners, page recycling and mapping changes. Drop it before
 // signal handling and blocking services, including a fork checkpoint.
-static bool Refill(struct Machine *m, A64Stop *stop) {
+// A file page that is not in memory is left to the caller, which loads it
+// after dropping the mutex: reading a file may take long.
+static bool Refill(struct Machine *m, A64Stop *stop, bool *unloaded) {
   u64 va = stop->address & -4096ull;
   u64 mask = stop->access == A64_EXEC ? PAGE_XD :
              stop->access == A64_WRITE ? PAGE_RW : PAGE_U;
-  u64 pte = va < 0x800000000000ull
-                ? FindGuestPage(m, va, mask, mask & ~PAGE_XD) : 0;
+  u64 need = mask & ~PAGE_XD;
+  u64 pte = va < 0x800000000000ull ? LoadLeafPte(m->system, va) : 0;
+  if ((pte & PAGE_V) && IsUnloadedPte(pte) && (pte & mask) == need) {
+    *unloaded = true;
+    return false;
+  }
+  pte = va < 0x800000000000ull ? FindGuestPage(m, va, mask, need) : 0;
   unsigned prot = (pte & PAGE_U ? A64_READ : 0) |
                   (pte & PAGE_RW ? A64_WRITE : 0) |
                   (pte & PAGE_XD ? 0 : A64_EXEC);
@@ -597,13 +605,24 @@ static bool ReadCounter(struct Machine *m, const A64Stop *stop) {
 static void Step(struct Machine *m) {
   if (atomic_load_explicit(&m->attention, memory_order_acquire))
     CheckForSignals(m);
+  bool unloaded = false;
   LOCK(&m->system->mmap_lock);
   LOCK(&m->system->arm_lock);
   A64Stop stop = a64_run(&m->arm, 16384);
   UNLOCK(&m->system->arm_lock);
   if (stop.reason == A64_FAULT && stop.signo == 11 && stop.access &&
-      Refill(m, &stop)) stop.reason = A64_BUDGET;
+      Refill(m, &stop, &unloaded)) stop.reason = A64_BUDGET;
   UNLOCK(&m->system->mmap_lock);
+  if (unloaded) {
+    if (LoadFilePage(m, stop.address & -4096ull)) {
+      stop.reason = A64_BUDGET;
+    } else if (m->segvcode & kSegvBus) {
+      stop.signo = SIGBUS_LINUX;
+      stop.si_code = m->segvcode & ~kSegvBus;
+    } else {
+      stop.si_code = m->segvcode;
+    }
+  }
   if (stop.reason == A64_FAULT && stop.signo == SIGILL_LINUX &&
       ReadCounter(m, &stop)) stop.reason = A64_BUDGET;
   m->ip = m->arm.pc;
@@ -611,10 +630,11 @@ static void Step(struct Machine *m) {
     Service(m);
   } else if (stop.reason == A64_FAULT) {
     m->faultaddr = stop.address;
-    if (stop.signo == SIGSEGV_LINUX)
+    if (stop.signo == SIGSEGV_LINUX ||
+        (stop.signo == SIGBUS_LINUX && stop.si_code == BUS_ADRERR_LINUX))
       m->esr = (stop.access == A64_EXEC ? 0x82000000 : 0x92000000) |
                (stop.access == A64_WRITE ? 64 : 0) |
-               (stop.si_code == 2 ? 15 : 7);
+               (stop.signo == SIGSEGV_LINUX && stop.si_code == 2 ? 15 : 7);
     if (stop.signo == SIGBUS_LINUX && stop.si_code == 1)
       m->esr = 0x92000021 | (stop.access == A64_WRITE ? 64 : 0);
     // a program that handles SIGILL, as one that probes the CPU does, must

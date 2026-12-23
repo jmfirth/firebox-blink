@@ -642,6 +642,7 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
 #endif
       fd->path = JoinPath(GetDirFildesPath(m->system, dirfildes), path);
       UNLOCK(&m->system->fds.lock);
+      if (sysflags & O_TRUNC) FileWritten(m->system, fildes);
     }
   } else {
 #ifdef __FreeBSD__

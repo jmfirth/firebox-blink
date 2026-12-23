@@ -248,6 +248,18 @@ TryAgain:
       break;
     }
   } while ((level -= 9) >= 12);
+  if (IsUnloadedPte(entry) && !m->metal) {
+    // Linux looks at the permissions first: no page is loaded for an access
+    // that fails anyway. The caller compares the bits again and reports it.
+    if ((entry & mask) != need) return entry;
+    if (m->nofault) {
+      m->segvcode = SEGV_MAPERR_LINUX;
+      errno = ENOBUFS;
+      return 0;
+    }
+    if (!LoadFilePage(m, page)) return 0;
+    goto TryAgain;
+  }
   if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
     return 0;
   }

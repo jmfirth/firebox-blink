@@ -102,7 +102,7 @@
 // Software MMU leaf metadata for arm64 procfs. PAGE_FILE alone also
 // describes named anonymous mappings such as the initial stack.
 #define PAGE_COLD  0x0004000000000000  // no resident guest page
-#define PAGE_DISK  0x0008000000000000  // file-backed VMA
+#define PAGE_DISK  0x0008000000000000  // file-backed VMA (private ones on x86)
 #define PAGE_COW   0x0000000000000008  // private file page written
 #define PAGE_SEEN  0x0000000000000020  // cold page was read: the zero page
 #define PAGE_STACK 0x0000000000000010  // main stack
@@ -112,6 +112,8 @@
 #define PAGE_LOCK  0x0080000000000000  // a bit used to increment lock counts
 #define PAGE_LOCKS 0x7f80000000000000  // a page can be locked by 255 threads
 #define PAGE_XD    0x8000000000000000  // disable executing memory if bit set
+
+#define kSegvBus 64  // in Machine::segvcode: SIGBUS, and the rest is its code
 
 #define SREG_ES 0
 #define SREG_CS 1
@@ -193,7 +195,11 @@ struct PageLocks {
   struct PageLock *p;
 };
 
+struct MappedFile;
+
 struct FileMap {
+  u64 id;           // no two maps of a process ever share one
+  struct MappedFile *file;  // what a private map loads its pages from
   u64 device, inode;
   i64 virt;         // start address of map
   i64 size;         // bytes originally mapped
@@ -383,7 +389,9 @@ struct System {
   _Atomic(long) rss;
   _Atomic(long) vss;
   struct Dis *dis;
-  struct Dll *filemaps;
+  struct Dll *filemaps;  // changed with mmap_lock and filemaps_lock held
+  u64 filemap_ids;
+  u64 filechecks;  // filemaps_lock
   struct MachineMemstat memstat;
   struct Dll *machines;
   uintptr_t ender;
@@ -404,6 +412,7 @@ struct System {
   pthread_mutex_t exec_lock;
   pthread_mutex_t sig_lock;
   pthread_mutex_t mmap_lock;
+  pthread_mutex_t filemaps_lock;
 #endif
   void (*onfilemap)(struct System *, struct FileMap *);
   void (*onsymbols)(struct System *);
@@ -536,7 +545,7 @@ struct Machine {                         //
   char comm[16];                         // prctl(PR_SET_NAME), per thread
   bool boop;                             //
   i8 trapno;                             //
-  i8 segvcode;                           //
+  i8 segvcode;                           // kSegvBus is set for a SIGBUS
   struct MachineTlb tlb[32];             //
   sigjmp_buf onhalt;                     //
 #ifdef BLINK_A64
@@ -605,6 +614,17 @@ int LoadInstruction2(struct Machine *, u64);
 void ExecuteInstruction(struct Machine *);
 void FbxInterpretOne(struct Machine *);
 u64 AllocatePageTable(struct System *);
+// A page of a private file mapping that is not in memory. It is loaded when
+// it is first touched. With PAGE_HOST it was in memory before, and its host
+// page is still there to load it into again.
+static inline bool IsUnloadedPte(u64 pt) {
+  return (pt & (PAGE_RSRV | PAGE_DISK | PAGE_MAP | PAGE_MUG)) ==
+         (PAGE_RSRV | PAGE_DISK);
+}
+bool LoadFilePage(struct Machine *, i64);
+void FileWritten(struct System *, int);
+void LockMappedFiles(struct System *);
+void UnlockMappedFiles(struct System *);
 u64 AllocateAnonymousPage(struct System *);
 void FreeAnonymousPage(struct System *, u8 *);
 u64 FindPageTableEntry(struct Machine *, u64);

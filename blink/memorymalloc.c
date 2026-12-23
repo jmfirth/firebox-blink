@@ -50,6 +50,7 @@
 #include "blink/util.h"
 #include "blink/vfs.h"
 #include "blink/x86.h"
+#include "blink/xlat.h"
 
 struct Allocator {
   pthread_mutex_t_ lock;
@@ -68,6 +69,23 @@ static void FillPage(void *p, int c) {
 static void ClearPage(void *p) {
   FillPage(p, 0);
 }
+
+// The open file behind private mappings (firebox#PVZ). Like Linux, a mapping
+// keeps the file open, so its pages can still be read after the program closed
+// its descriptor and after the file was renamed or removed.
+struct MappedFile {
+  pthread_mutex_t_ lock;  // one load at a time; before filemaps_lock
+  int fd;                 // our own handle on the program's open file
+  _Atomic(int) refs;      // file maps, and loads under way
+  bool regular;           // has a size, past which there is no page
+  bool forking;           // fork holds the lock
+  u64 checked;            // the FileWritten that looked last (filemaps_lock)
+  const void *opened;     // the program's descriptor, to share one handle
+  u64 device, inode;
+  i64 size;               // as of the last load; a difference means that the
+  struct timespec mtim;   // pages in memory may be older than the file
+  struct timespec ctim;
+};
 
 static struct HostPage *NewHostPage(void) {
   return (struct HostPage *)malloc(sizeof(struct HostPage));
@@ -113,8 +131,40 @@ static size_t GetBigSize(size_t n) {
   return ROUNDUP(n, z);
 }
 
+#ifdef __wasm__
+int32_t __wasilibc_shm_file(uint32_t op, int fd, uint64_t len, uint64_t *out);
+#define kShmFileHold 9
+#endif
+
+// Returns a handle on the open file behind `fd`, or -1. close() ends it.
+static int HoldOpenFile(int fd) {
+#ifdef __wasm__
+  // The host's reference to an open file (firebox#FE3) is no descriptor: the
+  // program cannot see its number, and closing it drops no fcntl lock. A flock
+  // stays held while it lives, as it does on Linux while the file is mapped.
+  // A runtime that does not know it answers EINVAL.
+  uint64_t ref;
+  int e = __wasilibc_shm_file(kShmFileHold, fd, 0, &ref);
+  if (!e) return (int)ref;
+  if (e != EINVAL) {
+    errno = e;
+    return -1;
+  }
+#endif
+  return VfsFcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd);
+}
+
+static void DropFile(struct MappedFile *f) {
+  if (f && atomic_fetch_sub(&f->refs, 1) == 1) {
+    VfsClose(f->fd);
+    unassert(!pthread_mutex_destroy(&f->lock));
+    free(f);
+  }
+}
+
 static void FreeFileMap(struct FileMap *fm) {
   if (fm) {
+    DropFile(fm->file);
     free(fm->present);
     free(fm->path);
     free(fm);
@@ -253,6 +303,7 @@ struct System *NewSystem(struct XedMachineMode mode) {
   InitFds(&s->fds);
   unassert(!pthread_mutex_init(&s->sig_lock, 0));
   unassert(!pthread_mutex_init(&s->mmap_lock, 0));
+  unassert(!pthread_mutex_init(&s->filemaps_lock, 0));
 #ifdef BLINK_A64
   unassert(!pthread_mutex_init(&s->arm_lock, 0));
 #endif
@@ -464,6 +515,7 @@ void FreeSystem(struct System *s) {
   free(s->elf.prog);
   free(s->elf.exe);
   FreeFileMaps(s);
+  unassert(!pthread_mutex_destroy(&s->filemaps_lock));
 #ifdef HAVE_JIT
   DestroyJit(&s->jit);
 #endif
@@ -562,30 +614,29 @@ void FreeMachine(struct Machine *m) {
   }
 }
 
-u64 AllocateAnonymousPage(struct System *s) {
+// Takes a page from the pool, a used one first if it will be overwritten. It
+// holds zeros unless *dirty says otherwise.
+static u8 *TakeHostPage(struct System *s, bool overwrite, bool *dirty) {
   u8 *page;
   size_t i, n;
-  uintptr_t real;
   struct HostPage *h;
   LOCK(&g_allocator.lock);
-  bool dirty = !g_allocator.pages;
-  struct HostPage **list = dirty ? &g_allocator.dirty : &g_allocator.pages;
+  *dirty = overwrite ? !!g_allocator.dirty : !g_allocator.pages;
+  struct HostPage **list = *dirty ? &g_allocator.dirty : &g_allocator.pages;
   if ((h = *list)) {
     *list = h->next;
     UNLOCK(&g_allocator.lock);
     page = h->page;
     FreeHostPage(h);
-    // The pop grants exclusive ownership. Clear before returning to any
-    // caller, including page tables and partial file reads at EOF.
-    if (dirty) ClearPage(page);
-    goto Finished;
-  } else {
-    UNLOCK(&g_allocator.lock);
+    s->rss += 1;
+    return page;
   }
+  UNLOCK(&g_allocator.lock);
+  *dirty = false;
   n = 64;
   page = (u8 *)AllocateBig(n * 4096, PROT_READ | PROT_WRITE,
                            MAP_ANONYMOUS_ | MAP_PRIVATE, -1, 0);
-  if (!page) return -1;
+  if (!page) return 0;
   LOCK(&g_allocator.lock);
   for (i = n; i-- > 1;) {
     unassert((h = NewHostPage()));
@@ -594,8 +645,18 @@ u64 AllocateAnonymousPage(struct System *s) {
     g_allocator.pages = h;
   }
   UNLOCK(&g_allocator.lock);
-Finished:
   s->rss += 1;
+  return page;
+}
+
+u64 AllocateAnonymousPage(struct System *s) {
+  bool dirty;
+  uintptr_t real;
+  u8 *page = TakeHostPage(s, false, &dirty);
+  if (!page) return -1;
+  // The pop grants exclusive ownership. Clear before returning to any
+  // caller, including page tables.
+  if (dirty) ClearPage(page);
   real = (uintptr_t)page;
   unassert(!(real & ~PAGE_TA));
   return real | PAGE_HOST | PAGE_U | PAGE_RW | PAGE_V;
@@ -667,7 +728,10 @@ struct FileMap *AddFileMap(struct System *s, i64 virt, i64 size,
       }
       fm->pages = pages;
       dll_init(&fm->elem);
+      LOCK(&s->filemaps_lock);
+      fm->id = ++s->filemap_ids;
       dll_make_first(&s->filemaps, &fm->elem);
+      UNLOCK(&s->filemaps_lock);
       ELF_LOGF("AddFileMap(%#" PRIx64 ", %#" PRIx64 ", %s, %#" PRIx64 ")", virt,
                size, path, offset);
       return fm;
@@ -685,7 +749,8 @@ static void AddFileMapViaMap(struct System *s, i64 virt, i64 size, int fildes,
   LOCK(&s->fds.lock);
   path = (fd = GetFd(&s->fds, fildes)) ? strdup(fd->path) : 0;
   UNLOCK(&s->fds.lock);
-  fm = AddFileMap(s, virt, size, path, offset);
+  // a descriptor may have no path, and its mapping still needs its file
+  fm = AddFileMap(s, virt, size, path ? path : "", offset);
   if (fm) fm->readonly = readonly;
   free(path);
   if (fm && s->dis && s->onfilemap) {
@@ -716,6 +781,7 @@ static void UnmarkFilePage(struct System *s, i64 virt) {
   struct Dll *e;
   struct FileMap *fm;
   lru = false;
+  LOCK(&s->filemaps_lock);
   for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
     fm = FILEMAP_CONTAINER(e);
     if (virt >= fm->virt && virt < fm->virt + fm->size) {
@@ -736,6 +802,7 @@ static void UnmarkFilePage(struct System *s, i64 virt) {
     }
     lru = true;
   }
+  UNLOCK(&s->filemaps_lock);
 }
 
 static void WaitForPageToNotBeLocked(struct System *s, i64 virt, u8 *pte) {
@@ -792,8 +859,8 @@ static bool FreePage(struct System *s, i64 virt, u64 entry, u64 size,
 #endif
   }
   if ((entry & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST) {
-    unassert(~entry & PAGE_RSRV);
-    s->memstat.committed -= 1;
+    if (entry & PAGE_RSRV) s->memstat.reserved -= 1;
+    else s->memstat.committed -= 1;
     page = (u8 *)(uintptr_t)(entry & PAGE_TA);
     RecyclePage(page, true);
     --*rss_delta;
@@ -945,22 +1012,371 @@ static int DetermineHostProtection(int prot) {
   return sysprot;
 }
 
-// Copies up to `n` bytes of the file at `off` into a zeroed pool page
-// (firebox#EJM). A short read or EOF leaves the tail zero, which the
-// partial final page of an ELF segment relies on. A read error is not EOF.
-static bool FillPrivateFilePage(u8 *page, int fd, i64 off, long n) {
+#define kFileLoad 65536  // read around a touched page, aligned to its size
+#define kFileLoadPages (kFileLoad / 4096)
+
+static bool SameTime(struct timespec a, struct timespec b) {
+  return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
+
+static void NoteFile(struct MappedFile *f, const struct stat *st) {
+  f->size = st->st_size;
+  f->mtim = st->st_mtim;
+  f->ctim = st->st_ctim;
+}
+
+// Our own handle on the program's open file `fd`, for a private mapping of
+// it. Maps made through one descriptor share it: a library has about four.
+static struct MappedFile *HoldFile(struct System *s, int fd) {
+  struct Dll *e;
+  struct stat st;
+  const void *opened;
+  struct MappedFile *f;
+  if (VfsFstat(fd, &st) == -1) return 0;
+  LOCK(&s->fds.lock);
+  opened = GetFd(&s->fds, fd);
+  UNLOCK(&s->fds.lock);
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    f = FILEMAP_CONTAINER(e)->file;
+    if (f && f->opened == opened && f->inode == st.st_ino &&
+        f->device == st.st_dev) {
+      atomic_fetch_add(&f->refs, 1);
+      return f;
+    }
+  }
+  if (!(f = (struct MappedFile *)calloc(1, sizeof(*f)))) return 0;
+  if ((f->fd = HoldOpenFile(fd)) == -1) {
+    free(f);
+    return 0;
+  }
+  unassert(!pthread_mutex_init(&f->lock, 0));
+  f->refs = 1;
+  f->regular = S_ISREG(st.st_mode);
+  f->opened = opened;
+  f->device = st.st_dev;
+  f->inode = st.st_ino;
+  NoteFile(f, &st);
+  return f;
+}
+
+// Fork takes the lock of every mapped file, so no load is half done in the
+// child. mmap_lock is held, so the list holds still.
+void LockMappedFiles(struct System *s) {
+  struct Dll *e;
+  struct MappedFile *f;
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    f = FILEMAP_CONTAINER(e)->file;
+    if (f && !f->forking) {
+      f->forking = true;
+      LOCK(&f->lock);
+    }
+  }
+  LOCK(&s->filemaps_lock);
+}
+
+void UnlockMappedFiles(struct System *s) {
+  struct Dll *e;
+  struct MappedFile *f;
+  UNLOCK(&s->filemaps_lock);
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    f = FILEMAP_CONTAINER(e)->file;
+    if (f && f->forking) {
+      f->forking = false;
+      UNLOCK(&f->lock);
+    }
+  }
+}
+
+static u8 *FindLeafPte(struct System *, i64, i64 *);
+
+static bool HasFilePage(struct FileMap *fm, i64 virt) {
+  u64 i = (virt - fm->virt) / 4096;
+  return virt >= fm->virt && virt < fm->virt + fm->size &&
+         (fm->present[i / 64] >> (i % 64) & 1);
+}
+
+// Takes a page of a private file mapping out of the program's view. Its next
+// access loads it from the file again. The host page stays with the entry: a
+// thread that still holds its address then reads or writes this mapping, not
+// whatever would have got the page next.
+static void UnloadPage(struct System *s, i64 virt, u8 *slot, bool *code) {
+  u64 pt, cold = 0;
+#ifdef BLINK_A64
+  if (s->abi == A64OsAbi()) cold = PAGE_COLD;
+#endif
+  do {
+    pt = LoadPte(slot);
+    if (!(pt & PAGE_V) || (pt & PAGE_RSRV)) return;
+  } while (!CasPte(slot, pt,
+                   (pt & ~(u64)(PAGE_COW | PAGE_SEEN)) | cold | PAGE_RSRV));
+  s->memstat.committed -= 1;
+  s->memstat.reserved += 1;
+#ifdef BLINK_A64
+  if (cold && !(pt & PAGE_COLD)) --s->resident[ResidentKind(pt)];
+#endif
+  if (!(pt & PAGE_XD)) {
+    *code = true;
+#ifndef DISABLE_JIT
+    if (!IsJitDisabled(&s->jit)) ResetJitPage(&s->jit, virt);
+#endif
+  }
+}
+
+// The file changed. On Linux a page the program has not written is the file's
+// own, so it changes along with the file; here it is a copy, which goes. A
+// page past the new end goes even if it was written, as Linux truncates it.
+static void UnloadChangedFile(struct System *s, struct MappedFile *f, i64 end,
+                              bool *code) {
+  u64 pt;
+  u8 *slot;
+  i64 v, next;
+  struct Dll *e;
+  struct FileMap *fm;
+  LOCK(&s->filemaps_lock);
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    fm = FILEMAP_CONTAINER(e);
+    if (fm->file != f) continue;
+    for (v = fm->virt; v < fm->virt + fm->size; v += 4096) {
+      if (!HasFilePage(fm, v) || !(slot = FindLeafPte(s, v, &next))) continue;
+      pt = LoadPte(slot);
+      if (!(pt & PAGE_COW) || fm->offset + (v - fm->virt) >= end) {
+        UnloadPage(s, v, slot, code);
+      }
+    }
+  }
+  UNLOCK(&s->filemaps_lock);
+}
+
+// Looks whether a mapped file changed, with its lock held, and finds the end
+// of its last page. False means that the file cannot be asked.
+static bool CheckFile(struct System *s, struct MappedFile *f, i64 *end,
+                      bool *unloaded, bool *code) {
+  struct stat st;
+  if (VfsFstat(f->fd, &st) == -1) return false;
+  *end = f->regular ? ROUNDUP((i64)st.st_size, 4096) : INT64_MAX;
+  if (st.st_size != f->size || !SameTime(st.st_mtim, f->mtim) ||
+      !SameTime(st.st_ctim, f->ctim)) {
+    NoteFile(f, &st);
+    UnloadChangedFile(s, f, *end, code);
+    *unloaded = true;
+  }
+  return true;
+}
+
+// The program itself changed the file behind this descriptor, which may be one
+// of ours. Its private mappings of the file show that at once, as on Linux.
+void FileWritten(struct System *s, int fildes) {
+  struct Fd *fd;
+  struct Dll *e;
+  struct stat st;
+  struct MappedFile *f;
+  i64 end;
+  u64 device = 0, inode = 0, turn = 0;
+  bool regular = false, unloaded = false, code = false;
+  LOCK(&s->fds.lock);
+  if ((fd = GetFd(&s->fds, fildes))) {
+    if (!fd->kind) {
+      fd->kind = kFdOther;
+      if (!VfsFstat(fildes, &st) && S_ISREG(st.st_mode)) {
+        fd->kind = kFdRegular;
+        fd->device = st.st_dev;
+        fd->inode = st.st_ino;
+      }
+    }
+    regular = fd->kind == kFdRegular;
+    device = fd->device;
+    inode = fd->inode;
+  } else if (!VfsFstat(fildes, &st) && S_ISREG(st.st_mode)) {
+    regular = true;
+    device = st.st_dev;
+    inode = st.st_ino;
+  }
+  UNLOCK(&s->fds.lock);
+  if (!regular) return;
+  // a file mapped through several descriptors has a handle for each
+  for (;;) {
+    LOCK(&s->filemaps_lock);
+    if (!turn) turn = ++s->filechecks;
+    for (f = 0, e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+      f = FILEMAP_CONTAINER(e)->file;
+      if (f && f->inode == inode && f->device == device && f->checked < turn) {
+        f->checked = turn;
+        atomic_fetch_add(&f->refs, 1);
+        break;
+      }
+      f = 0;
+    }
+    UNLOCK(&s->filemaps_lock);
+    if (!f) break;
+    LOCK(&f->lock);
+    CheckFile(s, f, &end, &unloaded, &code);
+    UNLOCK(&f->lock);
+    DropFile(f);
+  }
+  if (unloaded) InvalidateSystem(s, true, code);
+}
+
+// Reads n bytes at off into consecutive or scattered pages. Returns what the
+// file had, which is less than n only at its end, or -1.
+static i64 ReadFilePages(int fd, u8 **page, int pages, i64 off) {
+  int i, n;
   ssize_t got;
-  long have = 0;
-  while (have < n) {
-    got = VfsPread(fd, page + have, n - have, off + have);
+  i64 have = 0, want = pages * (i64)4096;
+  struct iovec iov[kFileLoadPages];
+  while (have < want) {
+    for (n = 0, i = have / 4096; i < pages; ++i) {
+      u8 *p = page[i];
+      size_t k = 4096;
+      if (i == have / 4096) p += have % 4096, k -= have % 4096;
+      if (n && (u8 *)iov[n - 1].iov_base + iov[n - 1].iov_len == p) {
+        iov[n - 1].iov_len += k;
+      } else {
+        iov[n].iov_base = p;
+        iov[n++].iov_len = k;
+      }
+    }
+    got = VfsPreadv(fd, iov, n, off + have);
     if (got == -1) {
       if (errno == EINTR) continue;
-      return false;
+      return -1;
     }
     if (!got) break;
     have += got;
   }
-  return true;
+  return have;
+}
+
+// Loads the page of a private file mapping at `virt`, which was just touched
+// and is not in memory, along with its neighbours. Each page becomes visible
+// when all of it was read. False leaves the reason in m->segvcode and errno.
+//
+// When another process changes the file, the pages in memory are the old ones
+// until the next load notices. Linux shows such a change at once. POSIX
+// leaves it open: "It is unspecified whether modifications to the underlying
+// object done after the MAP_PRIVATE mapping is established are visible
+// through the MAP_PRIVATE mapping."
+//
+// The same goes for two cases within one program. A forked child keeps the
+// pages it has when its parent changes the file, and the other way round. And
+// x86 keeps the old bytes of every loaded page the program may write, since
+// only arm64 knows which ones it did write. None of this may ever hold for a
+// shared mapping, which is why those don't come here.
+bool LoadFilePage(struct Machine *m, i64 virt) {
+  u64 id, pt, x;
+  struct FileMap *fm;
+  struct MappedFile *f;
+  int i, first, last, touched, low, high;
+  i64 v, base, off, end, have = -1, next;
+  u8 *slot, *page[kFileLoadPages];
+  bool fresh[kFileLoadPages] = {0};  // pages we took and did not hand over yet
+  bool ok = false, unloaded = false, code = false;
+  bool nomem = false, dirty;
+  struct System *s = m->system;
+  LOCK(&s->filemaps_lock);
+  f = (fm = GetFileMap(s, virt)) ? fm->file : 0;
+  if (f) atomic_fetch_add(&f->refs, 1);
+  UNLOCK(&s->filemaps_lock);
+  if (!f) {  // another thread unmapped it just now
+    m->segvcode = SEGV_MAPERR_LINUX;
+    efault();
+    return false;
+  }
+  LOCK(&f->lock);
+  // Before reading: the next load sees a change made during the read.
+  if (!CheckFile(s, f, &end, &unloaded, &code)) goto Done;
+  LOCK(&s->filemaps_lock);
+  if (!(fm = GetFileMap(s, virt)) || fm->file != f ||
+      !(slot = FindLeafPte(s, virt, &next)) || !IsUnloadedPte(LoadPte(slot))) {
+    UNLOCK(&s->filemaps_lock);
+    ok = true;  // another thread was faster; the caller looks again
+    goto Done;
+  }
+  id = fm->id;
+  off = fm->offset + (virt - fm->virt);
+  if (off >= end) {
+    UNLOCK(&s->filemaps_lock);
+    goto Done;
+  }
+  // The touched page and the unloaded ones around it. They share a page
+  // table, so their entries are neighbours too.
+  base = virt & -(i64)kFileLoad;
+  first = last = touched = (virt - base) / 4096;
+#define SLOT(i) (slot + ((i) - touched) * 8)
+#define CAN_LOAD(i)                                            \
+  (f->regular && HasFilePage(fm, base + (i) * 4096) &&         \
+   off + ((i) - touched) * 4096 < end && IsUnloadedPte(LoadPte(SLOT(i))))
+  while (first > 0 && CAN_LOAD(first - 1)) --first;
+  while (last + 1 < kFileLoadPages && CAN_LOAD(last + 1)) ++last;
+  for (i = first; i <= last; ++i) {
+    pt = LoadPte(SLOT(i));
+    page[i] = pt & PAGE_HOST ? (u8 *)(uintptr_t)(pt & PAGE_TA) : 0;
+  }
+  UNLOCK(&s->filemaps_lock);
+  for (low = first, high = last, i = first; i <= last; ++i) {
+    if (page[i]) continue;
+    if (!(page[i] = TakeHostPage(s, true, &dirty))) break;
+    fresh[i] = true;
+  }
+  if (i <= last) {
+    nomem = true;
+    goto Free;
+  }
+  have = ReadFilePages(f->fd, page + first, last - first + 1,
+                       off - (touched - first) * 4096);
+  if (have == -1 && first < last) {
+    // the program did not ask for the neighbours, so only its page counts
+    first = last = touched;
+    have = ReadFilePages(f->fd, page + first, 1, off);
+  }
+  if (have == -1 || (f->regular && have <= (touched - first) * 4096)) {
+    have = -1;  // cannot be read, or the file just became shorter
+    goto Free;
+  }
+  LOCK(&s->filemaps_lock);
+  if ((fm = GetFileMap(s, virt)) && fm->id == id) {
+    for (i = first; i <= last; ++i) {
+      i64 got = have - (i - first) * 4096;
+      if (got <= 0 && f->regular) break;
+      if (got < 4096) memset(page[i] + MAX(got, 0), 0, 4096 - MAX(got, 0));
+      v = base + i * 4096;
+      if (!HasFilePage(fm, v)) continue;
+      do {
+        pt = LoadPte(SLOT(i));
+        if (!IsUnloadedPte(pt)) break;
+        x = (pt & ~(u64)(PAGE_RSRV | PAGE_TA)) | PAGE_HOST | (uintptr_t)page[i];
+        // Only arm64 notices the first store to a page. For x86 every page
+        // that may be written counts as written.
+        if (s->abi != A64OsAbi() && (pt & PAGE_RW)) x |= PAGE_COW;
+      } while (!CasPte(SLOT(i), pt, x));
+      if (!IsUnloadedPte(pt)) continue;
+      fresh[i] = false;
+      s->memstat.committed += 1;
+      s->memstat.reserved -= 1;
+    }
+  }
+  UNLOCK(&s->filemaps_lock);
+  ok = true;
+#undef CAN_LOAD
+#undef SLOT
+Free:
+  for (i = low; i <= high; ++i) {
+    if (!fresh[i]) continue;
+    RecyclePage(page[i], true);
+    s->rss -= 1;
+  }
+Done:
+  UNLOCK(&f->lock);
+  DropFile(f);
+  if (nomem) {
+    m->segvcode = SEGV_MAPERR_LINUX;
+    enomem();
+  } else if (!ok) {
+    m->segvcode = kSegvBus | BUS_ADRERR_LINUX;
+    efault();
+  }
+  // Not under the file's lock: fork takes the locks this needs before it.
+  if (unloaded) InvalidateSystem(s, true, code);
+  return ok;
 }
 
 i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
@@ -976,9 +1392,9 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   long vss_delta, rss_delta;
   i64 ti, pt, end, pages, level, entry;
   bool executable_code_was_made_non_executable;
-  bool privfile = false;
   bool readonly = false;
   u8 *whole = 0;
+  struct MappedFile *file = 0;
   struct ContiguousMemoryRanges ranges;
 
   // we determine these
@@ -1036,6 +1452,10 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
            DescribeHostErrno(errno));
       return -1;
     }
+  }
+  if (fd != -1 && !shared && !HasLinearMapping() &&
+      !(file = HoldFile(s, fd))) {
+    return enomem();
   }
 
   // remove existing mapping
@@ -1144,21 +1564,14 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     flags |= PAGE_HOST | PAGE_MAP;
     vss_delta += pages;
     rss_delta += pages;
-  } else if (fd != -1 && !shared) {
-    // firebox#EJM: a private file mapping is backed by pooled anonymous
-    // pages that the loop below fills with pread(), not by one host mmap
-    // per guest page. Each host mapping counts against the host's
-    // vm.max_map_count (65530 on Linux, enforced the same way by
-    // wasix-libc's mman), so the per-page form capped the file-backed
-    // memory of a guest at ~256 MiB: a 310 MB executable could not even be
-    // loaded. The anonymous pool takes 64 pages per host mapping. Private
-    // file mappings are a snapshot, so a copy is what POSIX permits ("it
-    // is unspecified whether modifications to the underlying object done
-    // after the MAP_PRIVATE mapping is established are visible").
-    privfile = true;
+  } else if (file) {
+    // Nothing is read yet: LoadFilePage reads a page when it is touched. The
+    // pages come from the pool, not from a host mapping each. Each of those
+    // counts against the host's vm.max_map_count, which once capped a guest's
+    // file-backed memory at ~256 MiB (firebox#EJM).
     vss_delta += pages;
-    s->memstat.committed += pages;
-    flags |= PAGE_HOST;
+    s->memstat.reserved += pages;
+    flags |= PAGE_RSRV | PAGE_DISK;
   } else if (fd != -1 || shared) {
     vss_delta += pages;
     s->memstat.reserved += pages;
@@ -1170,8 +1583,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   }
 
 #ifdef BLINK_A64
-  // A pooled file page is filled eagerly on wasm. It becomes guest
-  // resident only when accessed, just like a demand-paged mapping.
+  // A page becomes guest resident only when accessed, also one that was
+  // loaded along with its neighbour.
   if (s->abi == A64OsAbi()) {
     flags |= PAGE_COLD | (fd != -1 ? PAGE_DISK : 0);
     AccountVma(s, flags, pages);
@@ -1184,6 +1597,11 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   if (fd != -1 && !(flags & PAGE_FILE)) {
     flags |= PAGE_FILE;
     AddFileMapViaMap(s, virt, size, fd, offset, readonly);
+  }
+  if (file) {
+    struct FileMap *fm;
+    unassert((fm = GetFileMap(s, virt)));
+    fm->file = file;
   }
 
 #ifdef BLINK_A64
@@ -1252,18 +1670,6 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
           }
           unassert(!(real & ~PAGE_TA));
           entry = real | flags | PAGE_V;
-        } else if (privfile) {
-          u64 page;
-          if ((page = AllocateAnonymousPage(s)) == -1 ||
-              !FillPrivateFilePage((u8 *)(uintptr_t)(page & PAGE_TA), fd,
-                                   offset, MIN(4096, end - virt))) {
-            ERRF("mmap(virt=%" PRIx64 ", fd=%d, offset=%#" PRIx64
-                 ") crisis: %s",
-                 virt, fd, (u64)offset, DescribeHostErrno(errno));
-            PanicDueToMmap();
-          }
-          offset += 4096;
-          entry = (page & PAGE_TA) | flags | PAGE_V;
         } else {
           entry = flags | PAGE_V;
         }
@@ -1478,11 +1884,9 @@ static struct FileMap *GetFileBacking(struct System *s, i64 virt, u64 pt) {
 // thread may legally be using it at this moment (Linux lets it), and a
 // host page returned to the pool while that thread still holds its address
 // would let its stores land in some other mapping.
-static int DiscardPage(struct System *s, i64 virt, u64 pt, int *fd,
-                       struct FileMap **fdmap, bool *code) {
+static int DiscardPage(struct System *s, i64 virt, u8 *slot, u64 pt,
+                       bool *code) {
   u8 *page;
-  i64 off, n;
-  struct FileMap *fm;
   if (pt & PAGE_RSRV) return 0;  // never touched: already a fresh page
   if (IsSharedPte(pt)) return 0;
   if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == (PAGE_HOST | PAGE_MAP)) {
@@ -1494,27 +1898,13 @@ static int DiscardPage(struct System *s, i64 virt, u64 pt, int *fd,
 #endif
   }
   unassert((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST);
+  if (pt & PAGE_DISK) {
+    UnloadPage(s, virt, slot, code);
+    return 0;
+  }
   page = (u8 *)(uintptr_t)(pt & PAGE_TA);
   if (!(pt & PAGE_XD)) *code = true;
   ClearPage(page);
-  if ((fm = GetFileBacking(s, virt, pt))) {
-    if (fm != *fdmap) {
-      if (*fd != -1) VfsClose(*fd);
-      *fdmap = fm;
-      *fd = VfsOpen(AT_FDCWD, fm->path, O_RDONLY | O_CLOEXEC, 0);
-      if (*fd == -1) {
-        // Linux holds the inode; blink holds the name. A file renamed or
-        // removed since it was mapped cannot be read again.
-        LOGF("madvise(MADV_DONTNEED) cannot reread %s: %s", fm->path,
-             DescribeHostErrno(errno));
-      }
-    }
-    if (*fd != -1) {
-      off = fm->offset + (virt - fm->virt);
-      n = MIN(4096, fm->virt + fm->size - virt);
-      if (!FillPrivateFilePage(page, *fd, off, n)) return -1;
-    }
-  }
   return 0;
 }
 
@@ -1528,8 +1918,7 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
   u8 *slot;
   u64 pt, set, clear;
   i64 v, end, next;
-  int rc, fd = -1;
-  struct FileMap *fdmap = 0;
+  int rc;
   bool hole, shared, file, private_anon, noread, nowrite, code;
   // first pass: what the range holds, which decides EINVAL and friends
   hole = shared = file = private_anon = noread = nowrite = false;
@@ -1611,7 +2000,7 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
       if (set | clear) {
         if (CasPte(slot, pt, (pt & ~clear) | set)) break;
       } else {
-        if (DiscardPage(s, v, pt, &fd, &fdmap, &code) == -1) rc = -1;
+        if (DiscardPage(s, v, slot, pt, &code) == -1) rc = -1;
 #ifdef BLINK_A64
         else if (s->abi == A64OsAbi()) DiscardResident(s, slot);
 #endif
@@ -1620,11 +2009,9 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
     }
     v += 4096;
   }
-  if (fd != -1) VfsClose(fd);
   if (set) s->forkadvised = true;
-  // a decoded copy of code that was just zeroed must not run again
-  if (!(set | clear) && s->abi == A64OsAbi()) InvalidateSystem(s, true, code);
-  else if (code) InvalidateSystem(s, false, true);
+  // a decoded copy of code that was just discarded must not run again
+  if (!(set | clear)) InvalidateSystem(s, true, code);
   if (rc == -1) return -1;
   return hole ? enomem() : 0;
 }
@@ -1745,6 +2132,7 @@ static u8 *MakeLeafPte(struct System *s, i64 virt) {
 }
 
 struct FileRun {
+  struct MappedFile *file;
   u64 device, inode;
   char *path;
   i64 virt, size, offset;
@@ -1759,8 +2147,12 @@ static void FlushFileRun(struct System *s, struct FileRun *fr) {
     fm->device = fr->device;
     fm->inode = fr->inode;
     fm->readonly = fr->readonly;
+    fm->file = fr->file;
+    fr->file = 0;
     if (s->dis && s->onfilemap) s->onfilemap(s, fm);
   }
+  DropFile(fr->file);
+  fr->file = 0;
   free(fr->path);
   fr->path = 0;
 }
@@ -1800,6 +2192,7 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
         if (fr.path && fr.virt + fr.size == d && fr.offset + fr.size == off &&
             fr.device == fm->device && fr.inode == fm->inode &&
             fr.readonly == fm->readonly &&
+            fr.file == fm->file &&
             !strcmp(fr.path, fm->path)) {
           fr.size += 4096;
         } else {
@@ -1808,6 +2201,7 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
           fr.inode = fm->inode;
           fr.readonly = fm->readonly;
           fr.path = strdup(fm->path);
+          if ((fr.file = fm->file)) atomic_fetch_add(&fr.file->refs, 1);
           fr.virt = d;
           fr.size = 4096;
           fr.offset = off;
@@ -2063,6 +2457,10 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
         if (!hostonly) {
           for (;;) {
             pt2 = (pt & ~PAGE_PROT) | key;
+            if (s->abi != A64OsAbi() && (pt & PAGE_DISK) &&
+                !(pt & PAGE_RSRV) && (key & PAGE_RW)) {
+              pt2 |= PAGE_COW;  // see LoadFilePage
+            }
             if (CasPte(mi, pt, pt2)) break;
             pt = LoadPte(mi);
             if (!(pt & PAGE_V)) {

@@ -409,7 +409,7 @@ static void ClearChildTid(struct Machine *m) {
   _Atomic(int) *ctid;
   if (m->ctid) {
     THR_LOGF("ClearChildTid(%#" PRIx64 ")", m->ctid);
-    if ((ctid = (_Atomic(int) *)OsWord(m, m->ctid))) {
+    if ((ctid = (_Atomic(int) *)OsReadWrite(m, m->ctid, sizeof(int)))) {
       atomic_store_explicit(ctid, 0, memory_order_seq_cst);
     } else {
       THR_LOGF("invalid clear child tid address %#" PRIx64, m->ctid);
@@ -502,7 +502,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #endif
     // firebox#YZF: process-wide locks another thread may hold when we fork
     // (a page walk on a 32-bit host, a page fault); neither is held while
-    // taking any lock above, so they come last
+    // taking any lock above, so they come last. A thread that loads a page of
+    // a file takes the page pool's lock.
+    LockMappedFiles(m->system);
     LockHostPages();
 #if !CAN_64BIT
     LOCK(&g_ptelock);
@@ -522,6 +524,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     UNLOCK(&g_ptelock);
 #endif
     UnlockHostPages();
+    UnlockMappedFiles(m->system);
 #ifdef HAVE_JIT
     UNLOCK(&m->system->jit.lock);
 #endif
@@ -564,7 +567,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     m->system->abi->after_fork(m);
     if ((flags & (CLONE_CHILD_SETTID_LINUX | CLONE_CHILD_CLEARTID_LINUX)) &&
         !(ctid & (sizeof(i32) - 1)) &&
-        (ctid_ptr = (_Atomic(i32) *)OsWord(m, ctid))) {
+        (ctid_ptr = (_Atomic(i32) *)OsReadWrite(m, ctid, sizeof(i32)))) {
       if (flags & CLONE_CHILD_SETTID_LINUX) {
         atomic_store_explicit(ctid_ptr, Little32(newpid), memory_order_release);
       }
@@ -3062,6 +3065,7 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
       SOCKETCALL(true, rc = writev_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetReadAddr(m, addr, rc);
+      if (rc > 0) FileWritten(m->system, fildes);
     }
     FreeIovs(&iv);
   } else {
@@ -3130,6 +3134,7 @@ static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
       RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
       if (rc != -1) SetReadAddr(m, addr, rc);
+      if (rc > 0) FileWritten(m->system, fildes);
     }
     FreeIovs(&iv);
   } else {
@@ -3307,6 +3312,7 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
         } else {
           RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
         }
+        if (rc > 0) FileWritten(m->system, fildes);
         rc = SyncWrite(m, fildes, flags, rc);
       } else {
         rc = 0;
@@ -3383,9 +3389,11 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
       got -= wrote;
     }
   }
+  if (toto) FileWritten(m->system, out_fd);
   return toto;
 OnFailure:
   if (toto) {
+    FileWritten(m->system, out_fd);
     LOGF("sendfile() partial failure: %s", DescribeHostErrno(errno));
     return toto;
   } else {
@@ -3576,6 +3584,7 @@ static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
   if (CheckFdAccess(m, fildes, true, EINVAL) == -1) return -1;
   RESTARTABLE(rc = VfsFtruncate(fildes, length));
   if (!rc) FileMayHaveShrunk(m);
+  if (!rc) FileWritten(m->system, fildes);
   return rc;
 }
 
@@ -4225,6 +4234,7 @@ static int SysTruncate(struct Machine *m, i64 pathaddr, i64 length) {
   if (fd == -1) return -1;
   rc = VfsFtruncate(fd, length);
   if (!rc) FileMayHaveShrunk(m);
+  if (!rc) FileWritten(m->system, fd);
   VfsClose(fd);
   return rc;
 }
