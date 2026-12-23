@@ -1255,9 +1255,17 @@ static i32 SysSetRobustList(struct Machine *m, i64 head_addr, u64 len) {
 }
 
 static int ValidateAffinityPid(struct Machine *m, int pid) {
+  bool ours = false;
   if (pid < 0) return esrch();
-  if (pid && pid != m->tid && pid != m->system->pid) return eperm();
-  return 0;
+  if (!pid || pid == m->tid || pid == m->system->pid) return 0;
+  LOCK(&m->system->machines_lock);
+  for (struct Dll *e = dll_first(m->system->machines); e && !ours;
+       e = dll_next(m->system->machines, e)) {
+    ours = MACHINE_CONTAINER(e)->tid == pid;
+  }
+  UNLOCK(&m->system->machines_lock);
+  if (!ours && kill(pid, 0) == -1 && errno == ESRCH) return -1;
+  return eperm();
 }
 
 static int SysSchedSetaffinity(struct Machine *m,  //
@@ -1279,7 +1287,7 @@ static int SysSchedSetaffinity(struct Machine *m,  //
       CPU_SET(i, &sysmask);
     }
   }
-  return sched_setaffinity(pid, sizeof(sysmask), &sysmask);
+  return sched_setaffinity(0, sizeof(sysmask), &sysmask);
 #else
   return 0;  // do nothing
 #endif
@@ -1295,9 +1303,11 @@ static int SysSchedGetaffinity(struct Machine *m,  //
   u8 *mask;
   size_t i, n;
   cpu_set_t sysmask;
-  n = MIN(cpusetsize, CPU_SETSIZE / 8) * 8;
+  // Linux fills as many whole words as it has processors for
+  n = MIN(ROUNDUP(GetCpuCount(), 64), CPU_SETSIZE);
+  if (cpusetsize < n / 8 || (cpusetsize & 7)) return einval();
   if (!(mask = (u8 *)AddToFreeList(m, malloc(n / 8)))) return -1;
-  rc = sched_getaffinity(pid, sizeof(sysmask), &sysmask);
+  rc = sched_getaffinity(0, sizeof(sysmask), &sysmask);
   unassert(rc == 0 || rc == -1);
   if (!rc) {
     rc = n / 8;
@@ -3567,18 +3577,18 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
   if (!fd->dirstream && !(fd->dirstream = VfsOpendir(fd->fildes))) {
     return -1;
   }
-  for (i = 0; i + sizeof(rec) <= size; i += reclen) {
+  for (i = 0; !i || i + sizeof(rec) <= size; i += reclen) {
+#ifdef HAVE_SEEKDIR
+    long before = VfsTelldir(fd->dirstream);
+#endif
+    if (!(ent = VfsReaddir(fd->dirstream))) break;
+    // d_off is where the entry after this one is.
     // telldir() can actually return negative on ARM/MIPS/i386
 #ifdef HAVE_SEEKDIR
-    long tell;
-    errno = 0;
-    tell = VfsTelldir(fd->dirstream);
-    unassert(tell != -1 || errno == 0);
-    off = tell;
+    off = VfsTelldir(fd->dirstream);
 #else
     off = -1;
 #endif
-    if (!(ent = VfsReaddir(fd->dirstream))) break;
     len = strlen(ent->d_name);
     if (len + 1 > sizeof(rec.name)) {
       LOGF("ignoring %zu byte d_name: %s", len, ent->d_name);
@@ -3619,6 +3629,12 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
     }
 #endif
     reclen = ROUNDUP(8 + 8 + 2 + 1 + len + 1, 8);
+    if (reclen > size) {  // only the first one can be too long, see above
+#ifdef HAVE_SEEKDIR
+      VfsSeekdir(fd->dirstream, before);
+#endif
+      return einval();
+    }
     memset(&rec, 0, sizeof(rec));
     Write64(rec.ino, ent->d_ino);
     Write64(rec.off, off);
@@ -3676,12 +3692,16 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
     } else {
 #ifdef HAVE_SEEKDIR
       VfsSeekdir(fd->dirstream, offset);
-      rc = 0;
+      rc = offset;
 #else
       LOGF("host platform doesn't support seekdir()");
       rc = enotsup();
 #endif
     }
+#ifdef HAVE_SEEKDIR
+  } else if (whence == SEEK_CUR_LINUX && !offset) {
+    rc = VfsTelldir(fd->dirstream);
+#endif
   } else {
     rc = einval();
   }
@@ -5512,10 +5532,11 @@ static int SysClockSettime(struct Machine *m, int clock, i64 ts) {
   struct timespec ht;
   const struct timespec_linux *gt;
   if (XlatClock(clock, &sysclock) == -1) return -1;
-  if ((gt = (const struct timespec_linux *)OsRead(m, ts, sizeof(*gt)))) {
-    ht.tv_sec = Read64(gt->sec);
-    ht.tv_nsec = Read64(gt->nsec);
+  if (!(gt = (const struct timespec_linux *)OsRead(m, ts, sizeof(*gt)))) {
+    return -1;
   }
+  ht.tv_sec = Read64(gt->sec);
+  ht.tv_nsec = Read64(gt->nsec);
   return clock_settime(sysclock, &ht);
 }
 #endif
@@ -5530,7 +5551,7 @@ static int SysClockGetres(struct Machine *m, int clock, i64 ts) {
     if (ts) {
       Write64(gtimespec.sec, htimespec.tv_sec);
       Write64(gtimespec.nsec, htimespec.tv_nsec);
-      OsCopyOut(m, ts, &gtimespec, sizeof(gtimespec));
+      rc = OsCopyOut(m, ts, &gtimespec, sizeof(gtimespec));
     }
   }
   return rc;
@@ -5552,7 +5573,7 @@ static int SysGettimeofday(struct Machine *m, i64 tv, i64 tz) {
   if ((rc = gettimeofday(&htimeval, htimezonep)) != -1) {
     Write64(gtimeval.sec, htimeval.tv_sec);
     Write64(gtimeval.usec, htimeval.tv_usec);
-    if (OsCopyOut(m, tv, &gtimeval, sizeof(gtimeval)) == -1) {
+    if (tv && OsCopyOut(m, tv, &gtimeval, sizeof(gtimeval)) == -1) {
       return -1;
     }
     // "If tzp is not a null pointer, the behavior is unspecified."
@@ -6485,6 +6506,7 @@ static i32 SysGetgroups(struct Machine *m, i32 size, i64 addr) {
   u8 i32buf[4];
   int i, ngroups;
   long ngroups_max;
+  if (size < 0) return einval();
   if (!size) {
     return getgroups(0, 0);
   } else {
@@ -6494,7 +6516,8 @@ static i32 SysGetgroups(struct Machine *m, i32 size, i64 addr) {
 #ifdef __APPLE__
     ngroups_max = size;
 #else
-    ngroups_max = sysconf(_SC_NGROUPS_MAX);
+    // the libc may state POSIX's old 32, also where it takes more
+    ngroups_max = MAX(sysconf(_SC_NGROUPS_MAX), 65536);
 #endif
     size = MIN(size, ngroups_max);
     if (!OsValid(m, addr, (size_t)size * 4, PROT_WRITE)) return -1;
@@ -6516,6 +6539,8 @@ static i32 SysSetgroups(struct Machine *m, i32 size, i64 addr) {
   int i;
   gid_t *group;
   const u8 *group_linux;
+  if (size < 0 || size > 65536) return einval();
+  if (!size) return setgroups(0, 0);
   if (!(group_linux = (const u8 *)OsRead(m, addr, (size_t)size * 4)) ||
       !(group = (gid_t *)AddToFreeList(m, malloc(size * sizeof(gid_t))))) {
     return -1;
