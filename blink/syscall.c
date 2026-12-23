@@ -3592,10 +3592,30 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
 }
 
 // Pages of a shared mapping past the file's new end must be looked up again,
-// and then answer SIGBUS. The arm64 core keeps pages it has looked up.
-void FileMayHaveShrunk(struct Machine *m) {
+// and then answer SIGBUS. The arm64 core keeps pages it has looked up, and the
+// code it decoded from them. Private mappings are left to FileWritten.
+void FileMayHaveShrunk(struct Machine *m, int fildes) {
 #ifdef BLINK_A64
-  if (m->system->abi == A64OsAbi()) InvalidateSystem(m->system, true, false);
+  struct Dll *e;
+  struct stat st;
+  struct FileMap *fm;
+  struct System *s = m->system;
+  i64 low = INT64_MAX, high = 0;
+  if (s->abi != A64OsAbi()) return;
+  if (VfsFstat(fildes, &st) == -1) {
+    InvalidateSystem(s, true, true);
+    return;
+  }
+  LOCK(&s->filemaps_lock);
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    fm = FILEMAP_CONTAINER(e);
+    if (!fm->file && fm->inode == st.st_ino && fm->device == st.st_dev) {
+      low = MIN(low, fm->virt);
+      high = MAX(high, fm->virt + fm->size);
+    }
+  }
+  UNLOCK(&s->filemaps_lock);
+  if (high) InvalidateRange(s, low, high - low, true, true);
 #endif
 }
 
@@ -3606,7 +3626,7 @@ static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
   if (CheckFdAccess(m, fildes, true, EINVAL) == -1) return -1;
   FileBeforeWrite(m->system, fildes);
   RESTARTABLE(rc = VfsFtruncate(fildes, length));
-  if (!rc) FileMayHaveShrunk(m);
+  if (!rc) FileMayHaveShrunk(m, fildes);
   if (!rc) FileWritten(m->system, fildes, -1, length, INT64_MAX);
   return rc;
 }
@@ -4257,7 +4277,7 @@ static int SysTruncate(struct Machine *m, i64 pathaddr, i64 length) {
   if (fd == -1) return -1;
   FileBeforeWrite(m->system, fd);
   rc = VfsFtruncate(fd, length);
-  if (!rc) FileMayHaveShrunk(m);
+  if (!rc) FileMayHaveShrunk(m, fd);
   if (!rc) FileWritten(m->system, fd, -1, length, INT64_MAX);
   VfsClose(fd);
   return rc;

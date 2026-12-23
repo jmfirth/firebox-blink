@@ -625,7 +625,7 @@ int SysOpenat(struct Machine *m, i32 dirfildes, i64 pathaddr, i32 oflags,
     RESTARTABLE(fildes = VfsOpen(GetDirFildes(dirfildes), path, sysflags, mode));
   }
   if (fildes != -1) {
-    if (oflags & O_TRUNC_LINUX) FileMayHaveShrunk(m);
+    if (oflags & O_TRUNC_LINUX) FileMayHaveShrunk(m, fildes);
     if (fildes >= lim) {
       close(fildes);
       fildes = emfile();
