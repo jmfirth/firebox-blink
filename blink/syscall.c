@@ -3370,6 +3370,7 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
       return eoverflow();
     }
   }
+  position = FileBeforeWrite(m->system, out_fd);
 #ifdef BLINK_A64
   {
     struct Fd *fd;
@@ -3377,10 +3378,13 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
     LOCK(&m->system->fds.lock);
     if ((fd = GetFd(&m->system->fds, in_fd)) && (proc = fd->proc)) ++proc->refs;
     UNLOCK(&m->system->fds.lock);
-    if (proc) return SendGuestProc(m, in_fd, proc, out_fd, offsetp, count);
+    if (proc) {
+      i64 rc = SendGuestProc(m, in_fd, proc, out_fd, offsetp, count);
+      if (rc > 0) FileWritten(m->system, out_fd, position, -1, rc);
+      return rc;
+    }
   }
 #endif
-  position = FileBeforeWrite(m->system, out_fd);
   for (toto = 0; toto < count;) {
     chunk = MIN(count - toto, maxchunk);
     if (offsetp) {
