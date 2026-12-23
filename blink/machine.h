@@ -643,6 +643,7 @@ i64 ReserveVirtual(struct System *, i64, i64, u64, int, i64, bool, bool);
 char *FormatPml4t(struct Machine *);
 i64 FindVirtual(struct System *, i64, i64);
 int FreeVirtual(struct System *, i64, i64);
+void ReleaseSharedFiles(struct System *);
 int AdviseVirtual(struct System *, i64, i64, int);
 void ApplyForkAdvice(struct Machine *);
 #define kVmaNone   -1  // what GetVmaKind() says a mapping is backed by

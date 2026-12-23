@@ -441,10 +441,9 @@ _Noreturn void SysExitGroup(struct Machine *m, int rc) {
       m->system->exitcode = rc;
       HaltMachine(m, kMachineExitTrap);
     }
-    FreeMachine(m);
-#ifdef HAVE_JIT
-    ShutdownJit();
-#endif
+    // The host takes the memory back at once. Freeing all of it page by page
+    // first took a seventh of `claude --version`.
+    ReleaseSharedFiles(m->system);
 #ifndef NDEBUG
     if (FLAG_statistics) {
       PrintStats();

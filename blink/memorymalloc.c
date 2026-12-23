@@ -934,7 +934,33 @@ static void RemoveVirtual(struct System *s, i64 virt, i64 size,
       if (i > 12 && !(pt & PAGE_V)) break;
       if (i > 12) continue;
     LastLevel:
-      if (pt & PAGE_V) {
+      if ((pt & (PAGE_V | PAGE_RSRV | PAGE_HOST | PAGE_MAP | PAGE_MUG |
+                 PAGE_FILE | PAGE_LOCKS)) == (PAGE_V | PAGE_RSRV)) {
+        // Memory that was only reserved holds nothing to release. A program
+        // may have gigabytes of it, so equal neighbours are counted together.
+        long n = 0;
+        bool raced;
+        while (!(raced = !CasPte(pp, pt, 0))) {
+          ++n;
+          if (virt + 4096 >= end || pi == 511 || LoadPte(pp + 8) != pt) break;
+          pi += 1;
+          pp += 8;
+          virt += 4096;
+        }
+#ifdef BLINK_A64
+        if (s->abi == A64OsAbi()) {
+          AccountVma(s, pt, -n);
+          if (!(pt & PAGE_COLD)) s->resident[ResidentKind(pt)] -= n;
+        }
+#endif
+        s->memstat.reserved -= n;
+        *vss_delta -= n;
+        if (n) *address_space_was_mutated = true;
+        if (raced) {  // another thread just touched this page
+          pt = LoadPte(pp);
+          goto LastLevel;
+        }
+      } else if (pt & PAGE_V) {
         for (;;) {
           if (pt & PAGE_LOCKS) {
             WaitForPageToNotBeLocked(s, virt, pp);
@@ -1772,6 +1798,25 @@ int FreeVirtual(struct System *s, i64 virt, i64 size) {
   return rc;
 }
 
+// Unmaps what a program may have stored into a file, for the end of a process.
+// Our runtime writes shared mappings back by itself, but on a host that has no
+// page cache for them libc keeps a copy, and munmap() is what writes it.
+void ReleaseSharedFiles(struct System *s) {
+  struct Dll *e;
+  struct FileMap *fm;
+  if (HasLinearMapping()) return;  // the host's kernel does it
+  for (e = dll_first(s->filemaps); e;) {
+    fm = FILEMAP_CONTAINER(e);
+    if (fm->file || fm->readonly || fm->offset < 0) {
+      e = dll_next(s->filemaps, e);
+      continue;
+    }
+    fm->readonly = true;  // once is enough, also if the record stays
+    unassert(!FreeVirtual(s, fm->virt, fm->size));
+    e = dll_first(s->filemaps);  // records went away
+  }
+}
+
 // Returns the leaf page table entry slot for `virt`. If a table above
 // it is absent, returns 0 and sets *next to the first address past the
 // region that table would have covered.
@@ -1788,6 +1833,15 @@ static u8 *FindLeafPte(struct System *s, i64 virt, i64 *next) {
       return 0;
     }
   }
+}
+
+// The same for the page after the one `slot` describes, or for any page if
+// `slot` is null. Programs reserve gigabytes and advise all of it at once (Bun
+// does so for 36 of them at its start), so a walk looks up each table once and
+// not each page. Caller holds mmap_lock, which keeps the tables in place.
+static u8 *NextLeafPte(struct System *s, u8 *slot, i64 virt, i64 *next) {
+  if (slot && (virt & (512 * 4096 - 1))) return slot + 8;
+  return FindLeafPte(s, virt, next);
 }
 
 #ifdef BLINK_A64
@@ -1915,15 +1969,29 @@ static int DiscardPage(struct System *s, i64 virt, u8 *slot, u64 pt,
 // which handed allocators that decommit with MADV_DONTNEED their old bytes
 // back as fresh zero pages).
 int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
-  u8 *slot;
+  u8 *slot = 0;
   u64 pt, set, clear;
   i64 v, end, next;
   int rc;
   bool hole, shared, file, private_anon, noread, nowrite, code;
+  switch (advice) {
+    case MADV_NORMAL_LINUX:
+    case MADV_RANDOM_LINUX:
+    case MADV_SEQUENTIAL_LINUX:
+    case MADV_WILLNEED_LINUX:
+    case MADV_HUGEPAGE_LINUX:
+    case MADV_NOHUGEPAGE_LINUX:
+    case MADV_DODUMP_LINUX:
+    case MADV_DONTDUMP_LINUX:
+      // hints: they change no contents, so ignoring them is faithful
+      return IsFullyMapped(s, virt, size) ? 0 : enomem();
+    default:
+      break;
+  }
   // first pass: what the range holds, which decides EINVAL and friends
   hole = shared = file = private_anon = noread = nowrite = false;
   for (v = virt, end = virt + size; v < end;) {
-    if (!(slot = FindLeafPte(s, v, &next))) {
+    if (!(slot = NextLeafPte(s, slot, v, &next))) {
       hole = true;
       v = next;
       continue;
@@ -1989,8 +2057,9 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
   // second pass: act on the mapped pages
   rc = 0;
   code = false;
+  slot = 0;
   for (v = virt; v < end;) {
-    if (!(slot = FindLeafPte(s, v, &next))) {
+    if (!(slot = NextLeafPte(s, slot, v, &next))) {
       v = next;
       continue;
     }
