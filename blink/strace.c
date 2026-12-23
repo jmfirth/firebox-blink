@@ -97,6 +97,7 @@ static const struct DescribeFlags kMapFlags[] = {
     {MAP_ANONYMOUS_LINUX, "ANONYMOUS"},              //
     {MAP_GROWSDOWN_LINUX, "GROWSDOWN"},              //
     {MAP_STACK_LINUX, "STACK"},                      //
+    {MAP_LOCKED_LINUX, "LOCKED"},                    //
     {MAP_NORESERVE_LINUX, "NORESERVE"},              //
     {MAP_POPULATE_LINUX, "POPULATE"},                //
     {MAP_HUGETLB_LINUX, "HUGETLB"},                  //

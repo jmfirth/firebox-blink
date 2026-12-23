@@ -166,6 +166,11 @@ static enum OsService Decode(u64 n) {
     case 223: return kOs_fadvise;
     case 226: return kOs_mprotect;
     case 227: return kOs_msync;
+    case 228: return kOs_mlock;
+    case 229: return kOs_munlock;
+    case 230: return kOs_mlockall;
+    case 231: return kOs_munlockall;
+    case 284: return kOs_mlock2;
     case 233: return kOs_madvise;
     case 240: return kOs_rt_tgsigqueueinfo;
     case 242: return kOs_accept4;
