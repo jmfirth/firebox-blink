@@ -359,6 +359,7 @@ struct System {
   size_t cmdline_size;
   u64 sigreturn_pc;
   pthread_mutex_t arm_lock;
+  u64 arm_flushes;  // by arm_lock: how often the core had to forget pages
   long vm_data, vm_stack, vm_exec, vm_peak;  // mmap_lock, in guest pages
   _Atomic(long) resident[3];  // anonymous, file, shared anonymous
 #endif
@@ -607,6 +608,7 @@ _Noreturn void Actor(struct Machine *);
 void Jitter(P, const char *, ...);
 void FreeMachine(struct Machine *);
 void InvalidateSystem(struct System *, bool, bool);
+void InvalidateRange(struct System *, i64, i64, bool, bool);
 void RemoveOtherThreads(struct System *);
 void LockHostPages(void);
 void UnlockHostPages(void);

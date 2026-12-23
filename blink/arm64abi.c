@@ -553,6 +553,9 @@ static bool Refill(struct Machine *m, A64Stop *stop, bool *unloaded) {
   u64 mask = stop->access == A64_EXEC ? PAGE_XD :
              stop->access == A64_WRITE ? PAGE_RW : PAGE_U;
   u64 need = mask & ~PAGE_XD;
+  LOCK(&m->system->arm_lock);
+  u64 flushes = m->system->arm_flushes;
+  UNLOCK(&m->system->arm_lock);
   u64 pte = va < 0x800000000000ull ? LoadLeafPte(m->system, va) : 0;
   if ((pte & PAGE_V) && IsUnloadedPte(pte) && (pte & mask) == need) {
     *unloaded = true;
@@ -585,9 +588,12 @@ static bool Refill(struct Machine *m, A64Stop *stop, bool *unloaded) {
   // A changed file unloads its pages without the mmap mutex, and flushes the
   // core after that. So the entry has to be the same under the core's lock:
   // then the flush is still to come. If it is not, the core stops here again,
-  // and our TLB, which may have given us an older entry, is not asked.
+  // and our TLB, which may have given us an older entry, is not asked. A file
+  // that shrank changes no entry. There only the count tells of a flush that
+  // came after the page was touched above.
   LOCK(&m->system->arm_lock);
-  if (!((LoadLeafPte(m->system, va) ^ pte) & ~PAGE_LOCKS)) {
+  if (flushes == m->system->arm_flushes &&
+      !((LoadLeafPte(m->system, va) ^ pte) & ~PAGE_LOCKS)) {
     a64_bind_page(va, page, stop->access == A64_EXEC ? A64_EXEC
                                                      : prot & (A64_READ | A64_WRITE));
   } else {
