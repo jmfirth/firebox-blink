@@ -693,6 +693,7 @@ void InvalidateRange(struct System *s, i64 virt, i64 size, bool tlb,
   if (s->abi == A64OsAbi() && (tlb || icache)) {
     LOCK(&s->arm_lock);
     a64_flush_range(virt, size, icache);
+    s->arm_flushes++;
     UNLOCK(&s->arm_lock);
   }
 #endif

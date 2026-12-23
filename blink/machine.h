@@ -355,6 +355,7 @@ struct System {
   size_t cmdline_size;
   u64 sigreturn_pc;
   pthread_mutex_t arm_lock;
+  u64 arm_flushes;  // by arm_lock: how often the core had to forget pages
   long vm_data, vm_stack, vm_exec, vm_peak;  // mmap_lock, in guest pages
   _Atomic(long) resident[3];  // anonymous, file, shared anonymous
 #endif
