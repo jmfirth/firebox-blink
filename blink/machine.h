@@ -600,6 +600,7 @@ _Noreturn void Actor(struct Machine *);
 void Jitter(P, const char *, ...);
 void FreeMachine(struct Machine *);
 void InvalidateSystem(struct System *, bool, bool);
+void InvalidateRange(struct System *, i64, i64, bool, bool);
 void RemoveOtherThreads(struct System *);
 void LockHostPages(void);
 void UnlockHostPages(void);

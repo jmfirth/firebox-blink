@@ -682,10 +682,17 @@ bool IsValidAddrSize(i64 virt, i64 size) {
 }
 
 void InvalidateSystem(struct System *s, bool tlb, bool icache) {
+  InvalidateRange(s, 0, INT64_MAX, tlb, icache);
+}
+
+// For a change to the pages of [virt, virt + size) alone. The arm64 core then
+// keeps what it has looked up elsewhere; the other caches are dropped whole.
+void InvalidateRange(struct System *s, i64 virt, i64 size, bool tlb,
+                     bool icache) {
 #ifdef BLINK_A64
   if (s->abi == A64OsAbi() && (tlb || icache)) {
     LOCK(&s->arm_lock);
-    a64_flush_pages(icache);
+    a64_flush_range(virt, size, icache);
     UNLOCK(&s->arm_lock);
   }
 #endif
@@ -1809,8 +1816,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
             result = ProtectRwxMemory(s, result, result, size, pagesize, prot);
           }
 #endif
-          InvalidateSystem(s, !!rss_delta,
-                           executable_code_was_made_non_executable);
+          InvalidateRange(s, result, size, !!rss_delta,
+                          executable_code_was_made_non_executable);
           return result;
         }
         if (++ti == 512) break;
@@ -1880,7 +1887,8 @@ int FreeVirtual(struct System *s, i64 virt, i64 size) {
   s->vss += vss_delta;
   s->rss += rss_delta;
   s->memchurn -= vss_delta;
-  InvalidateSystem(s, !!rss_delta, executable_code_was_made_non_executable);
+  InvalidateRange(s, virt, size, !!rss_delta,
+                  executable_code_was_made_non_executable);
   return rc;
 }
 
@@ -2166,7 +2174,7 @@ int AdviseVirtual(struct System *s, i64 virt, i64 size, int advice) {
   }
   if (set) s->forkadvised = true;
   // a decoded copy of code that was just discarded must not run again
-  if (!(set | clear)) InvalidateSystem(s, true, code);
+  if (!(set | clear)) InvalidateRange(s, virt, size, true, code);
   if (rc == -1) return -1;
   return hole ? enomem() : 0;
 }
@@ -2385,7 +2393,8 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
 #endif
     s->memstat.reserved += size / 4096;
   }
-  InvalidateSystem(s, true, code);
+  // nothing was mapped at `to`
+  InvalidateRange(s, from, size, true, code);
 }
 
 // mremap(2)'s move, with mmap_lock held, for the software MMU (the page
@@ -2668,7 +2677,8 @@ FinishedCrawling:
       ProtectRwxMemory(s, rc, orig_virt, size, pagesize, prot);
     }
 #endif
-    InvalidateSystem(s, true, executable_code_was_made_non_executable);
+    InvalidateRange(s, orig_virt, size, true,
+                    executable_code_was_made_non_executable);
   }
   return rc;
 MemoryDisappeared:
