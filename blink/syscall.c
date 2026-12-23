@@ -1954,13 +1954,20 @@ static int LockRange(struct System *s, i64 a, i64 b, bool lock) {
   return v < b ? enomem() : 0;
 }
 
+// The caller holds mmap_lock, so no page needs the lock that a system call
+// takes on each one it touches. It is given back at once: every lookup goes
+// through all of them, which for a gigabyte would be 34 billion steps.
 static int FaultIn(struct Machine *m, i64 a, i64 b) {
   for (; a < b; a += 4096) {
     u64 pt = LoadLeafPte(m->system, a);
     if (!(pt & PAGE_U)) return enomem();
     if (HasLinearMapping()) continue;  // the host has it already
     u64 need = (pt & PAGE_RW) && !(pt & PAGE_MUG) ? PAGE_RW : PAGE_U;
-    if (!LookupAddress2(m, a, need, need)) {
+    ++m->sysdepth;
+    bool ok = !!LookupAddress2(m, a, need, need);
+    --m->sysdepth;
+    CollectPageLocks(m);
+    if (!ok) {
       // EFAULT is a page past the end of its file, else memory ran out
       return errno == EFAULT ? enomem() : eagain();
     }
