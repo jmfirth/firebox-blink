@@ -678,7 +678,7 @@ struct FileMap *AddFileMap(struct System *s, i64 virt, i64 size,
 }
 
 static void AddFileMapViaMap(struct System *s, i64 virt, i64 size, int fildes,
-                             u64 offset) {
+                             u64 offset, bool readonly) {
   char *path;
   struct Fd *fd;
   struct FileMap *fm;
@@ -686,6 +686,7 @@ static void AddFileMapViaMap(struct System *s, i64 virt, i64 size, int fildes,
   path = (fd = GetFd(&s->fds, fildes)) ? strdup(fd->path) : 0;
   UNLOCK(&s->fds.lock);
   fm = AddFileMap(s, virt, size, path, offset);
+  if (fm) fm->readonly = readonly;
   free(path);
   if (fm && s->dis && s->onfilemap) {
     s->onfilemap(s, fm);
@@ -976,6 +977,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   i64 ti, pt, end, pages, level, entry;
   bool executable_code_was_made_non_executable;
   bool privfile = false;
+  bool readonly = false;
+  u8 *whole = 0;
   struct ContiguousMemoryRanges ranges;
 
   // we determine these
@@ -1011,6 +1014,27 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
     }
     if (offset & (pagesize - 1)) {
       return FailDueToHostAlignment(offset, pagesize, "file offset");
+    }
+  }
+
+  // Ask the host for a shared mapping before anything is changed, so that a
+  // refusal is an error for the program and not its end. One host mapping
+  // serves the whole range. Its pages are released one by one, which a host
+  // with larger pages than the guest's cannot do: there each guest page gets
+  // its own below. The host gets no more access than the guest asked for: it may
+  // write a writable mapping back to the file though nothing was stored
+  // (firebox#82G). ProtectVirtual() widens it on request.
+  if (shared && fd != -1) {
+    readonly = (VfsFcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
+  }
+  if (shared && !HasLinearMapping() && pagesize == 4096) {
+    if (!(whole = (u8 *)AllocateBig(
+              ROUNDUP(size, 4096), sysprot,
+              MAP_SHARED | (fd == -1 ? MAP_ANONYMOUS_ : 0), fd,
+              fd == -1 ? 0 : offset))) {
+      LOGF("host refused shared mapping of %#" PRIx64 " bytes: %s", size,
+           DescribeHostErrno(errno));
+      return -1;
     }
   }
 
@@ -1159,7 +1183,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   // create a filemap object
   if (fd != -1 && !(flags & PAGE_FILE)) {
     flags |= PAGE_FILE;
-    AddFileMapViaMap(s, virt, size, fd, offset);
+    AddFileMapViaMap(s, virt, size, fd, offset, readonly);
   }
 
 #ifdef BLINK_A64
@@ -1192,7 +1216,10 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
       for (;;) {
         uintptr_t real;
         if (flags & PAGE_MAP) {
-          if (flags & PAGE_MUG) {
+          if (whole) {
+            real = (uintptr_t)whole;
+            whole += 4096;
+          } else if (flags & PAGE_MUG) {
             void *mug;
             off_t mugoff;
             int mugflags;
@@ -1721,6 +1748,7 @@ struct FileRun {
   u64 device, inode;
   char *path;
   i64 virt, size, offset;
+  bool readonly;
 };
 
 static void FlushFileRun(struct System *s, struct FileRun *fr) {
@@ -1730,6 +1758,7 @@ static void FlushFileRun(struct System *s, struct FileRun *fr) {
   if (fm) {
     fm->device = fr->device;
     fm->inode = fr->inode;
+    fm->readonly = fr->readonly;
     if (s->dis && s->onfilemap) s->onfilemap(s, fm);
   }
   free(fr->path);
@@ -1770,12 +1799,14 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
         off = fm->offset + (v - fm->virt);
         if (fr.path && fr.virt + fr.size == d && fr.offset + fr.size == off &&
             fr.device == fm->device && fr.inode == fm->inode &&
+            fr.readonly == fm->readonly &&
             !strcmp(fr.path, fm->path)) {
           fr.size += 4096;
         } else {
           FlushFileRun(s, &fr);
           fr.device = fm->device;
           fr.inode = fm->inode;
+          fr.readonly = fm->readonly;
           fr.path = strdup(fm->path);
           fr.virt = d;
           fr.size = 4096;
@@ -1901,6 +1932,58 @@ bool IsFullyUnmapped(struct System *s, i64 virt, i64 size) {
   return true;
 }
 
+// Tells if [virt, virt + size) holds a page shared with a file whose descriptor
+// was not open for writing, which mprotect() must not make writable.
+static bool HasReadonlyShare(struct System *s, i64 virt, i64 size) {
+  u64 pt;
+  i64 v;
+  struct Dll *e;
+  struct FileMap *fm;
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    fm = FILEMAP_CONTAINER(e);
+    if (!fm->readonly) continue;
+    for (v = MAX(virt & -4096, fm->virt);
+         v < MIN(virt + size, fm->virt + fm->size); v += 4096) {
+      pt = LoadLeafPte(s, v);
+      if ((pt & PAGE_V) && (pt & PAGE_FILE) && GetFileMap(s, v) == fm) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// Makes the shared pages of [virt, virt + size) writable on the host, with one
+// call for each run that is contiguous there.
+static int WidenShares(struct System *s, i64 virt, i64 size) {
+  u64 pt;
+  i64 v, end = virt + size;
+  u8 *real, *base, *run = 0;
+  size_t n = 0;
+  for (v = virt & -4096;; v += 4096) {
+    pt = v < end ? LoadLeafPte(s, v) : 0;
+    real = 0;
+    if ((pt & PAGE_V) && IsSharedPte(pt)) {
+      real = (u8 *)(uintptr_t)(pt & PAGE_TA);
+    }
+    if (n && real != run + n) {
+      base = (u8 *)ROUNDDOWN((uintptr_t)run, FLAG_pagesize);
+      if (Mprotect(base, ROUNDUP(run + n - base, FLAG_pagesize),
+                   PROT_READ | PROT_WRITE, "shared")) {
+        LOGF("mprotect(%p, %#zx) of shared pages failed: %s", (void *)run, n,
+             DescribeHostErrno(errno));
+        return -1;
+      }
+      n = 0;
+    }
+    if (v >= end) return 0;
+    if (real) {
+      if (!n) run = real;
+      n += 4096;
+    }
+  }
+}
+
 int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
                    bool hostonly) {
   int rc;
@@ -1923,6 +2006,17 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
     LOGF("mprotect(%#" PRIx64 ", %#" PRIx64 ") interval has unmapped pages",
          virt, size);
     return enomem();
+  }
+  if (!hostonly && (prot & PROT_WRITE) && HasReadonlyShare(s, virt, size)) {
+    errno = EACCES;
+    return -1;
+  }
+  // Without a linear mapping the page table enforces the guest's protection. The
+  // host has to follow only where more access is asked for, and before the page
+  // table allows it. Taking access away there would fault a store under way.
+  if (!HasLinearMapping() && (prot & PROT_WRITE) &&
+      WidenShares(s, virt, size)) {
+    return -1;
   }
   key = SetProtection(prot);
   sysprot = DetermineHostProtection(prot);
@@ -1957,8 +2051,7 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
         if (HasLinearMapping() && (pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
                                       (PAGE_HOST | PAGE_MAP)) {
           AddPageToRanges(&ranges, virt, end);
-        } else if ((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
-                   (PAGE_HOST | PAGE_MAP | PAGE_MUG)) {
+        } else if (HasLinearMapping() && IsSharedPte(pt)) {
           real = (u8 *)ROUNDDOWN((uintptr_t)(pt & PAGE_TA), pagesize);
           if (Mprotect(real, pagesize, sysprot, "mug")) {
             LOGF("mprotect(pt=%#" PRIx64

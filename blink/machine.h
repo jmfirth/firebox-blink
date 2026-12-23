@@ -201,6 +201,7 @@ struct FileMap {
   i64 offset;       // file offset (-1 if descriptive)
   char *path;       // duplicated (owned) pointer to filename
   u64 *present;     // bitset of present pages in [virt,virt+size)
+  bool readonly;    // shared, from a descriptor not open for writing
   struct Dll elem;  // see System::filemaps
 };
 
