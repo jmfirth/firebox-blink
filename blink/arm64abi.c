@@ -577,8 +577,18 @@ static bool Refill(struct Machine *m, A64Stop *stop, bool *unloaded) {
   // Bind reads alone until the first write charges a zero or COW page.
   if ((pte & PAGE_COLD) || (pte & (PAGE_DISK | PAGE_MUG | PAGE_COW)) == PAGE_DISK)
     prot &= ~A64_WRITE;
-  a64_bind_page(va, page, stop->access == A64_EXEC ? A64_EXEC
-                                                   : prot & (A64_READ | A64_WRITE));
+  // A changed file unloads its pages without the mmap mutex, and flushes the
+  // core after that. So the entry has to be the same under the core's lock:
+  // then the flush is still to come. If it is not, the core stops here again,
+  // and our TLB, which may have given us an older entry, is not asked.
+  LOCK(&m->system->arm_lock);
+  if (!((LoadLeafPte(m->system, va) ^ pte) & ~PAGE_LOCKS)) {
+    a64_bind_page(va, page, stop->access == A64_EXEC ? A64_EXEC
+                                                     : prot & (A64_READ | A64_WRITE));
+  } else {
+    atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
+  }
+  UNLOCK(&m->system->arm_lock);
   return true;
 }
 

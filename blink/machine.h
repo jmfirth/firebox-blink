@@ -622,7 +622,8 @@ static inline bool IsUnloadedPte(u64 pt) {
          (PAGE_RSRV | PAGE_DISK);
 }
 bool LoadFilePage(struct Machine *, i64);
-void FileWritten(struct System *, int);
+i64 FileBeforeWrite(struct System *, int);
+void FileWritten(struct System *, int, i64, i64, i64);
 void LockMappedFiles(struct System *);
 void UnlockMappedFiles(struct System *);
 u64 AllocateAnonymousPage(struct System *);

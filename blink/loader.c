@@ -181,6 +181,12 @@ static i64 LoadElfLoadSegment(struct Machine *m, const char *path, void *image,
     }
   }
 
+  // A segment can begin in the last page of the one before. That page goes
+  // first, or removing it later would strike it from the new record.
+  if (!HasLinearMapping() && start < last_end) {
+    unassert(!FreeVirtual(s, start, last_end - start));
+  }
+
   // associate the file name with the memory mapping
   // this makes it possible for debug symbols to be loaded
   if (filesz) {

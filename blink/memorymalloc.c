@@ -80,8 +80,8 @@ struct MappedFile {
   bool regular;           // has a size, past which there is no page
   bool forking;           // fork holds the lock
   u64 checked;            // the FileWritten that looked last (filemaps_lock)
-  const void *opened;     // the program's descriptor, to share one handle
-  u64 device, inode;
+  u64 opened;             // Fd::id of the program's descriptor, or zero
+  u64 device, inode;      // may be another file's too: see FileWritten
   i64 size;               // as of the last load; a difference means that the
   struct timespec mtim;   // pages in memory may be older than the file
   struct timespec ctim;
@@ -741,7 +741,7 @@ struct FileMap *AddFileMap(struct System *s, i64 virt, i64 size,
   return 0;
 }
 
-static void AddFileMapViaMap(struct System *s, i64 virt, i64 size, int fildes,
+static struct FileMap *AddFileMapViaMap(struct System *s, i64 virt, i64 size, int fildes,
                              u64 offset, bool readonly) {
   char *path;
   struct Fd *fd;
@@ -756,6 +756,7 @@ static void AddFileMapViaMap(struct System *s, i64 virt, i64 size, int fildes,
   if (fm && s->dis && s->onfilemap) {
     s->onfilemap(s, fm);
   }
+  return fm;
 }
 
 struct FileMap *GetFileMap(struct System *s, i64 virt) {
@@ -1053,19 +1054,21 @@ static void NoteFile(struct MappedFile *f, const struct stat *st) {
 
 // Our own handle on the program's open file `fd`, for a private mapping of
 // it. Maps made through one descriptor share it: a library has about four.
+// Device and inode cannot tell whether it is the same file, since our runtime
+// gives every mount the same device number.
 static struct MappedFile *HoldFile(struct System *s, int fd) {
   struct Dll *e;
   struct stat st;
-  const void *opened;
+  u64 opened;
+  struct Fd *file;
   struct MappedFile *f;
   if (VfsFstat(fd, &st) == -1) return 0;
   LOCK(&s->fds.lock);
-  opened = GetFd(&s->fds, fd);
+  opened = (file = GetFd(&s->fds, fd)) ? file->id : 0;
   UNLOCK(&s->fds.lock);
-  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+  for (e = dll_first(s->filemaps); opened && e; e = dll_next(s->filemaps, e)) {
     f = FILEMAP_CONTAINER(e)->file;
-    if (f && f->opened == opened && f->inode == st.st_ino &&
-        f->device == st.st_dev) {
+    if (f && f->opened == opened) {
       atomic_fetch_add(&f->refs, 1);
       return f;
     }
@@ -1125,7 +1128,14 @@ static bool HasFilePage(struct FileMap *fm, i64 virt) {
 // access loads it from the file again. The host page stays with the entry: a
 // thread that still holds its address then reads or writes this mapping, not
 // whatever would have got the page next.
-static void UnloadPage(struct System *s, i64 virt, u8 *slot, bool *code) {
+//
+// Another thread may write the page, or load it, at any moment. So whatever
+// is decided about a page is decided on the entry that is exchanged, and the
+// core or a TLB may use an entry only if it is still the same afterwards: who
+// exchanges it invalidates them next (see Refill). A page the program wrote
+// is its own, and goes only if `written` says so.
+static void UnloadPage(struct System *s, i64 virt, u8 *slot, bool written,
+                       bool *code) {
   u64 pt, cold = 0;
 #ifdef BLINK_A64
   if (s->abi == A64OsAbi()) cold = PAGE_COLD;
@@ -1133,6 +1143,7 @@ static void UnloadPage(struct System *s, i64 virt, u8 *slot, bool *code) {
   do {
     pt = LoadPte(slot);
     if (!(pt & PAGE_V) || (pt & PAGE_RSRV)) return;
+    if ((pt & PAGE_COW) && !written) return;
   } while (!CasPte(slot, pt,
                    (pt & ~(u64)(PAGE_COW | PAGE_SEEN)) | cold | PAGE_RSRV));
   s->memstat.committed -= 1;
@@ -1148,26 +1159,26 @@ static void UnloadPage(struct System *s, i64 virt, u8 *slot, bool *code) {
   }
 }
 
-// The file changed. On Linux a page the program has not written is the file's
-// own, so it changes along with the file; here it is a copy, which goes. A
-// page past the new end goes even if it was written, as Linux truncates it.
-static void UnloadChangedFile(struct System *s, struct MappedFile *f, i64 end,
-                              bool *code) {
-  u64 pt;
+// Bytes [from, to) of the file changed. On Linux a page the program has not
+// written is the file's own, so it changes along with the file; here it is a
+// copy, which goes. A page past the new end goes even if it was written, as
+// Linux truncates it.
+static void UnloadChangedFile(struct System *s, struct MappedFile *f, i64 from,
+                              i64 to, i64 end, bool *code) {
   u8 *slot;
-  i64 v, next;
+  i64 v, last, off, next;
   struct Dll *e;
   struct FileMap *fm;
   LOCK(&s->filemaps_lock);
   for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
     fm = FILEMAP_CONTAINER(e);
     if (fm->file != f) continue;
-    for (v = fm->virt; v < fm->virt + fm->size; v += 4096) {
+    v = fm->virt + MAX(ROUNDDOWN(from, 4096) - (i64)fm->offset, 0);
+    last = fm->virt + MIN(MAX(to - (i64)fm->offset, 0), fm->size);
+    for (; v < last; v += 4096) {
       if (!HasFilePage(fm, v) || !(slot = FindLeafPte(s, v, &next))) continue;
-      pt = LoadPte(slot);
-      if (!(pt & PAGE_COW) || fm->offset + (v - fm->virt) >= end) {
-        UnloadPage(s, v, slot, code);
-      }
+      off = fm->offset + (v - fm->virt);
+      UnloadPage(s, v, slot, off >= end, code);
     }
   }
   UNLOCK(&s->filemaps_lock);
@@ -1183,22 +1194,18 @@ static bool CheckFile(struct System *s, struct MappedFile *f, i64 *end,
   if (st.st_size != f->size || !SameTime(st.st_mtim, f->mtim) ||
       !SameTime(st.st_ctim, f->ctim)) {
     NoteFile(f, &st);
-    UnloadChangedFile(s, f, *end, code);
+    UnloadChangedFile(s, f, 0, INT64_MAX, *end, code);
     *unloaded = true;
   }
   return true;
 }
 
-// The program itself changed the file behind this descriptor, which may be one
-// of ours. Its private mappings of the file show that at once, as on Linux.
-void FileWritten(struct System *s, int fildes) {
+// Finds the regular file behind a descriptor of the program.
+static bool IdentifyFile(struct System *s, int fildes, u64 *device,
+                         u64 *inode) {
   struct Fd *fd;
-  struct Dll *e;
   struct stat st;
-  struct MappedFile *f;
-  i64 end;
-  u64 device = 0, inode = 0, turn = 0;
-  bool regular = false, unloaded = false, code = false;
+  bool regular = false;
   LOCK(&s->fds.lock);
   if ((fd = GetFd(&s->fds, fildes))) {
     if (!fd->kind) {
@@ -1210,32 +1217,104 @@ void FileWritten(struct System *s, int fildes) {
       }
     }
     regular = fd->kind == kFdRegular;
-    device = fd->device;
-    inode = fd->inode;
+    *device = fd->device;
+    *inode = fd->inode;
   } else if (!VfsFstat(fildes, &st) && S_ISREG(st.st_mode)) {
     regular = true;
-    device = st.st_dev;
-    inode = st.st_ino;
+    *device = st.st_dev;
+    *inode = st.st_ino;
   }
   UNLOCK(&s->fds.lock);
-  if (!regular) return;
-  // a file mapped through several descriptors has a handle for each
-  for (;;) {
-    LOCK(&s->filemaps_lock);
-    if (!turn) turn = ++s->filechecks;
-    for (f = 0, e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
-      f = FILEMAP_CONTAINER(e)->file;
-      if (f && f->inode == inode && f->device == device && f->checked < turn) {
-        f->checked = turn;
-        atomic_fetch_add(&f->refs, 1);
-        break;
-      }
-      f = 0;
+  return regular;
+}
+
+// Returns the next handle on a file that `turn` did not see yet, or null. A
+// file mapped through several descriptors has a handle for each. A handle on
+// another file with the same numbers may be among them. For that one nothing
+// happens but a look at it and, at worst, a page read again.
+static struct MappedFile *NextHandle(struct System *s, u64 device, u64 inode,
+                                     u64 *turn) {
+  struct Dll *e;
+  struct MappedFile *f = 0;
+  LOCK(&s->filemaps_lock);
+  if (!*turn) *turn = ++s->filechecks;
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    f = FILEMAP_CONTAINER(e)->file;
+    if (f && f->inode == inode && f->device == device && f->checked < *turn) {
+      f->checked = *turn;
+      atomic_fetch_add(&f->refs, 1);
+      break;
     }
-    UNLOCK(&s->filemaps_lock);
-    if (!f) break;
+    f = 0;
+  }
+  UNLOCK(&s->filemaps_lock);
+  return f;
+}
+
+// The program is about to write to this descriptor. If it also maps the file,
+// this looks for changes that others made until now: FileWritten accounts for
+// the program's own bytes only, and would take theirs for known. Returns the
+// file position then, or -1.
+i64 FileBeforeWrite(struct System *s, int fildes) {
+  i64 end;
+  struct MappedFile *f;
+  u64 device, inode, turn = 0;
+  bool mapped = false, unloaded = false, code = false;
+  if (!IdentifyFile(s, fildes, &device, &inode)) return -1;
+  while ((f = NextHandle(s, device, inode, &turn))) {
+    mapped = true;
     LOCK(&f->lock);
     CheckFile(s, f, &end, &unloaded, &code);
+    UNLOCK(&f->lock);
+    DropFile(f);
+  }
+  if (unloaded) InvalidateSystem(s, true, code);
+  return mapped ? VfsSeek(fildes, 0, SEEK_CUR) : -1;
+}
+
+// The program wrote `size` bytes to this descriptor. Its private mappings of
+// the file show them at once, as on Linux. `offset` is where they went, and
+// if that was the file position, `position` is what FileBeforeWrite returned
+// and `offset` is -1. If it moved by something else than our bytes, the
+// descriptor appends or is written by others too, and the bytes may be
+// anywhere.
+void FileWritten(struct System *s, int fildes, i64 position, i64 offset,
+                 i64 size) {
+  int flags;
+  struct stat st;
+  i64 end, from, to;
+  struct MappedFile *f;
+  u64 device, inode, turn = 0;
+  bool known = false, unloaded = false, code = false;
+  if (!IdentifyFile(s, fildes, &device, &inode)) return;
+  from = 0;
+  to = INT64_MAX;
+  while ((f = NextHandle(s, device, inode, &turn))) {
+    if (!known) {
+      known = true;
+      if (offset == -1) {
+        if (position != -1 &&
+            VfsSeek(fildes, 0, SEEK_CUR) == position + size) {
+          from = position;
+          to = position + size;
+        }
+      } else if (size == INT64_MAX ||
+                 ((flags = VfsFcntl(fildes, F_GETFL, 0)) != -1 &&
+                  !(flags & O_APPEND))) {
+        from = offset;
+        to = size == INT64_MAX ? size : offset + size;
+      }
+    }
+    LOCK(&f->lock);
+    if (!VfsFstat(f->fd, &st)) {
+      end = ROUNDUP((i64)st.st_size, 4096);
+      UnloadChangedFile(s, f, from, to, end, &code);
+      if (st.st_size < f->size) {
+        UnloadChangedFile(s, f, st.st_size, INT64_MAX, end, &code);
+      }
+      NoteFile(f, &st);
+      unloaded = true;
+    }
     UNLOCK(&f->lock);
     DropFile(f);
   }
@@ -1420,6 +1499,7 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   bool executable_code_was_made_non_executable;
   bool readonly = false;
   u8 *whole = 0;
+  struct FileMap *fm = 0;
   struct MappedFile *file = 0;
   struct ContiguousMemoryRanges ranges;
 
@@ -1622,17 +1702,17 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   // create a filemap object
   if (fd != -1 && !(flags & PAGE_FILE)) {
     flags |= PAGE_FILE;
-    AddFileMapViaMap(s, virt, size, fd, offset, readonly);
+    fm = AddFileMapViaMap(s, virt, size, fd, offset, readonly);
+  } else if (fd != -1) {
+    fm = GetFileMap(s, virt);  // the loader made it, of pages nobody else has
   }
   if (file) {
-    struct FileMap *fm;
-    unassert((fm = GetFileMap(s, virt)));
+    unassert(fm && !fm->file && fm->offset == offset);
     fm->file = file;
   }
 
 #ifdef BLINK_A64
   if (fd != -1 && s->abi == A64OsAbi()) {
-    struct FileMap *fm = GetFileMap(s, virt);
     struct stat st;
     if (fm && !VfsFstat(fd, &st)) {
       fm->device = st.st_dev;
@@ -1953,7 +2033,7 @@ static int DiscardPage(struct System *s, i64 virt, u8 *slot, u64 pt,
   }
   unassert((pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) == PAGE_HOST);
   if (pt & PAGE_DISK) {
-    UnloadPage(s, virt, slot, code);
+    UnloadPage(s, virt, slot, true, code);
     return 0;
   }
   page = (u8 *)(uintptr_t)(pt & PAGE_TA);

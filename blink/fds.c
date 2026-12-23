@@ -38,6 +38,7 @@
 
 void InitFds(struct Fds *fds) {
   fds->list = 0;
+  fds->ids = 0;
   unassert(!pthread_mutex_init(&fds->lock, 0));
 }
 
@@ -46,6 +47,7 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
   if (fildes >= 0) {
     if ((fd = (struct Fd *)calloc(1, sizeof(*fd)))) {
       dll_init(&fd->elem);
+      fd->id = ++fds->ids;
       fd->cb = &kFdCbHost;
       fd->fildes = fildes;
       fd->oflags = oflags;

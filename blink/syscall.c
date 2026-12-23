@@ -3043,7 +3043,7 @@ static i64 SysRead(struct Machine *m, i32 fildes, i64 addr, u64 size) {
 }
 
 static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
-  i64 rc;
+  i64 rc, position;
   int oflags;
   struct Fd *fd;
   struct Iovs iv;
@@ -3064,9 +3064,10 @@ static i64 SysWrite(struct Machine *m, i32 fildes, i64 addr, u64 size) {
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
+      position = FileBeforeWrite(m->system, fildes);
       SOCKETCALL(true, rc = writev_impl(fildes, iv.p, iv.i));
       if (rc != -1) SetReadAddr(m, addr, rc);
-      if (rc > 0) FileWritten(m->system, fildes);
+      if (rc > 0) FileWritten(m->system, fildes, position, -1, rc);
     }
     FreeIovs(&iv);
   } else {
@@ -3133,9 +3134,10 @@ static i64 SysPwrite(struct Machine *m, i32 fildes, i64 addr, u64 size,
   if (size) {
     InitIovs(&iv);
     if ((rc = AppendIovsReal(m, &iv, addr, size, PROT_READ)) != -1) {
+      FileBeforeWrite(m->system, fildes);
       RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
       if (rc != -1) SetReadAddr(m, addr, rc);
-      if (rc > 0) FileWritten(m->system, fildes);
+      if (rc > 0) FileWritten(m->system, fildes, -1, offset, rc);
     }
     FreeIovs(&iv);
   } else {
@@ -3307,13 +3309,16 @@ static i64 SysPwritev2(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
           SOCKETCALL(true, rc = VfsSendmsg(fildes, &msg, MSG_DONTWAIT));
           rc = HandleSigpipe(m, rc, sigpipeflags);
 #endif
-        } else if (offset == -1) {
-          SOCKETCALL(true, rc = writev_impl(fildes, iv.p, iv.i));
-          rc = HandleSigpipe(m, rc, sigpipeflags);
         } else {
-          RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
+          i64 position = FileBeforeWrite(m->system, fildes);
+          if (offset == -1) {
+            SOCKETCALL(true, rc = writev_impl(fildes, iv.p, iv.i));
+            rc = HandleSigpipe(m, rc, sigpipeflags);
+          } else {
+            RESTARTABLE(rc = VfsPwritev(fildes, iv.p, iv.i, offset));
+          }
+          if (rc > 0) FileWritten(m->system, fildes, position, offset, rc);
         }
-        if (rc > 0) FileWritten(m->system, fildes);
         rc = SyncWrite(m, fildes, flags, rc);
       } else {
         rc = 0;
@@ -3348,6 +3353,7 @@ static i64 SysPwritev(struct Machine *m, i32 fildes, i64 iovaddr, u32 iovlen,
 
 static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
                        u64 count) {
+  i64 position;
   u64 toto, offset;
   ssize_t got, wrote;
   u8 *buf, *offsetp = 0;
@@ -3374,6 +3380,7 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
     if (proc) return SendGuestProc(m, in_fd, proc, out_fd, offsetp, count);
   }
 #endif
+  position = FileBeforeWrite(m->system, out_fd);
   for (toto = 0; toto < count;) {
     chunk = MIN(count - toto, maxchunk);
     if (offsetp) {
@@ -3390,11 +3397,11 @@ static i64 SysSendfile(struct Machine *m, i32 out_fd, i32 in_fd, i64 offsetaddr,
       got -= wrote;
     }
   }
-  if (toto) FileWritten(m->system, out_fd);
+  if (toto) FileWritten(m->system, out_fd, position, -1, toto);
   return toto;
 OnFailure:
   if (toto) {
-    FileWritten(m->system, out_fd);
+    FileWritten(m->system, out_fd, position, -1, toto);
     LOGF("sendfile() partial failure: %s", DescribeHostErrno(errno));
     return toto;
   } else {
@@ -3583,9 +3590,10 @@ static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
   if (length < 0) return einval();
   if (length > NUMERIC_MAX(off_t)) return eoverflow();
   if (CheckFdAccess(m, fildes, true, EINVAL) == -1) return -1;
+  FileBeforeWrite(m->system, fildes);
   RESTARTABLE(rc = VfsFtruncate(fildes, length));
   if (!rc) FileMayHaveShrunk(m);
-  if (!rc) FileWritten(m->system, fildes);
+  if (!rc) FileWritten(m->system, fildes, -1, length, INT64_MAX);
   return rc;
 }
 
@@ -4233,9 +4241,10 @@ static int SysTruncate(struct Machine *m, i64 pathaddr, i64 length) {
   if (!(path = OsString(m, pathaddr))) return -1;
   RESTARTABLE(fd = VfsOpen(AT_FDCWD, path, O_RDWR | O_CLOEXEC, 0));
   if (fd == -1) return -1;
+  FileBeforeWrite(m->system, fd);
   rc = VfsFtruncate(fd, length);
   if (!rc) FileMayHaveShrunk(m);
-  if (!rc) FileWritten(m->system, fd);
+  if (!rc) FileWritten(m->system, fd, -1, length, INT64_MAX);
   VfsClose(fd);
   return rc;
 }
