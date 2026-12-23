@@ -1946,6 +1946,37 @@ static bool HasReadonlyShare(struct System *s, i64 virt, i64 size) {
   return false;
 }
 
+// Makes the shared pages of [virt, virt + size) writable on the host, with one
+// call for each run that is contiguous there.
+static int WidenShares(struct System *s, i64 virt, i64 size) {
+  u64 pt;
+  i64 v, end = virt + size;
+  u8 *real, *base, *run = 0;
+  size_t n = 0;
+  for (v = virt & -4096;; v += 4096) {
+    pt = v < end ? LoadLeafPte(s, v) : 0;
+    real = 0;
+    if ((pt & PAGE_V) && IsSharedPte(pt)) {
+      real = (u8 *)(uintptr_t)(pt & PAGE_TA);
+    }
+    if (n && real != run + n) {
+      base = (u8 *)ROUNDDOWN((uintptr_t)run, FLAG_pagesize);
+      if (Mprotect(base, ROUNDUP(run + n - base, FLAG_pagesize),
+                   PROT_READ | PROT_WRITE, "shared")) {
+        LOGF("mprotect(%p, %#zx) of shared pages failed: %s", (void *)run, n,
+             DescribeHostErrno(errno));
+        return -1;
+      }
+      n = 0;
+    }
+    if (v >= end) return 0;
+    if (real) {
+      if (!n) run = real;
+      n += 4096;
+    }
+  }
+}
+
 int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
                    bool hostonly) {
   int rc;
@@ -1954,7 +1985,7 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
   u64 pt, pt2, key;
   long i, pagesize;
   i64 a, b, ti, end, level, orig_virt;
-  bool refused, executable_code_was_made_non_executable;
+  bool executable_code_was_made_non_executable;
   struct ContiguousMemoryRanges ranges;
   MEM_LOGF("protecting virtual [%#" PRIx64 ",%#" PRIx64 ") w/ %s", virt,
            virt + size, DescribeProt(prot));
@@ -1971,6 +2002,13 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
   }
   if (!hostonly && (prot & PROT_WRITE) && HasReadonlyShare(s, virt, size)) {
     errno = EACCES;
+    return -1;
+  }
+  // Without a linear mapping the page table enforces the guest's protection. The
+  // host has to follow only where more access is asked for, and before the page
+  // table allows it. Taking access away there would fault a store under way.
+  if (!HasLinearMapping() && (prot & PROT_WRITE) &&
+      WidenShares(s, virt, size)) {
     return -1;
   }
   key = SetProtection(prot);
@@ -2003,24 +2041,19 @@ int ProtectVirtual(struct System *s, i64 virt, i64 size, int prot,
         if (!(pt & PAGE_V)) {
           goto MemoryDisappeared;
         }
-        refused = false;
         if (HasLinearMapping() && (pt & (PAGE_HOST | PAGE_MAP | PAGE_MUG)) ==
                                       (PAGE_HOST | PAGE_MAP)) {
           AddPageToRanges(&ranges, virt, end);
-        } else if (IsSharedPte(pt) &&
-                   (HasLinearMapping() || (sysprot & PROT_WRITE))) {
-          // without a linear mapping the page table enforces less access, and
-          // taking it from the host would fault a store that is under way
+        } else if (HasLinearMapping() && IsSharedPte(pt)) {
           real = (u8 *)ROUNDDOWN((uintptr_t)(pt & PAGE_TA), pagesize);
           if (Mprotect(real, pagesize, sysprot, "mug")) {
             LOGF("mprotect(pt=%#" PRIx64
                  ", real=%p, size=%#lx, prot=%d) failed: %s",
                  pt, real, pagesize, prot, DescribeHostErrno(errno));
             rc = -1;
-            refused = true;
           }
         }
-        if (!hostonly && !refused) {
+        if (!hostonly) {
           for (;;) {
             pt2 = (pt & ~PAGE_PROT) | key;
             if (CasPte(mi, pt, pt2)) break;
