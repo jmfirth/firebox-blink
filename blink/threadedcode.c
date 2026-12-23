@@ -933,7 +933,9 @@ post_tier1:
    * is 0 for a fresh block, so the FIRST attempt still fires exactly at the
    * threshold; a synchronous host never returns PENDING, so the guard is inert
    * there (the block latches terminal on the first attempt as before). */
-  if (t2 && !t2->attempted && b->hits >= t2->retry_at_hits) {
+  /* The block may have forked. The child dropped its map (X86AfterFork), and
+   * `t2` with it. */
+  if (t2 && m->fbx_t2 && !t2->attempted && b->hits >= t2->retry_at_hits) {
     /* firebox#HYS: the hotness gate is now the `t2 != NULL` test itself —
      * FbxT2StateFor above runs only past the threshold.  A NULL t2 is either a
      * still-cold block or an OOM in the map, and both mean "stay Tier 1". */
