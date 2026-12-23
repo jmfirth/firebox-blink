@@ -3439,12 +3439,21 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
   return rc;
 }
 
+// Pages of a shared mapping past the file's new end must be looked up again,
+// and then answer SIGBUS. The arm64 core keeps pages it has looked up.
+void FileMayHaveShrunk(struct Machine *m) {
+#ifdef BLINK_A64
+  if (m->system->abi == A64OsAbi()) InvalidateSystem(m->system, true, false);
+#endif
+}
+
 static i64 SysFtruncate(struct Machine *m, i32 fildes, i64 length) {
   i64 rc;
   if (length < 0) return einval();
   if (length > NUMERIC_MAX(off_t)) return eoverflow();
   if (CheckFdAccess(m, fildes, true, EINVAL) == -1) return -1;
   RESTARTABLE(rc = VfsFtruncate(fildes, length));
+  if (!rc) FileMayHaveShrunk(m);
   return rc;
 }
 
@@ -4093,6 +4102,7 @@ static int SysTruncate(struct Machine *m, i64 pathaddr, i64 length) {
   RESTARTABLE(fd = VfsOpen(AT_FDCWD, path, O_RDWR | O_CLOEXEC, 0));
   if (fd == -1) return -1;
   rc = VfsFtruncate(fd, length);
+  if (!rc) FileMayHaveShrunk(m);
   VfsClose(fd);
   return rc;
 }
