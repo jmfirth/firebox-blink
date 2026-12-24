@@ -83,8 +83,9 @@ static bool CasWalkPte(u8 *slot, u64 oldval, u64 newval) {
 #endif
 }
 
-u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
+u64 HandlePageFault(struct Machine *m, i64 virt, u8 *pslot, u64 entry) {
   u64 x, page;
+  bool file, changed;
   unassert(entry & PAGE_RSRV);
   unassert(!HasLinearMapping());
   if (m->nofault) {
@@ -97,7 +98,16 @@ u64 HandlePageFault(struct Machine *m, u8 *pslot, u64 entry) {
       // a file-mapped page is being accessed for the first time
       unassert((entry & (PAGE_HOST | PAGE_MAP)) == (PAGE_HOST | PAGE_MAP));
       x = entry & ~PAGE_RSRV;
-      if (CasWalkPte(pslot, entry, x)) {
+      // Under the lock, so that a cut of the file finds this page in use.
+      if ((file = entry & PAGE_FILE) && !LockSharedPage(m->system, virt)) {
+        UNLOCK(&m->system->filemaps_lock);
+        m->segvcode = kSegvBus | BUS_ADRERR_LINUX;
+        efault();
+        return 0;
+      }
+      changed = CasWalkPte(pslot, entry, x);
+      if (file) UNLOCK(&m->system->filemaps_lock);
+      if (changed) {
         m->system->memstat.committed += 1;
         m->system->memstat.reserved -= 1;
         m->system->rss += 1;
@@ -261,8 +271,14 @@ TryAgain:
     if (!LoadFilePage(m, page)) return 0;
     goto TryAgain;
   }
-  if ((entry & PAGE_RSRV) && !(entry = HandlePageFault(m, pslot, entry))) {
-    return 0;
+  if (entry & PAGE_RSRV) {
+    u64 found = HandlePageFault(m, page, pslot, entry);
+    // Linux looks at the permissions first, also past the end of a file. The
+    // caller compares the bits again and reports it.
+    if (!found) {
+      return (m->segvcode & kSegvBus) && (entry & mask) != need ? entry : 0;
+    }
+    entry = found;
   }
 #ifdef BLINK_A64
   if (!m->metal && (entry & (PAGE_COLD | PAGE_DISK)) &&

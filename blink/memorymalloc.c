@@ -137,8 +137,10 @@ int32_t __wasilibc_shm_file(uint32_t op, int fd, uint64_t len, uint64_t *out);
 #define kShmFileHold 9
 #endif
 
-// Returns a handle on the open file behind `fd`, or -1. close() ends it.
-static int HoldOpenFile(int fd) {
+// Returns a handle on the open file behind `fd`, or -1. close() ends it. With
+// `nodup` it is never a duplicate of the descriptor, and -1 with EOPNOTSUPP says
+// that there is no other way: closing one would drop the program's fcntl locks.
+static int HoldOpenFile(int fd, bool nodup) {
 #ifdef __wasm__
   // The host's reference to an open file (firebox#FE3) is no descriptor: the
   // program cannot see its number, and closing it drops no fcntl lock. A flock
@@ -152,6 +154,7 @@ static int HoldOpenFile(int fd) {
     return -1;
   }
 #endif
+  if (nodup) return eopnotsupp();
   return VfsFcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd);
 }
 
@@ -166,6 +169,7 @@ static void DropFile(struct MappedFile *f) {
 static void FreeFileMap(struct FileMap *fm) {
   if (fm) {
     DropFile(fm->file);
+    DropFile(fm->shown);
     free(fm->present);
     free(fm->path);
     free(fm);
@@ -1129,7 +1133,7 @@ static void NoteFile(struct MappedFile *f, const struct stat *st) {
 // it. Maps made through one descriptor share it: a library has about four.
 // Device and inode cannot tell whether it is the same file, since our runtime
 // gives every mount the same device number.
-static struct MappedFile *HoldFile(struct System *s, int fd) {
+static struct MappedFile *HoldFile(struct System *s, int fd, bool nodup) {
   struct Dll *e;
   struct stat st;
   u64 opened;
@@ -1140,14 +1144,14 @@ static struct MappedFile *HoldFile(struct System *s, int fd) {
   opened = (file = GetFd(&s->fds, fd)) ? file->id : 0;
   UNLOCK(&s->fds.lock);
   for (e = dll_first(s->filemaps); opened && e; e = dll_next(s->filemaps, e)) {
-    f = FILEMAP_CONTAINER(e)->file;
+    if (!(f = FILEMAP_CONTAINER(e)->file)) f = FILEMAP_CONTAINER(e)->shown;
     if (f && f->opened == opened) {
       atomic_fetch_add(&f->refs, 1);
       return f;
     }
   }
   if (!(f = (struct MappedFile *)calloc(1, sizeof(*f)))) return 0;
-  if ((f->fd = HoldOpenFile(fd)) == -1) {
+  if ((f->fd = HoldOpenFile(fd, nodup)) == -1) {
     free(f);
     return 0;
   }
@@ -1224,6 +1228,7 @@ static void UnloadPage(struct System *s, i64 virt, u8 *slot, bool written,
                    (pt & ~(u64)(PAGE_COW | PAGE_SEEN)) | cold | PAGE_RSRV));
   s->memstat.committed -= 1;
   s->memstat.reserved += 1;
+  if (pt & PAGE_MUG) s->rss -= 1;
 #ifdef BLINK_A64
   if (cold && !(pt & PAGE_COLD)) --s->resident[ResidentKind(pt)];
 #endif
@@ -1258,6 +1263,83 @@ static void UnloadChangedFile(struct System *s, struct MappedFile *f, i64 from,
     }
   }
   UNLOCK(&s->filemaps_lock);
+}
+
+// firebox#BES: whether the page of a shared mapping at `virt` lies before the end
+// of its file; past it an access is SIGBUS. The host says so too, but in its own
+// pages, which can hold four of ours. The caller hands the page out before it
+// gives back filemaps_lock, which this takes in either case.
+//
+// The file is asked only for a page past the end as it was last known. So when
+// another process cuts it, the host's answer is all there is for the pages
+// before that.
+bool LockSharedPage(struct System *s, i64 virt) {
+  i64 off;
+  struct stat st;
+  struct FileMap *fm;
+  LOCK(&s->filemaps_lock);
+  if (!(fm = GetFileMap(s, virt)) || !fm->shown) return true;
+  off = fm->offset + (virt - fm->virt);
+  if (off < fm->end) return true;
+  if (VfsFstat(fm->shown->fd, &st) == -1) return true;
+  // never lower: a cut must find every page that was handed out
+  fm->end = MAX(fm->end, ROUNDUP((i64)st.st_size, 4096));
+  return off < fm->end;
+}
+
+// The program set the size of the file behind this descriptor. Pages of its
+// shared mappings past the new end are SIGBUS from now on, until the file grows
+// again. They are taken back as if they had never been touched, so the threads
+// and the arm64 core have to look them up again. Private mappings are left to
+// FileWritten.
+void FileMayHaveShrunk(struct System *s, int fildes) {
+  u8 *slot;
+  struct Dll *e;
+  struct stat st;
+  struct FileMap *fm;
+  i64 v, end, last, next, low = INT64_MAX, high = 0;
+  bool shared = false, code = false;
+  LOCK(&s->filemaps_lock);
+  for (e = dll_first(s->filemaps); e && !shared;
+       e = dll_next(s->filemaps, e)) {
+    fm = FILEMAP_CONTAINER(e);
+    shared = !fm->file && fm->inode;
+  }
+  UNLOCK(&s->filemaps_lock);
+  if (!shared) return;
+  if (VfsFstat(fildes, &st) == -1) {
+    InvalidateSystem(s, true, true);
+    return;
+  }
+  LOCK(&s->filemaps_lock);
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    fm = FILEMAP_CONTAINER(e);
+    if (fm->file || fm->inode != st.st_ino || fm->device != st.st_dev) continue;
+    v = fm->virt;
+    last = fm->virt + fm->size;
+    if (fm->shown) {
+      struct stat now;  // with the lock held, so two cuts leave the last size
+      if (VfsFstat(fm->shown->fd, &now) == -1) continue;
+      end = ROUNDUP((i64)now.st_size, 4096);
+      if (end >= fm->end) continue;
+      last = MIN(last, fm->virt + MAX(fm->end - fm->offset, 0));
+      v += MAX(end - fm->offset, 0);
+      fm->end = end;
+      if (v >= last) continue;
+      low = MIN(low, v);
+      high = MAX(high, last);
+      for (; v < last; v += 4096) {
+        if (HasFilePage(fm, v) && (slot = FindLeafPte(s, v, &next))) {
+          UnloadPage(s, v, slot, true, &code);
+        }
+      }
+    } else {
+      low = MIN(low, v);
+      high = MAX(high, last);
+    }
+  }
+  UNLOCK(&s->filemaps_lock);
+  if (high) InvalidateRange(s, low, high - low, true, true);
 }
 
 // Looks whether a mapped file changed, with its lock held, and finds the end
@@ -1579,7 +1661,8 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   bool readonly = false;
   u8 *whole = 0;
   struct FileMap *fm = 0;
-  struct MappedFile *file = 0;
+  struct stat st;
+  struct MappedFile *file = 0, *shown = 0;
   struct ContiguousMemoryRanges ranges;
 
   // we determine these
@@ -1628,18 +1711,27 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   if (shared && fd != -1) {
     readonly = (VfsFcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY;
   }
+  // a device has no end
+  if (shared && fd != -1 && !HasLinearMapping() && !VfsFstat(fd, &st) &&
+      S_ISREG(st.st_mode) && !(shown = HoldFile(s, fd, true)) &&
+      errno != EOPNOTSUPP) {
+    return -1;
+  }
   if (shared && !HasLinearMapping() && pagesize == 4096) {
     if (!(whole = (u8 *)AllocateBig(
               ROUNDUP(size, 4096), sysprot,
               MAP_SHARED | (fd == -1 ? MAP_ANONYMOUS_ : 0), fd,
               fd == -1 ? 0 : offset))) {
+      int e = errno;
       LOGF("host refused shared mapping of %#" PRIx64 " bytes: %s", size,
-           DescribeHostErrno(errno));
+           DescribeHostErrno(e));
+      DropFile(shown);
+      errno = e;
       return -1;
     }
   }
   if (fd != -1 && !shared && !HasLinearMapping() &&
-      !(file = HoldFile(s, fd))) {
+      !(file = HoldFile(s, fd, false))) {
     return enomem();
   }
 
@@ -1788,6 +1880,13 @@ i64 ReserveVirtual(struct System *s, i64 virt, i64 size, u64 flags, int fd,
   if (file) {
     unassert(fm && !fm->file && fm->offset == offset);
     fm->file = file;
+  }
+  if (fm && shown) {
+    fm->shown = shown;
+    fm->device = shown->device;
+    fm->inode = shown->inode;
+  } else {
+    DropFile(shown);
   }
 
 #ifdef BLINK_A64
@@ -2388,10 +2487,10 @@ static u8 *MakeLeafPte(struct System *s, i64 virt) {
 }
 
 struct FileRun {
-  struct MappedFile *file;
+  struct MappedFile *file, *shown;
   u64 device, inode;
   char *path;
-  i64 virt, size, offset;
+  i64 virt, size, offset, end;
   bool readonly;
 };
 
@@ -2404,11 +2503,14 @@ static void FlushFileRun(struct System *s, struct FileRun *fr) {
     fm->inode = fr->inode;
     fm->readonly = fr->readonly;
     fm->file = fr->file;
-    fr->file = 0;
+    fm->shown = fr->shown;
+    fm->end = fr->end;
+    fr->file = fr->shown = 0;
     if (s->dis && s->onfilemap) s->onfilemap(s, fm);
   }
   DropFile(fr->file);
-  fr->file = 0;
+  DropFile(fr->shown);
+  fr->file = fr->shown = 0;
   free(fr->path);
   fr->path = 0;
 }
@@ -2448,7 +2550,8 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
         if (fr.path && fr.virt + fr.size == d && fr.offset + fr.size == off &&
             fr.device == fm->device && fr.inode == fm->inode &&
             fr.readonly == fm->readonly &&
-            fr.file == fm->file &&
+            fr.file == fm->file && fr.shown == fm->shown &&
+            fr.end == fm->end &&
             !strcmp(fr.path, fm->path)) {
           fr.size += 4096;
         } else {
@@ -2458,6 +2561,8 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
           fr.readonly = fm->readonly;
           fr.path = strdup(fm->path);
           if ((fr.file = fm->file)) atomic_fetch_add(&fr.file->refs, 1);
+          if ((fr.shown = fm->shown)) atomic_fetch_add(&fr.shown->refs, 1);
+          fr.end = fm->end;
           fr.virt = d;
           fr.size = 4096;
           fr.offset = off;

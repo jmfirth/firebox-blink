@@ -200,6 +200,8 @@ struct MappedFile;
 struct FileMap {
   u64 id;           // no two maps of a process ever share one
   struct MappedFile *file;  // what a private map loads its pages from
+  struct MappedFile *shown; // a shared map's file, asked for its size only
+  i64 end;          // shared: no page from here on was ever handed out
   u64 device, inode;
   i64 virt;         // start address of map
   i64 size;         // bytes originally mapped
@@ -635,6 +637,8 @@ i64 FileBeforeWrite(struct System *, int);
 void FileWritten(struct System *, int, i64, i64, i64);
 void LockMappedFiles(struct System *);
 void UnlockMappedFiles(struct System *);
+bool LockSharedPage(struct System *, i64);
+void FileMayHaveShrunk(struct System *, int);
 u64 AllocateAnonymousPage(struct System *);
 void FreeAnonymousPage(struct System *, u8 *);
 u64 FindPageTableEntry(struct Machine *, u64);
