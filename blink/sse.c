@@ -1500,7 +1500,12 @@ void OpSse(P, void MmxKernel(u8[8], const u8[8]),
     SseKernel(XmmRexrReg(m, rde), GetXmmAddress(A));
   } else {
 #ifndef DISABLE_MMX
-    MmxKernel(XmmRexrReg(m, rde), GetMmxAddress(A));
+    // MMX operands may be misaligned; the low unpacks read half a register
+    MmxKernel(XmmRexrReg(m, rde),
+              MmxKernel == MmxPunpcklbw || MmxKernel == MmxPunpcklwd ||
+                      MmxKernel == MmxPunpckldq
+                  ? GetModrmRegisterXmmPointerRead4(A)
+                  : GetModrmRegisterXmmPointerRead8(A));
 #else
     OpUdImpl(m);
 #endif

@@ -293,24 +293,22 @@ u8 *GetModrmRegisterXmmPointerWrite16(P) {
   return GetModrmRegisterXmmPointerWrite(A, 16);
 }
 
-static u8 *GetVectorAddress(P, size_t n) {
+u8 *GetXmmAddress(P) {
   u8 *p;
   i64 v;
   if (IsModrmRegister(rde)) {
     p = XmmRexbRm(m, rde);
   } else {
     v = ComputeAddress(A);
-    SetReadAddr(m, v, n);
-    if (n == 16 && (v & 15)) HaltMachine(m, kMachineAlignmentFault);
-    if ((v & (n - 1)) || !(p = LookupAddress(m, v))) {
-      ThrowSegmentationFault(m, v);
-    }
+    SetReadAddr(m, v, 16);
+    if (v & 15) HaltMachine(m, kMachineAlignmentFault);
+    if (!(p = LookupAddress(m, v))) ThrowSegmentationFault(m, v);
   }
   return p;
 }
 
 /* firebox#KPA (review): the aligned 16-byte STORE destination (MOVAPS,
- * MOVDQA [m], xmm; MOVNTDQ/MOVNTPS/MOVNTPD).  GetVectorAddress asks the page
+ * MOVDQA [m], xmm; MOVNTDQ/MOVNTPS/MOVNTPD).  GetXmmAddress asks the page
  * for PAGE_U only, so these wrote a PROT_READ page (glibc's aligned and
  * non-temporal memset/memcpy paths use them).  ResolveAddressWrite asks for
  * PAGE_RW at CPL 3 and raises SEGV_ACCERR.  An aligned 16-byte access never
@@ -322,14 +320,6 @@ u8 *GetXmmAddressWrite(P) {
   SetWriteAddr(m, v, 16);
   if (v & 15) HaltMachine(m, kMachineAlignmentFault);  // #GP, not a page fault
   return ResolveAddressWrite(m, v);
-}
-
-u8 *GetMmxAddress(P) {
-  return GetVectorAddress(A, 8);
-}
-
-u8 *GetXmmAddress(P) {
-  return GetVectorAddress(A, 16);
 }
 
 u8 *GetModrmReadBW(P) {
