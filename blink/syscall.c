@@ -208,9 +208,13 @@ const struct FdCb kFdCbHost = {
 
 struct Fd *GetAndLockFd(struct Machine *m, int fildes) {
   struct Fd *fd;
-  LOCK(&m->system->fds.lock);
-  if ((fd = GetFd(&m->system->fds, fildes))) LockFd(fd);
-  UNLOCK(&m->system->fds.lock);
+  do {
+    LOCK(&m->system->fds.lock);
+    if ((fd = GetFd(&m->system->fds, fildes))) atomic_fetch_add(&fd->refs, 1);
+    UNLOCK(&m->system->fds.lock);
+    // Not under fds.lock, since who has it may be waiting for the host. If the
+    // record was closed meanwhile, dup2 may have put another in its place.
+  } while (fd && !LockFd(fd));
   return fd;
 }
 
@@ -2113,6 +2117,7 @@ static void AddDup(struct Machine *m, int fildes, int newfildes, bool cloexec) {
   LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, newfildes))) {
     dll_remove(&m->system->fds.list, &fd->elem);
+    RetireFd(fd);
     FreeFd(fd);
   }
   // Another thread may have closed the original since. The duplicate stays.

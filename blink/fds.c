@@ -54,6 +54,7 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
       fd->cb = &kFdCbHost;
       fd->fildes = fildes;
       fd->oflags = oflags;
+      fd->refs = 1;
       unassert(!pthread_mutex_init(&fd->lock, 0));
       dll_make_first(&fds->list, &fd->elem);
     }
@@ -103,12 +104,18 @@ struct Fd *GetFd(struct Fds *fds, int fildes) {
   return 0;
 }
 
-void LockFd(struct Fd *fd) {
+// Locks a descriptor whose refs the caller has raised. False if it was closed
+// meanwhile, and then the caller has let go of it.
+bool LockFd(struct Fd *fd) {
   LOCK(&fd->lock);
+  if (!atomic_load(&fd->closed)) return true;
+  UnlockFd(fd);
+  return false;
 }
 
 void UnlockFd(struct Fd *fd) {
   UNLOCK(&fd->lock);
+  FreeFd(fd);
 }
 
 // In a fork child: frees the descriptors that other threads of the parent had
@@ -129,8 +136,17 @@ void ResetFds(struct Fds *fds) {
       unassert(!pthread_mutex_init(&fd->lock, 0));
       fd->dirstream = 0;
     }
+    atomic_store(&fd->refs, 1);
   }
 #endif
+}
+
+// Marks a descriptor that was just taken off the list. Returns whether nobody
+// else has it: threads find it under fds.lock, so none can come after that.
+// Closing never waits for one that does. The last of them frees the record.
+bool RetireFd(struct Fd *fd) {
+  atomic_store(&fd->closed, true);
+  return atomic_load(&fd->refs) == 1;
 }
 
 int CountFds(struct Fds *fds) {
@@ -152,8 +168,9 @@ void DropGuestProc(struct GuestProc *proc) {
 }
 #endif
 
+// Lets go of a descriptor. The last one to do so frees it.
 void FreeFd(struct Fd *fd) {
-  if (fd) {
+  if (fd && atomic_fetch_sub(&fd->refs, 1) == 1) {
     unassert(!pthread_mutex_destroy(&fd->lock));
 #ifdef BLINK_A64
     DropGuestProc(fd->proc);

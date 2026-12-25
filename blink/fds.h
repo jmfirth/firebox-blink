@@ -67,6 +67,8 @@ struct Fd {
   DIR *dirstream;  // for getdents() lazilly
   _Atomic(i64) dirpos;  // where dirstream is, or is to be once it is opened
   struct Dll elem;
+  _Atomic(int) refs;     // the list, and each thread that has it or wants its lock
+  _Atomic(bool) closed;  // off the list: fildes may be another file by now
   pthread_mutex_t_ lock;
   const struct FdCb *cb;
   char *path;
@@ -90,9 +92,10 @@ void InitFds(struct Fds *);
 struct Fd *AddFd(struct Fds *, int, int);
 struct Fd *ForkFd(struct Fds *, struct Fd *, int, int);
 struct Fd *GetFd(struct Fds *, int);
-void LockFd(struct Fd *);
+bool LockFd(struct Fd *);
 void UnlockFd(struct Fd *);
 int CountFds(struct Fds *);
+bool RetireFd(struct Fd *);
 void ResetFds(struct Fds *);
 void FreeFd(struct Fd *);
 void DestroyFds(struct Fds *);

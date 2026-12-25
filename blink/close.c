@@ -37,7 +37,9 @@
 static int CloseFd(struct Fd *fd) {
   int rc;
   unassert(fd->cb);
-  if (fd->dirstream) {
+  // If another thread is reading the directory, its stream has to stay. Only
+  // the descriptor is closed then, and the stream's memory isn't freed.
+  if (RetireFd(fd) && fd->dirstream) {
     rc = VfsClosedir(fd->dirstream);
   } else {
     rc = fd->cb->close(fd->fildes);
