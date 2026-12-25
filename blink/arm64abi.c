@@ -673,6 +673,18 @@ static void Step(struct Machine *m) {
       ReadCounter(m, &stop)) stop.reason = A64_BUDGET;
   m->ip = m->arm.pc;
   if (stop.reason == A64_SVC) {
+    // The core runs up to 16,384 steps between two looks for signals. One that
+    // came meanwhile is taken before the call, or the call could wait for what
+    // the handler was to bring (firebox#28J). The frame resumes at the SVC. A
+    // look takes one signal, and one that is ignored must not hide the next. The
+    // flag may stay up, so only signals that are due make it look again.
+    if (atomic_load_explicit(&m->attention, memory_order_acquire)) {
+      m->ip = m->arm.pc = stop.pc;
+      do CheckForSignals(m);
+      while (m->arm.pc == stop.pc && DueSignals(m));
+      if (m->arm.pc != stop.pc) return;
+      m->ip = m->arm.pc = stop.pc + 4;
+    }
     Service(m);
   } else if (stop.reason == A64_FAULT) {
     m->faultaddr = stop.address;
