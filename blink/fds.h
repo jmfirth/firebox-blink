@@ -83,9 +83,12 @@ enum { kFdUnknown, kFdRegular, kFdOther };
 
 struct Fds {
   struct Dll *list;
+  int top;                 // the highest number there ever was, for a fork child
+  _Atomic(int) receiving;  // recvmsg calls under way that can bring descriptors
   pthread_mutex_t_ lock;
 };
 
+struct System;
 extern const struct FdCb kFdCbHost;
 
 void InitFds(struct Fds *);
@@ -97,6 +100,7 @@ void UnlockFd(struct Fd *);
 int CountFds(struct Fds *);
 bool RetireFd(struct Fd *);
 void ResetFds(struct Fds *);
+void CloseUnlistedFds(struct System *, int);
 void FreeFd(struct Fd *);
 void DestroyFds(struct Fds *);
 void InheritFd(struct Fd *);

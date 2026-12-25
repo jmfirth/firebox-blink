@@ -275,6 +275,7 @@ static int Exec(char *execfn, char *prog, char **argv, char **envp) {
     LoadProgram(m, execfn, prog, argv, envp, NULL);
     m->system->fds.list = old->system->fds.list;
     old->system->fds.list = 0;
+    m->system->fds.top = old->system->fds.top;
     // releasing the execve() lock must come after unlocking fds
     memcpy(&oldmask, &old->system->exec_sigmask, sizeof(oldmask));
     UNLOCK(&old->system->exec_lock);

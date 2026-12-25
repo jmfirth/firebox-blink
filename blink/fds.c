@@ -55,6 +55,7 @@ struct Fd *AddFd(struct Fds *fds, int fildes, int oflags) {
       fd->fildes = fildes;
       fd->oflags = oflags;
       fd->refs = 1;
+      if (fildes > fds->top) fds->top = fildes;
       unassert(!pthread_mutex_init(&fd->lock, 0));
       dll_make_first(&fds->list, &fd->elem);
     }

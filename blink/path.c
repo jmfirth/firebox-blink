@@ -46,6 +46,10 @@ void (*AddPath_StartOp_Hook)(P);
 #if LOG_COD
 static int g_cod;
 static struct Dis g_dis;
+
+bool IsCodFd(int fd) {
+  return fd > 2 && fd == g_cod;
+}
 #endif
 
 static void StartPath(struct Machine *m, i64 pc) {

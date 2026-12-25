@@ -93,6 +93,10 @@ static void CxxFiltAfterForkParent(void) {
   UNLOCK(&g_cxxfilt.lock);
 }
 
+bool IsCxxFiltFd(int fd) {
+  return fd > 2 && (fd == g_cxxfilt.reader || fd == g_cxxfilt.writer);
+}
+
 static void SpawnCxxFilt(void) {
   sigset_t ss;
   const char *cxxfilt;

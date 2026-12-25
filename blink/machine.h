@@ -605,6 +605,8 @@ void SetMachineMode(struct Machine *, struct XedMachineMode);
 struct Machine *NewMachine(struct System *, struct Machine *);
 i64 AreAllPagesUnlocked(struct System *) nosideeffect;
 bool IsOrphan(struct Machine *) nosideeffect;
+int CountOtherMachines(struct System *);
+bool IsMappedFileFd(struct System *, int, int *);
 _Noreturn void Blink(struct Machine *);
 _Noreturn void Actor(struct Machine *);
 void Jitter(P, const char *, ...);
@@ -1009,10 +1011,12 @@ struct FileMap *AddFileMap(struct System *, i64, i64, const char *, u64);
 void FlushCod(struct JitBlock *);
 #if LOG_COD
 void SetupCod(struct Machine *);
+bool IsCodFd(int);
 void WriteCod(const char *, ...) printf_attr(1);
 void LogCodOp(struct Machine *, const char *);
 #else
 #define SetupCod(m)    (void)0
+#define IsCodFd(fd)    false
 #define LogCodOp(m, s) (void)0
 #define WriteCod(...)  (void)0
 #endif

@@ -3615,6 +3615,7 @@ int VirtualMachine(int argc, char *argv[]) {
       }
       ttyin = tty;
       ttyout = tty;
+      g_ttyfd = tty;
     } else {
       ttyin = -1;
       ttyout = -1;

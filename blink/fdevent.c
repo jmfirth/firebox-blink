@@ -30,6 +30,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -84,6 +85,7 @@ static int InstallEventFd(struct Machine *m, int fildes, int lflags,
   struct Fd *fd;
   if (fildes == -1) return -1;
   if (!(lim = GetFileDescriptorLimit(m->system)) || fildes >= lim) {
+    ForgetEventFd(fildes);
     VfsClose(fildes);
     return emfile();
   }
@@ -102,6 +104,7 @@ static int InstallEventFd(struct Machine *m, int fildes, int lflags,
   return fildes;
 Fail : {
   int e = errno;
+  ForgetEventFd(fildes);
   VfsClose(fildes);
   errno = e;
   return -1;
@@ -278,6 +281,13 @@ static struct Signalfd {
 
 static _Atomic(u64) g_watched;  // union of every live signalfd's mask
 
+// How many are about to use a `wake` they have read. Whoever takes a number out
+// of the table waits for them before the number is closed or replaced, so none
+// of them reaches the file that has it next. Both sides are sequentially
+// consistent: either the user sees the change, or the closer sees the user.
+// The closer may hold fds.lock, so nobody takes a lock while counted.
+static _Atomic(int) g_waking;
+
 static void RecomputeWatched(void) {
   int i;
   u64 w = 0;
@@ -317,12 +327,14 @@ void SignalfdNotify(int sig) {
   int i, wake;
   u64 bit = (u64)1 << (sig - 1);
   if (!(atomic_load(&g_watched) & bit)) return;
+  atomic_fetch_add(&g_waking, 1);
   for (i = 0; i < kMaxSignalfds; ++i) {
     if ((wake = atomic_load(&g_sfd[i].wake)) != -1 &&
         (atomic_load(&g_sfd[i].mask) & bit)) {
       Poke(wake);
     }
   }
+  atomic_fetch_sub(&g_waking, 1);
 }
 
 static int FindSignalfdLocked(int fildes) {
@@ -336,6 +348,20 @@ static int FindSignalfdLocked(int fildes) {
   return -1;
 }
 
+// Returns what to wake the readers of a signalfd with, counted in g_waking, or
+// -1, not counted, if the descriptor isn't one any more.
+static int HoldWake(int fildes, u64 *mask) {
+  int slot, wake = -1;
+  LOCK(&g_fdevent_lock);
+  if ((slot = FindSignalfdLocked(fildes)) != -1) {
+    atomic_fetch_add(&g_waking, 1);
+    wake = atomic_load(&g_sfd[slot].wake);
+    *mask = atomic_load(&g_sfd[slot].mask);
+  }
+  UNLOCK(&g_fdevent_lock);
+  return wake;
+}
+
 // The pending signals of every thread of this process, under sig_lock.
 static u64 PendingSignalsLocked(struct System *s) {
   u64 p = 0;
@@ -346,6 +372,16 @@ static u64 PendingSignalsLocked(struct System *s) {
   }
   UNLOCK(&s->machines_lock);
   return p | SharedPendingSignals();  // firebox#MQ8
+}
+
+// Wakes the readers of a signalfd if a signal it watches is pending already.
+static void PokeIfPendingLocked(struct System *s, int fildes) {
+  int wake;
+  u64 mask, pending = PendingSignalsLocked(s);
+  if ((wake = HoldWake(fildes, &mask)) != -1) {
+    if (pending & mask) Poke(wake);
+    atomic_fetch_sub(&g_waking, 1);
+  }
 }
 
 // Takes the lowest watched pending signal out of the pending set, preferring
@@ -412,7 +448,6 @@ static ssize_t SignalfdReadv(int fildes, const struct iovec *iov, int iovlen) {
     LOCK(&g_fdevent_lock);
     slot = FindSignalfdLocked(fildes);
     mask = slot != -1 ? atomic_load(&g_sfd[slot].mask) : 0;
-    wake = slot != -1 ? atomic_load(&g_sfd[slot].wake) : -1;
     UNLOCK(&g_fdevent_lock);
     if (slot == -1) {
       free(buf);
@@ -426,10 +461,17 @@ static ssize_t SignalfdReadv(int fildes, const struct iovec *iov, int iovlen) {
     }
     // readiness follows the pending set: clear it when nothing watched is
     // left, and re-arm it if a signal raced in after the drain
-    Drain(wake);
-    if (PendingSignalsLocked(m->system) & mask) Poke(wake);
+    if ((wake = HoldWake(fildes, &mask)) != -1) {
+      Drain(wake);
+      atomic_fetch_sub(&g_waking, 1);
+      PokeIfPendingLocked(m->system, fildes);
+    }
     UNLOCK(&m->system->sig_lock);
     if (got) break;
+    if (wake == -1) {
+      free(buf);
+      return ebadf();
+    }
     if ((fl = VfsFcntl(fildes, F_GETFL)) != -1 && (fl & O_NDELAY)) {
       free(buf);
       return eagain();
@@ -492,7 +534,7 @@ static int SignalfdPoll(struct pollfd *fds, nfds_t nfds, int timeout) {
   return rc;
 }
 
-static void SyncWatched(struct System *s, u64 changed) {
+void SyncWatched(struct System *s, u64 changed) {
   int sig;
   RecomputeWatched();
   if (!s) return;
@@ -503,7 +545,10 @@ static void SyncWatched(struct System *s, u64 changed) {
   UNLOCK(&s->sig_lock);
 }
 
-static int SignalfdClose(int fildes) {
+// Takes a descriptor out of the table, and returns when nobody will report a
+// signal to its number any more. The result is the signals its object watched,
+// if it was the last.
+static u64 ForgetSignalfd(int fildes) {
   int i, slot;
   u64 changed = 0;
   bool last = true;
@@ -524,6 +569,15 @@ static int SignalfdClose(int fildes) {
     }
   }
   UNLOCK(&g_fdevent_lock);
+  if (slot != -1) {
+    while (atomic_load(&g_waking)) sched_yield();
+  }
+  if (changed) RecomputeWatched();
+  return changed;
+}
+
+static int SignalfdClose(int fildes) {
+  u64 changed = ForgetSignalfd(fildes);
   if (changed) SyncWatched(g_machine ? g_machine->system : 0, changed);
   return VfsClose(fildes);
 }
@@ -557,6 +611,12 @@ static const struct FdCb *GetSignalfdFdCb(void) {
   }
   UNLOCK(&g_fdevent_lock);
   return &cb;
+}
+
+static void PokeIfPending(struct System *s, int fildes) {
+  LOCK(&s->sig_lock);
+  PokeIfPendingLocked(s, fildes);
+  UNLOCK(&s->sig_lock);
 }
 
 static u64 LoadSigmask(struct Machine *m, i64 maskaddr, u64 masksize,
@@ -597,39 +657,29 @@ i32 SysSignalfd4(struct Machine *m, i32 fildes, i64 maskaddr, u64 masksize,
     old = atomic_exchange(&g_sfd[slot].mask, mask);
     UNLOCK(&g_fdevent_lock);
     SyncWatched(m->system, old ^ mask);
-    LOCK(&m->system->sig_lock);
-    if (PendingSignalsLocked(m->system) & mask) {
-      Poke(atomic_load(&g_sfd[slot].wake));
-    }
-    UNLOCK(&m->system->sig_lock);
+    PokeIfPending(m->system, fildes);
     return fildes;
   }
+  // It goes into the table before the list: whoever closes it finds it in both,
+  // and so does a fork child, which closes it if it isn't listed yet.
+  if ((rc = eventfd(0, 0)) == -1) return -1;
   LOCK(&g_fdevent_lock);
   for (slot = 0; slot < kMaxSignalfds; ++slot) {
     if (atomic_load(&g_sfd[slot].wake) == -1 && !g_sfd[slot].fds[0]) break;
   }
   if (slot == kMaxSignalfds) {
     UNLOCK(&g_fdevent_lock);
+    VfsClose(rc);
     return emfile();
-  }
-  g_sfd[slot].fds[0] = -1;  // reserved until the descriptor exists
-  UNLOCK(&g_fdevent_lock);
-  rc = InstallEventFd(m, eventfd(0, 0), flags, GetSignalfdFdCb());
-  LOCK(&g_fdevent_lock);
-  if (rc == -1) {
-    g_sfd[slot].fds[0] = 0;
-    UNLOCK(&g_fdevent_lock);
-    return -1;
   }
   for (i = 0; i < kMaxSfdAliases; ++i) g_sfd[slot].fds[i] = 0;
   g_sfd[slot].fds[0] = rc + 1;
   atomic_store(&g_sfd[slot].mask, mask);
   atomic_store(&g_sfd[slot].wake, rc);
   UNLOCK(&g_fdevent_lock);
+  if (InstallEventFd(m, rc, flags, GetSignalfdFdCb()) == -1) return -1;
   SyncWatched(m->system, mask);
-  LOCK(&m->system->sig_lock);
-  if (PendingSignalsLocked(m->system) & mask) Poke(rc);
-  UNLOCK(&m->system->sig_lock);
+  PokeIfPending(m->system, rc);
   return rc;
 }
 
@@ -641,6 +691,8 @@ i32 SysSignalfd(struct Machine *m, i32 fildes, i64 maskaddr, u64 masksize) {
 
 bool IsSignalWatchedBySignalfd(int sig) {
   return false;
+}
+void SyncWatched(struct System *s, u64 changed) {
 }
 void SignalfdNotify(int sig) {
 }
@@ -809,7 +861,7 @@ u64 EpollRecall(int epfd, int fd) {
   return data;
 }
 
-static int EpollClose(int fildes) {
+static void ForgetEpoll(int fildes) {
   size_t i;
   int inst;
   bool last = true;
@@ -826,6 +878,10 @@ static int EpollClose(int fildes) {
     }
   }
   UNLOCK(&g_fdevent_lock);
+}
+
+static int EpollClose(int fildes) {
+  ForgetEpoll(fildes);
   return VfsClose(fildes);
 }
 
@@ -849,3 +905,25 @@ const struct FdCb *GetEpollFdCb(void) {
 }
 
 #endif /* HAVE_EPOLL_PWAIT1 */
+
+// To be called before the host closes a number, or puts another file there,
+// if the descriptor's own close isn't. The next signal would otherwise be
+// written to that file. Takes no lock but g_fdevent_lock. What it returns is
+// for SyncWatched, which takes sig_lock.
+u64 ForgetEventFd(int fildes) {
+  u64 changed = 0;
+#ifdef HAVE_EPOLL_PWAIT1
+  ForgetEpoll(fildes);
+#endif
+#ifdef HAVE_EVENTFD
+  changed = ForgetSignalfd(fildes);
+#endif
+  return changed;
+}
+
+// In a fork child: the other threads of the parent don't use any number here.
+void ResetEventFds(void) {
+#ifdef HAVE_EVENTFD
+  atomic_store(&g_waking, 0);
+#endif
+}

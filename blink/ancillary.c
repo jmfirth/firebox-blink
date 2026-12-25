@@ -34,6 +34,7 @@
 #include "blink/linux.h"
 #include "blink/machine.h"
 #include "blink/macros.h"
+#include "blink/thread.h"
 #include "blink/util.h"
 #include "blink/vfs.h"
 
@@ -244,9 +245,11 @@ static void TrackScmRightsFd(struct Machine *m, int fildes, int flags) {
   int oflags;
   SYS_LOGF("ReceiveScmRights(fd=%d)", fildes);
   unassert((oflags = VfsFcntl(fildes, F_GETFL, 0)) != -1);
+  LOCK(&m->system->fds.lock);
   InheritFd(AddFd(
       &m->system->fds, fildes,
       oflags | O_RDWR | (flags & MSG_CMSG_CLOEXEC_LINUX ? O_CLOEXEC : 0)));
+  UNLOCK(&m->system->fds.lock);
 #ifndef MSG_CMSG_CLOEXEC
   if (flags & MSG_CMSG_CLOEXEC_LINUX) {
     unassert(!VfsFcntl(fildes, F_SETFD, FD_CLOEXEC));

@@ -19,6 +19,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #include "blink/assert.h"
@@ -26,12 +27,14 @@
 #include "blink/debug.h"
 #include "blink/dll.h"
 #include "blink/errno.h"
+#include "blink/fdevent.h"
 #include "blink/fds.h"
 #include "blink/log.h"
 #include "blink/machine.h"
 #include "blink/osabi.h"
 #include "blink/syscall.h"
 #include "blink/thread.h"
+#include "blink/util.h"
 #include "blink/vfs.h"
 
 static int CloseFd(struct Fd *fd) {
@@ -46,6 +49,45 @@ static int CloseFd(struct Fd *fd) {
   }
   FreeFd(fd);
   return rc;
+}
+
+// Whether Blink has this descriptor open for itself.
+static bool IsOwnFd(struct System *s, int fd) {
+  return IsErrorFd(fd) || IsLogFd(fd) || IsCxxFiltFd(fd) || IsCodFd(fd) ||
+         fd == g_ttyfd || IsMappedFileFd(s, fd, 0);
+}
+
+// In a fork child: closes the descriptors that other threads of the parent
+// were opening or closing at the fork. Whatever opens one has the host do it
+// first and lists it afterwards, and whatever closes one takes it off the list
+// first. So an unlisted one isn't open yet, or not any more, as far as the
+// child can tell, and it couldn't close it: its execve goes by the list.
+//
+// A new number is the lowest free one. Those below it were on the list, or
+// Blink's own, or some other thread's that was at the same point: a few per
+// thread, and 253 for a recvmsg that receives descriptors.
+void CloseUnlistedFds(struct System *s, int threads) {
+#ifdef DISABLE_VFS
+  u8 *listed;
+  u64 changed = 0;
+  struct Dll *e;
+  int i, n = s->fds.top;
+  IsMappedFileFd(s, -1, &n);
+  n += 256 + 4 * threads + 253 * atomic_load(&s->fds.receiving);
+  atomic_store(&s->fds.receiving, 0);
+  if (!(listed = (u8 *)calloc(1, n))) return;
+  for (e = dll_first(s->fds.list); e; e = dll_next(s->fds.list, e)) {
+    listed[FD_CONTAINER(e)->fildes] = 1;
+  }
+  for (i = 0; i < n; ++i) {
+    if (!listed[i] && fcntl(i, F_GETFD) != -1 && !IsOwnFd(s, i)) {
+      changed |= ForgetEventFd(i);
+      close(i);
+    }
+  }
+  free(listed);
+  if (changed) SyncWatched(s, changed);
+#endif
 }
 
 static int CloseFds(struct Dll *fds) {

@@ -23,6 +23,9 @@ i32 SysSignalfd(struct Machine *, i32, i64, u64);
 
 bool IsSignalWatchedBySignalfd(int);
 void SignalfdNotify(int);
+void SyncWatched(struct System *, u64);
+u64 ForgetEventFd(int);
+void ResetEventFds(void);
 
 bool EpollAdopt(int);
 bool EpollRemember(int, int, u64, bool *, u64 *);

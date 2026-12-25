@@ -476,7 +476,7 @@ _Noreturn void SysExit(struct Machine *m, int rc) {
 }
 
 static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
-  int pid, newpid = 0;
+  int pid, threads, newpid = 0;
   sigset_t oldmask;
   _Atomic(int) *ctid_ptr;
   unassert(!m->path.jb);
@@ -569,8 +569,11 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     m->tid = m->system->pid = newpid;
     m->system->isfork = true;
     ClearPendingSignals(m);  // a fork child starts with none pending
+    threads = CountOtherMachines(m->system);
     RemoveOtherThreads(m->system);
     ResetFds(&m->system->fds);
+    ResetEventFds();
+    if (m->threaded) CloseUnlistedFds(m->system, threads);
     // a vfork child shares its parent's memory on Linux, so the advice
     // about what a child inherits applies only to a real fork
     if (!(flags & CLONE_VM_LINUX)) ApplyForkAdvice(m);
@@ -2111,10 +2114,10 @@ static bool IsGuestFd(struct Machine *m, int fildes) {
 }
 
 // Enters a duplicate the host has made, in place of what had its number.
-static void AddDup(struct Machine *m, int fildes, int newfildes, bool cloexec) {
+static void AddDupLocked(struct Machine *m, int fildes, int newfildes,
+                         bool cloexec) {
   int oflags;
   struct Fd *fd;
-  LOCK(&m->system->fds.lock);
   if ((fd = GetFd(&m->system->fds, newfildes))) {
     dll_remove(&m->system->fds.list, &fd->elem);
     RetireFd(fd);
@@ -2125,6 +2128,11 @@ static void AddDup(struct Machine *m, int fildes, int newfildes, bool cloexec) {
   oflags = fd ? fd->oflags : VfsFcntl(newfildes, F_GETFL, 0);
   oflags = (oflags & ~O_CLOEXEC) | (cloexec ? O_CLOEXEC : 0);
   unassert(ForkFd(&m->system->fds, fd, newfildes, oflags));
+}
+
+static void AddDup(struct Machine *m, int fildes, int newfildes, bool cloexec) {
+  LOCK(&m->system->fds.lock);
+  AddDupLocked(m, fildes, newfildes, cloexec);
   UNLOCK(&m->system->fds.lock);
 }
 
@@ -2154,23 +2162,45 @@ static int SysDup1(struct Machine *m, i32 fildes) {
   return newfildes;
 }
 
-static int Dup2(struct Machine *m, int fildes, int newfildes) {
-  int rc;
-  // POSIX.1-2007 lists dup2() as raising EINTR which seems impossible
-  // so it'd be wonderful to learn what kernel(s) actually return this
-  // noting Linux reproduces that in both its dup(2) and dup(3) manual
-  RESTARTABLE(rc = VfsDup2(fildes, newfildes));
-  return rc;
-}
-
+// Has the host put a duplicate in place of what has its number, and enters it,
+// in one step for a fork beside it. The host closes the file that was there,
+// which can take its time for a socket (SO_LINGER). So that is left to a close
+// after the lock is released.
+static int ReplaceFd(struct Machine *m, int fildes, int newfildes,
+                     bool cloexec) {
+  struct Fd *fd;
+  u64 changed = 0;
+  int rc, err, old = -1;
+  LOCK(&m->system->fds.lock);
+  if (!GetFd(&m->system->fds, fildes)) {
+    UNLOCK(&m->system->fds.lock);
+    return ebadf();
+  }
+  if ((fd = GetFd(&m->system->fds, newfildes))) {
+    if (fd->socktype) old = VfsFcntl(newfildes, F_DUPFD_CLOEXEC, kMinBlinkFd);
+    changed = ForgetEventFd(newfildes);
+  }
+  // Linux and POSIX list EINTR for dup2 and dup3
+  do {
 #ifdef HAVE_DUP3
-static int Dup3(struct Machine *m, int fildes, int newfildes, int flags) {
-  int rc;
-  // The Linux Programmer's Manual also lists this as interruptible.
-  RESTARTABLE(rc = VfsDup3(fildes, newfildes, flags));
+    rc = VfsDup3(fildes, newfildes, cloexec ? O_CLOEXEC : 0);
+#else
+    rc = VfsDup2(fildes, newfildes);
+#endif
+  } while (rc == -1 && errno == EINTR);
+  if (rc != -1) {
+#ifndef HAVE_DUP3
+    if (cloexec) unassert(!VfsFcntl(newfildes, F_SETFD, FD_CLOEXEC));
+#endif
+    AddDupLocked(m, fildes, newfildes, cloexec);
+  }
+  UNLOCK(&m->system->fds.lock);
+  err = errno;
+  if (changed) SyncWatched(m->system, changed);
+  if (old != -1) VfsClose(old);
+  errno = err;
   return rc;
 }
-#endif
 
 static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
   int rc;
@@ -2185,36 +2215,29 @@ static int SysDup2(struct Machine *m, i32 fildes, i32 newfildes) {
     return ebadf();
   } else if (!ClaimFd(m, fildes, newfildes)) {
     return -1;
-  } else if ((rc = Dup2(m, fildes, newfildes)) != -1) {
-    AddDup(m, fildes, newfildes, false);
+  } else {
+    rc = ReplaceFd(m, fildes, newfildes, false);
   }
   return rc;
 }
 
 static int SysDup3(struct Machine *m, i32 fildes, i32 newfildes, i32 flags) {
-  int rc;
   if (newfildes < 0) return ebadf();
   if (fildes == newfildes) return einval();
   if (flags & ~O_CLOEXEC_LINUX) return einval();
   if (newfildes >= GetFileDescriptorLimit(m->system)) return ebadf();
   if (!ClaimFd(m, fildes, newfildes)) return -1;
-#ifdef HAVE_DUP3
-  if ((rc = Dup3(m, fildes, newfildes, XlatOpenFlags(flags))) != -1) {
-#else
-  if ((rc = Dup2(m, fildes, newfildes)) != -1) {
-    if (flags & O_CLOEXEC_LINUX) {
-      unassert(!VfsFcntl(newfildes, F_SETFD, FD_CLOEXEC));
-    }
-#endif
-    AddDup(m, fildes, newfildes, flags & O_CLOEXEC_LINUX);
-  }
-  return rc;
+  return ReplaceFd(m, fildes, newfildes, flags & O_CLOEXEC_LINUX);
 }
 
 static int SysDupf(struct Machine *m, i32 fildes, i32 minfildes, int cmd) {
   int lim, newfildes;
   if (!IsGuestFd(m, fildes)) return ebadf();
   if (minfildes >= (lim = GetFileDescriptorLimit(m->system))) return emfile();
+  // a fork child looks for what isn't listed yet up to a bit above this
+  LOCK(&m->system->fds.lock);
+  if (minfildes > m->system->fds.top) m->system->fds.top = minfildes;
+  UNLOCK(&m->system->fds.lock);
   if ((newfildes = VfsFcntl(fildes, cmd, minfildes)) != -1) {
     if (newfildes >= lim) {
       VfsClose(newfildes);
@@ -2847,6 +2870,7 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
 
 static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   ssize_t rc;
+  int ancillary = 0;
   u64 iovlen;
   i64 iovaddr;
   struct Iovs iv;
@@ -2881,15 +2905,18 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
       msg.msg_name = &addr;
       msg.msg_namelen = sizeof(addr);
     }
+    if (msg.msg_control) atomic_fetch_add(&m->system->fds.receiving, 1);
     SOCKETCALL(false, rc = VfsRecvmsg(fildes, &msg, flags));
     if (rc != -1) {
       Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags));
       unassert(OsCopyOut(m, msgaddr, &gm, sizeof(gm)) != -1);
+    }
 #ifndef DISABLE_ANCILLARY
-      if (ReceiveAncillary(m, &gm, &msg, flags) == -1) {
-        return -1;
-      }
+    ancillary = rc == -1 ? 0 : ReceiveAncillary(m, &gm, &msg, flags);
 #endif
+    if (msg.msg_control) atomic_fetch_sub(&m->system->fds.receiving, 1);
+    if (rc != -1) {
+      if (ancillary == -1) return -1;
       if (Read64(gm.name)) {
         StoreSockaddr(m, Read64(gm.name),
                       msgaddr + offsetof(struct msghdr_linux, namelen),

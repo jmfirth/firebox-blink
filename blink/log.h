@@ -127,6 +127,7 @@ void LogInfo(const char *, int, const char *, ...) printf_attr(3);
 int WriteError(int, const char *, int);
 void WriteErrorInit(void);
 bool IsErrorFd(int);
+extern int g_ttyfd;
 bool MoveErrorFd(int);
 int DupOwnFd(int);
 int WriteErrorString(const char *);

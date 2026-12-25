@@ -158,6 +158,24 @@ static int HoldOpenFile(int fd, bool nodup) {
   return VfsFcntl(fd, F_DUPFD_CLOEXEC, kMinBlinkFd);
 }
 
+// Whether a descriptor is one that a mapping holds, and the highest there is.
+// A reference of the host is none: those numbers start at 1 << 30.
+bool IsMappedFileFd(struct System *s, int fd, int *top) {
+  int i;
+  bool res = false;
+  struct Dll *e;
+  struct MappedFile *f;
+  for (e = dll_first(s->filemaps); e; e = dll_next(s->filemaps, e)) {
+    for (i = 0; i < 2; ++i) {
+      f = i ? FILEMAP_CONTAINER(e)->shown : FILEMAP_CONTAINER(e)->file;
+      if (!f || f->fd >= 1 << 30) continue;
+      if (f->fd == fd) res = true;
+      if (top && f->fd > *top) *top = f->fd;
+    }
+  }
+  return res;
+}
+
 static void DropFile(struct MappedFile *f) {
   if (f && atomic_fetch_sub(&f->refs, 1) == 1) {
     VfsClose(f->fd);
@@ -369,7 +387,7 @@ bool IsOrphan(struct Machine *m) {
   return res;
 }
 
-static int CountOtherMachines(struct System *s) {
+int CountOtherMachines(struct System *s) {
   int n = 0;
   struct Dll *e;
   for (e = dll_first(s->machines); e; e = dll_next(s->machines, e)) {

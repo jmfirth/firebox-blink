@@ -29,6 +29,7 @@
 #include "blink/tunables.h"
 
 static int g_errfd;
+int g_ttyfd = -1;  // what blinkenlights draws on
 
 int WriteErrorString(const char *buf) {
   return WriteError(0, buf, strlen(buf));
