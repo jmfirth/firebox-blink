@@ -1287,17 +1287,38 @@ bool LockSharedPage(struct System *s, i64 virt) {
   return off < fm->end;
 }
 
+// Takes back the pages of a shared mapping past the end of its file, with
+// filemaps_lock held: two cuts at once then leave the last size. Returns whether
+// any page may have been handed out there; they are [*v, *last).
+static bool CutSharedMap(struct System *s, struct FileMap *fm, i64 *v,
+                         i64 *last, bool *code) {
+  u8 *slot;
+  struct stat st;
+  i64 x, end, next;
+  if (VfsFstat(fm->shown->fd, &st) == -1) return false;
+  end = ROUNDUP((i64)st.st_size, 4096);
+  if (end >= fm->end) return false;
+  *v = fm->virt + MAX(end - fm->offset, 0);
+  *last = fm->virt + MIN(fm->size, MAX(fm->end - fm->offset, 0));
+  fm->end = end;
+  for (x = *v; x < *last; x += 4096) {
+    if (HasFilePage(fm, x) && (slot = FindLeafPte(s, x, &next))) {
+      UnloadPage(s, x, slot, true, code);
+    }
+  }
+  return *v < *last;
+}
+
 // The program set the size of the file behind this descriptor. Pages of its
 // shared mappings past the new end are SIGBUS from now on, until the file grows
 // again. They are taken back as if they had never been touched, so the threads
 // and the arm64 core have to look them up again. Private mappings are left to
 // FileWritten.
 void FileMayHaveShrunk(struct System *s, int fildes) {
-  u8 *slot;
   struct Dll *e;
   struct stat st;
   struct FileMap *fm;
-  i64 v, end, last, next, low = INT64_MAX, high = 0;
+  i64 v, last, low = INT64_MAX, high = 0;
   bool shared = false, code = false;
   LOCK(&s->filemaps_lock);
   for (e = dll_first(s->filemaps); e && !shared;
@@ -1317,23 +1338,7 @@ void FileMayHaveShrunk(struct System *s, int fildes) {
     if (fm->file || fm->inode != st.st_ino || fm->device != st.st_dev) continue;
     v = fm->virt;
     last = fm->virt + fm->size;
-    if (fm->shown) {
-      struct stat now;  // with the lock held, so two cuts leave the last size
-      if (VfsFstat(fm->shown->fd, &now) == -1) continue;
-      end = ROUNDUP((i64)now.st_size, 4096);
-      if (end >= fm->end) continue;
-      last = MIN(last, fm->virt + MAX(fm->end - fm->offset, 0));
-      v += MAX(end - fm->offset, 0);
-      fm->end = end;
-      if (v >= last) continue;
-      low = MIN(low, v);
-      high = MAX(high, last);
-      for (; v < last; v += 4096) {
-        if (HasFilePage(fm, v) && (slot = FindLeafPte(s, v, &next))) {
-          UnloadPage(s, v, slot, true, &code);
-        }
-      }
-    } else {
+    if (!fm->shown || CutSharedMap(s, fm, &v, &last, &code)) {
       low = MIN(low, v);
       high = MAX(high, last);
     }
@@ -2490,21 +2495,30 @@ struct FileRun {
   struct MappedFile *file, *shown;
   u64 device, inode;
   char *path;
-  i64 virt, size, offset, end;
+  i64 virt, size, offset;
   bool readonly;
 };
 
 static void FlushFileRun(struct System *s, struct FileRun *fr) {
+  i64 v, last;
   struct FileMap *fm;
+  bool cut = false, code = false;
   if (!fr->path) return;
   fm = AddFileMap(s, fr->virt, fr->size, fr->path, fr->offset);
   if (fm) {
+    LOCK(&s->filemaps_lock);
     fm->device = fr->device;
     fm->inode = fr->inode;
     fm->readonly = fr->readonly;
     fm->file = fr->file;
     fm->shown = fr->shown;
-    fm->end = fr->end;
+    if (fm->shown) {
+      // another thread may have cut the file while its pages were in no map
+      fm->end = fm->offset + fm->size;
+      cut = CutSharedMap(s, fm, &v, &last, &code);
+    }
+    UNLOCK(&s->filemaps_lock);
+    if (cut) InvalidateRange(s, v, last - v, true, true);
     fr->file = fr->shown = 0;
     if (s->dis && s->onfilemap) s->onfilemap(s, fm);
   }
@@ -2551,7 +2565,6 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
             fr.device == fm->device && fr.inode == fm->inode &&
             fr.readonly == fm->readonly &&
             fr.file == fm->file && fr.shown == fm->shown &&
-            fr.end == fm->end &&
             !strcmp(fr.path, fm->path)) {
           fr.size += 4096;
         } else {
@@ -2562,7 +2575,6 @@ static void MoveRun(struct System *s, i64 from, i64 to, i64 size, bool keep) {
           fr.path = strdup(fm->path);
           if ((fr.file = fm->file)) atomic_fetch_add(&fr.file->refs, 1);
           if ((fr.shown = fm->shown)) atomic_fetch_add(&fr.shown->refs, 1);
-          fr.end = fm->end;
           fr.virt = d;
           fr.size = 4096;
           fr.offset = off;
