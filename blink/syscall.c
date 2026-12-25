@@ -500,6 +500,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #endif
 #ifdef HAVE_JIT
     LOCK(&m->system->jit.lock);
+    LockJitPool();
 #endif
     // firebox#YZF: process-wide locks another thread may hold when we fork
     // (a page walk on a 32-bit host, a page fault); neither is held while
@@ -510,6 +511,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #if !CAN_64BIT
     LOCK(&g_ptelock);
 #endif
+    // Nobody takes another of our locks while holding one of these.
+    LockFdEvents();
+    LockRdrand();
   }
   // A signal may be sent to the child as soon as it exists. The host keeps it
   // until the child has cleared what it inherited from its parent.
@@ -521,12 +525,15 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
   if (!pid) g_machine = m;
 #endif
   if (m->threaded) {
+    UnlockRdrand();
+    UnlockFdEvents();
 #if !CAN_64BIT
     UNLOCK(&g_ptelock);
 #endif
     UnlockHostPages();
     UnlockMappedFiles(m->system);
 #ifdef HAVE_JIT
+    UnlockJitPool();
     UNLOCK(&m->system->jit.lock);
 #endif
 #ifndef HAVE_PTHREAD_PROCESS_SHARED
@@ -559,6 +566,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     m->system->isfork = true;
     ClearPendingSignals(m);  // a fork child starts with none pending
     RemoveOtherThreads(m->system);
+    ResetFds(&m->system->fds);
     // a vfork child shares its parent's memory on Linux, so the advice
     // about what a child inherits applies only to a real fork
     if (!(flags & CLONE_VM_LINUX)) ApplyForkAdvice(m);
@@ -3600,6 +3608,15 @@ static bool IsOwnFdEntry(const struct stat *dir, const char *name) {
          st.st_dev == dir->st_dev && st.st_ino == dir->st_ino;
 }
 
+static bool OpenDirstream(struct Fd *fd) {
+  if (fd->dirstream) return true;
+  if (!(fd->dirstream = VfsOpendir(fd->fildes))) return false;
+#ifdef HAVE_SEEKDIR
+  if (fd->dirpos) VfsSeekdir(fd->dirstream, fd->dirpos);  // see ResetFds
+#endif
+  return true;
+}
+
 static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
                     struct Fd *fd) {
   i64 i;
@@ -3614,9 +3631,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
   if ((fd->oflags & O_DIRECTORY) != O_DIRECTORY) return enotdir();
   if (!OsValid(m, addr, size, PROT_WRITE)) return -1;
   if (VfsFstat(fildes, &st) || !st.st_nlink) return enoent();
-  if (!fd->dirstream && !(fd->dirstream = VfsOpendir(fd->fildes))) {
-    return -1;
-  }
+  if (!OpenDirstream(fd)) return -1;
   for (i = 0; !i || i + sizeof(rec) <= size; i += reclen) {
 #ifdef HAVE_SEEKDIR
     long before = VfsTelldir(fd->dirstream);
@@ -3625,7 +3640,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
     // d_off is where the entry after this one is.
     // telldir() can actually return negative on ARM/MIPS/i386
 #ifdef HAVE_SEEKDIR
-    off = VfsTelldir(fd->dirstream);
+    fd->dirpos = off = VfsTelldir(fd->dirstream);
 #else
     off = -1;
 #endif
@@ -3672,6 +3687,7 @@ static i64 Getdents(struct Machine *m, i32 fildes, i64 addr, i64 size,
     if (reclen > size) {  // only the first one can be too long, see above
 #ifdef HAVE_SEEKDIR
       VfsSeekdir(fd->dirstream, before);
+      fd->dirpos = before;
 #endif
       return einval();
     }
@@ -3723,15 +3739,19 @@ static i64 SysLseek(struct Machine *m, i32 fildes, i64 offset, int whence) {
   UNLOCK(&m->system->fds.lock);
 #endif
   if (!(fd = GetAndLockFd(m, fildes))) return -1;
-  if (!fd->dirstream) {
+  if (fd->dirpos && !OpenDirstream(fd)) {
+    rc = -1;
+  } else if (!fd->dirstream) {
     rc = VfsSeek(fd->fildes, offset, XlatWhence(whence));
   } else if (whence == SEEK_SET_LINUX) {
     if (!offset) {
       VfsRewinddir(fd->dirstream);
+      fd->dirpos = 0;
       rc = 0;
     } else {
 #ifdef HAVE_SEEKDIR
       VfsSeekdir(fd->dirstream, offset);
+      fd->dirpos = offset;
       rc = offset;
 #else
       LOGF("host platform doesn't support seekdir()");
@@ -4320,8 +4340,7 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
   } else if (cmd == F_SETFD_LINUX) {
     if (!(arg & ~FD_CLOEXEC_LINUX)) {
       if (VfsFcntl(fd->fildes, F_SETFD, arg ? FD_CLOEXEC : 0) != -1) {
-        fd->oflags &= ~O_CLOEXEC;
-        if (arg) fd->oflags |= O_CLOEXEC;
+        fd->oflags = (fd->oflags & ~O_CLOEXEC) | (arg ? O_CLOEXEC : 0);
         rc = 0;
       } else {
         rc = -1;
@@ -4333,8 +4352,7 @@ static int SysFcntl(struct Machine *m, i32 fildes, i32 cmd, i64 arg) {
     fl = XlatOpenFlags(arg & (O_APPEND_LINUX | O_ASYNC_LINUX | O_DIRECT_LINUX |
                               O_NOATIME_LINUX | O_NDELAY_LINUX));
     if (VfsFcntl(fd->fildes, F_SETFL, fl) != -1) {
-      fd->oflags &= ~SETFL_FLAGS;
-      fd->oflags |= fl;
+      fd->oflags = (fd->oflags & ~SETFL_FLAGS) | fl;
       rc = 0;
     } else {
       rc = -1;
@@ -4639,18 +4657,24 @@ static int GuestFdOfPath(const char *p) {
   return n;
 }
 
-// a readable descriptor for the file host descriptor fd refers to: its
-// duplicate when that can be read, else a reopen through /proc (an O_PATH or
-// write-only descriptor), which is how Linux's exec opens it
+// a readable descriptor for the file host descriptor fd refers to: fd itself
+// when that can be read, else a reopen through /proc (an O_PATH or write-only
+// descriptor), which is how Linux's exec opens it. Closes fd if it isn't that.
 static int ReopenForExec(int fd) {
-  int rc;
+  int rc, err;
+  struct stat st;
   char c, path[32];
-  if ((rc = VfsFcntl(fd, F_DUPFD_CLOEXEC, 0)) != -1 &&
-      VfsPread(rc, &c, 1, 0) == -1) {
-    VfsClose(rc);
-    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
-    rc = VfsOpen(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+  // nothing else can be run, and opening a FIFO would wait for its other end
+  if (VfsFstat(fd, &st) == -1 || !S_ISREG(st.st_mode)) {
+    VfsClose(fd);
+    return eacces();
   }
+  if (VfsPread(fd, &c, 1, 0) != -1) return fd;
+  snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+  rc = VfsOpen(AT_FDCWD, path, O_RDONLY | O_CLOEXEC, 0);
+  err = errno;
+  VfsClose(fd);
+  errno = err;
   return rc;
 }
 
@@ -4672,9 +4696,9 @@ static int OpenGuestFdForExec(struct Machine *m, int gfd, bool *cloexec) {
   struct Fd *f;
   if (!(f = GetAndLockFd(m, gfd))) return -1;
   *cloexec = !!(f->oflags & O_CLOEXEC);
-  rc = ReopenForExec(f->fildes);
+  rc = VfsFcntl(f->fildes, F_DUPFD_CLOEXEC, 0);
   UnlockFd(f);
-  return rc;
+  return rc == -1 ? -1 : ReopenForExec(rc);
 }
 
 // returns -1 with errno if the exec is refused; returns 0 if Blink cannot

@@ -65,6 +65,7 @@ struct Fd {
   u64 device;      // of a regular file
   u64 inode;
   DIR *dirstream;  // for getdents() lazilly
+  _Atomic(i64) dirpos;  // where dirstream is, or is to be once it is opened
   struct Dll elem;
   pthread_mutex_t_ lock;
   const struct FdCb *cb;
@@ -92,6 +93,7 @@ struct Fd *GetFd(struct Fds *, int);
 void LockFd(struct Fd *);
 void UnlockFd(struct Fd *);
 int CountFds(struct Fds *);
+void ResetFds(struct Fds *);
 void FreeFd(struct Fd *);
 void DestroyFds(struct Fds *);
 void InheritFd(struct Fd *);

@@ -231,6 +231,8 @@ int DisableJit(struct Jit *);
 int DestroyJit(struct Jit *);
 int FixJitProtection(struct Jit *);
 int InitJit(struct Jit *, uintptr_t);
+void LockJitPool(void);
+void UnlockJitPool(void);
 bool CanJitForImmediateEffect(void) nosideeffect;
 bool AppendJit(struct JitBlock *, const void *, long);
 bool AbandonJit(struct Jit *, struct JitBlock *);

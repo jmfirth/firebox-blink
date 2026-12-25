@@ -64,6 +64,16 @@
 
 static pthread_mutex_t_ g_fdevent_lock = PTHREAD_MUTEX_INITIALIZER_;
 
+// Fork holds it, so that the child gets it free, and what it guards whole.
+// No other lock of ours is taken under it.
+void LockFdEvents(void) {
+  LOCK(&g_fdevent_lock);
+}
+
+void UnlockFdEvents(void) {
+  UNLOCK(&g_fdevent_lock);
+}
+
 #if defined(HAVE_EVENTFD) || defined(HAVE_TIMERFD)
 
 // Marks a freshly created descriptor the way the guest asked, then enters it

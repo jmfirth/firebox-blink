@@ -650,6 +650,15 @@ static int MakeJitJump(u8 buf[5], uintptr_t pc, uintptr_t addr) {
   return n;
 }
 
+// Fork holds it, after the lock of the program's own Jit.
+void LockJitPool(void) {
+  LOCK(&g_jit.lock);
+}
+
+void UnlockJitPool(void) {
+  UNLOCK(&g_jit.lock);
+}
+
 // Obtains JitBlock from global pool or creates one if none exist.
 static struct JitBlock *AcquireJitBlock(struct Jit *jit) {
   struct Dll *e;

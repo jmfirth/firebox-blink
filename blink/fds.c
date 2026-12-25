@@ -111,6 +111,28 @@ void UnlockFd(struct Fd *fd) {
   UNLOCK(&fd->lock);
 }
 
+// In a fork child: frees the descriptors that other threads of the parent had
+// locked. Fork can't take these locks, since a thread may hold one for as
+// long as the host takes to read a directory. What such a thread had under way
+// is dropped. Its directory stream may be half changed, and locked itself, so
+// it's left alone, and the next use opens another at the same position. That
+// isn't done here, since it moves the position the parent shares.
+void ResetFds(struct Fds *fds) {
+#ifdef HAVE_THREADS
+  struct Fd *fd;
+  struct Dll *e;
+  for (e = dll_first(fds->list); e; e = dll_next(fds->list, e)) {
+    fd = FD_CONTAINER(e);
+    if (!pthread_mutex_trylock(&fd->lock)) {
+      UNLOCK(&fd->lock);
+    } else {
+      unassert(!pthread_mutex_init(&fd->lock, 0));
+      fd->dirstream = 0;
+    }
+  }
+#endif
+}
+
 int CountFds(struct Fds *fds) {
   int n = 0;
   struct Dll *e;

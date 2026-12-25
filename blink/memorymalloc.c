@@ -488,6 +488,10 @@ void RemoveOtherThreads(struct System *s) {
       removed = true;
     }
   }
+  // A thread that was waiting left its record on its own stack, and may have
+  // been changing the list of them.
+  unassert(!pthread_cond_init(&s->machines_cond, 0));
+  unassert(!pthread_cond_init(&s->pagelocks_cond, 0));
   UNLOCK(&s->machines_lock);
   if (removed) {
     LOCK(&s->pagelocks_lock);
