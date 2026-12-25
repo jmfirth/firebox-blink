@@ -7,6 +7,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include "blink/assert.h"
+#include "blink/bus.h"
 #include "blink/endian.h"
 #include "blink/errno.h"
 #include "blink/flag.h"
@@ -222,6 +223,7 @@ static void Entry(struct Machine *m, i64 prog) {
   const u32 restorer[] = {0xd2801168, 0xd4000001}; // mov x8,139; svc 0
   if (!cache) unassert((cache = malloc(a64_cache_size())));
   a64_set_cache(cache);
+  a64_share_counts(g_bus->arm_flushes);
   a64_flush_pages(1);
   m->arm.pc = m->ip;
   i64 addr = FindVirtual(m->system, 0x600000000000, 4096);
@@ -543,6 +545,20 @@ static void Service(struct Machine *m) {
   if (m->sigclaimed) Finish(m);
 }
 
+// Tells the core which code pages can be the same memory under another address
+// or in another process: those at the same place of a file. Which file is left
+// out, because every mount reports the same device; two files at one place cost
+// a decode and no more. Shared memory without a file is one share.
+static unsigned GetShare(struct System *s, i64 va, u64 pte) {
+  if (!(pte & PAGE_MUG)) return 0;
+  u64 place = 0;
+  LOCK(&s->filemaps_lock);
+  struct FileMap *fm = pte & PAGE_FILE ? GetFileMap(s, va) : 0;
+  if (fm && fm->offset != -1) place = (u64)(fm->offset + (va - fm->virt)) / 4096;
+  UNLOCK(&s->filemaps_lock);
+  return 1 + place % 254;  // 255 is what the core counts unknown pages in
+}
+
 // A miss is serviced here, never from the interpreter. The mmap mutex
 // serializes runners, page recycling and mapping changes. Drop it before
 // signal handling and blocking services, including a fork checkpoint.
@@ -589,6 +605,7 @@ static bool Refill(struct Machine *m, A64Stop *stop, bool *unloaded) {
     m->canhalt = false;
     m->esr = 0;
   }
+  unsigned share = GetShare(m->system, va, pte);
   // Bind reads alone until the first write charges a zero or COW page.
   if ((pte & PAGE_COLD) || (pte & (PAGE_DISK | PAGE_MUG | PAGE_COW)) == PAGE_DISK)
     prot &= ~A64_WRITE;
@@ -602,8 +619,8 @@ static bool Refill(struct Machine *m, A64Stop *stop, bool *unloaded) {
   LOCK(&m->system->arm_lock);
   if (flushes == m->system->arm_flushes &&
       !((LoadLeafPte(m->system, va) ^ pte) & ~PAGE_LOCKS)) {
-    a64_bind_page(va, page, stop->access == A64_EXEC ? A64_EXEC
-                                                     : prot & (A64_READ | A64_WRITE));
+    a64_bind_page(va, page, (stop->access == A64_EXEC ? A64_EXEC
+                             : prot & (A64_READ | A64_WRITE)) | share << 8);
   } else {
     atomic_store_explicit(&m->invalidated, true, memory_order_relaxed);
   }
