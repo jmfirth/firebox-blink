@@ -451,8 +451,13 @@ static void ClearPageLockCounts(struct System *s, u64 table, unsigned level) {
 #endif
 
 // In a fork child: the only thread is the one that forked (g_machine), as
-// on Linux. Every other Machine is freed, and so is every page lock it held
+// on Linux. Every other Machine is dropped, and so is every page lock it held
 // (firebox#YZF).
+//
+// It is dropped and not freed. Its thread may have been anywhere when the host
+// copied the memory, such as between freeing its compiled blocks and forgetting
+// them, and the child would free them again. The memory stays as it is, still
+// shared with the parent.
 //
 // A page lock is two things: a count in the page table entry and a record
 // on the locking thread's m->pagelocks. Fork holds pagelocks_lock, which
@@ -480,8 +485,6 @@ void RemoveOtherThreads(struct System *s) {
     m = MACHINE_CONTAINER(e);
     if (m != g_machine) {
       dll_remove(&s->machines, e);
-      m->pagelocks.i = 0;  // the counts are rebuilt below
-      FreeMachineUnlocked(m);
       removed = true;
     }
   }
