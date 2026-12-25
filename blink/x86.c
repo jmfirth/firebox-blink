@@ -810,6 +810,9 @@ static int xed_decode_instruction_length(struct XedDecodedInst *x) {
   if ((x->op.rde & 020000000000) && (vexvalid || !IsLockable(x->op.rde))) {
     return XED_ERROR_GENERAL_ERROR;  // LOCK on a form that raises #UD
   }
+  if (Mopcode(x->op.rde) == 0x08F && ModrmReg(x->op.rde)) {
+    return XED_ERROR_GENERAL_ERROR;  // only /0 is pop; AMD's XOP is the rest
+  }
   if (Mopcode(x->op.rde) == 0x22A && IsModrmRegister(x->op.rde)) {
     return XED_ERROR_GENERAL_ERROR;  // movntdqa only loads from memory
   }

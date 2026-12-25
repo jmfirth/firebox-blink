@@ -1162,6 +1162,11 @@ TEST(ild, bmi2WithoutVex) {
   EXPECT_EQ(0, DecodeInstruction(&xedd, "\x66\x0f\x38\xf6\xc1", 5, XED_MODE_LONG));
 }
 
+TEST(ild, xop) {
+  EXPECT_EQ(0, DecodeInstruction(&xedd, "\x8f\xc0", 2, XED_MODE_LONG));
+  EXPECT_NE(0, DecodeInstruction(&xedd, "\x8f\xe8\x78\xfe\xc1", 5, XED_MODE_LONG));
+}
+
 TEST(ild, lesInLegacyMode) {
   EXPECT_EQ(0, DecodeInstruction(&xedd, "\xc4\x06", 2, XED_MODE_LEGACY));
   EXPECT_EQ(0x0C4, Mopcode(xedd.op.rde));
