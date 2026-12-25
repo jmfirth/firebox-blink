@@ -1338,13 +1338,14 @@ void FileMayHaveShrunk(struct System *s, int fildes) {
     if (fm->file || fm->inode != st.st_ino || fm->device != st.st_dev) continue;
     v = fm->virt;
     last = fm->virt + fm->size;
+    if (!fm->shown) code = true;  // its pages were not looked at
     if (!fm->shown || CutSharedMap(s, fm, &v, &last, &code)) {
       low = MIN(low, v);
       high = MAX(high, last);
     }
   }
   UNLOCK(&s->filemaps_lock);
-  if (high) InvalidateRange(s, low, high - low, true, true);
+  if (high) InvalidateRange(s, low, high - low, true, code);
 }
 
 // Looks whether a mapped file changed, with its lock held, and finds the end
@@ -2518,7 +2519,7 @@ static void FlushFileRun(struct System *s, struct FileRun *fr) {
       cut = CutSharedMap(s, fm, &v, &last, &code);
     }
     UNLOCK(&s->filemaps_lock);
-    if (cut) InvalidateRange(s, v, last - v, true, true);
+    if (cut) InvalidateRange(s, v, last - v, true, code);
     fr->file = fr->shown = 0;
     if (s->dis && s->onfilemap) s->onfilemap(s, fm);
   }
