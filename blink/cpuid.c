@@ -62,7 +62,7 @@
 void OpCpuid(P) {
   u32 ax, bx, cx, dx, jit;
   if (m->trapcpuid) {
-    ThrowSegmentationFault(m, 0);
+    HaltMachine(m, kMachineAlignmentFault);  // #GP: no address, SI_KERNEL
   }
   ax = bx = cx = dx = 0;
   switch (Get32(m->ax)) {

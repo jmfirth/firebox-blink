@@ -48,7 +48,7 @@ void OpPause(P) {
 void OpRdtsc(P) {
   u64 c;
   if (m->traprdtsc) {
-    ThrowSegmentationFault(m, 0);
+    HaltMachine(m, kMachineAlignmentFault);  // #GP: no address, SI_KERNEL
   }
 #if defined(__GNUC__) && defined(__aarch64__)
   asm volatile("mrs %0, cntvct_el0" : "=r"(c));

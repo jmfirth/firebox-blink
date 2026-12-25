@@ -320,7 +320,7 @@ u8 *GetXmmAddressWrite(P) {
   if (IsModrmRegister(rde)) return XmmRexbRm(m, rde);
   v = ComputeAddress(A);
   SetWriteAddr(m, v, 16);
-  if (v & 15) ThrowSegmentationFault(m, v);
+  if (v & 15) HaltMachine(m, kMachineAlignmentFault);  // #GP, not a page fault
   return ResolveAddressWrite(m, v);
 }
 
