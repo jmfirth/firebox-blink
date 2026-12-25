@@ -65,6 +65,9 @@ struct Bus {
      required to service locks. ──Intel V.3 §8.10.6.7 */
   _Alignas(kSemSize) _Atomic(u32) lock[kBusCount][kSemSize / sizeof(int)];
   struct Futexes futexes;
+  // What the arm64 core counts cache flushes of shared pages in. They reach
+  // every process forked from this Blink (firebox#AGP).
+  _Alignas(kSemSize) u32 arm_flushes[256];
 };
 
 extern struct Bus *g_bus;
