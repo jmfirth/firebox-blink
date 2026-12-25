@@ -401,107 +401,100 @@ static void xed_set_vex_prefix(struct XedDecodedInst *x, unsigned prefix) {
   }
 }
 
-static int xed_vex_opcode_scanner(struct XedDecodedInst *x, int map) {
-  xed_set_mopcode(x, map << 8 | x->bytes[x->length]);
-  x->op.pos_opcode = x->length++;
-#ifndef TINY
-  if (Mode(x->op.rde) == XED_MODE_LONG && Rex(x->op.rde)) {
-    return XED_ERROR_BAD_REX_PREFIX;
-  }
-  if (Mode(x->op.rde) == XED_MODE_REAL) {
-    return XED_ERROR_INVALID_MODE;
-  }
-#endif
-  return 0;
-}
-
-static int xed_vex_c4_scanner(struct XedDecodedInst *x, int *imm_width,
-                              int *vexvalid) {
-  unsigned length, b1, b2;
-  int map, rexr, rexx, rexb, rexw, ymm, vrex, vexdest210;
-  if (xed_is_bound_instruction(x)) return 0;
-  length = x->length;
-  length++;
-  if (length + 2 < x->op.max_bytes) {
-    // map:   5-bit
-    // rex.b: 1-bit (expands r/m or srm register operand)
-    // rex.x: 1-bit (expands sib register operands)
-    // rex.r: 1-bit (expands reg register operand)
-    b1 = x->bytes[length];
-    rexr = !(b1 & 128);
-    rexx = !(b1 & 64);
-    rexb = (Mode(x->op.rde) == XED_MODE_LONG) & !(b1 & 32);
-    // prefix:        2-bit → {none, osz, rep3, rep2}
-    // vector_length: 1-bit → {xmm, ymm} aka VEX.L
-    // vexdest210:    3-bit (second reg operand, inverted)
-    // vrex:          1-bit a.k.a. vexdest3
-    // rex.w:         1-bit (for 64-bit registers) aka VEX.W1
-    b2 = x->bytes[length + 1];
-    rexw = !!(b2 & 128);
-    vrex = !(b2 & 64);
-    vexdest210 = (~b2 >> 3) & 7;
-    ymm = !!(b2 & 4);
-    xed_set_vex_prefix(x, b2 & 3);
-    map = b1 & 31;
-    if ((b1 & 3) == XED_ILD_MAP3) {
-      *imm_width = xed_bytes2bits(1);
-    }
-    x->op.rde |= (u64)vrex << 63 | rexx << 17 | rexb << 15 | rexb << 10 |
-                 rexw << 6 | rexr << 3;
-    x->op.rde |= ymm << 30;
-    x->op.rde |= (u64)vexdest210 << 60;
-    *vexvalid = 1;
-    length += 2;
-    x->length = length;
-    return xed_vex_opcode_scanner(x, map);
-  } else {
-    x->length = length;
-    return xed_too_short(x);
-  }
-}
-
-static int xed_vex_c5_scanner(struct XedDecodedInst *x, int *vexvalid) {
-  unsigned length, b;
-  int rexr, ymm, vrex, vexdest210;
-  length = x->length;
-  if (xed_is_bound_instruction(x)) return 0;
-  length++;
-  if (length + 1 < x->op.max_bytes) {
-    // prefix:        2-bit → {none, osz, rep3, rep2}
-    // vector_length: 1-bit → {xmm, ymm}
-    // vexdest210:    3-bit
-    // vrex:          1-bit
-    // rex.r:         1-bit
-    b = x->bytes[length];
-    rexr = !(b & 128);
-    vrex = !!(b & 64);
-    vexdest210 = (~b >> 3) & 7;
-    ymm = (b >> 2) & 1;
-    xed_set_vex_prefix(x, b & 3);
-    x->op.rde |= (u64)vrex << 63 | rexr << 3;
-    x->op.rde |= ymm << 30;
-    x->op.rde |= (u64)vexdest210 << 60;
-    *vexvalid = 1;
-    length++;
-    x->length = length;
-    return xed_vex_opcode_scanner(x, XED_ILD_MAP1);
-  } else {
-    x->length = length;
-    return xed_too_short(x);
+// firebox#BFB: the VEX encodings Blink has, which are the ones CPUID declares:
+// the eight scalar instructions of BMI2, all with VEX.L = 0. Any other one is
+// #UD, as on a processor without AVX. Most share their opcode with an SSE
+// instruction, whose handler knows nothing of the second source and the upper
+// half. So nothing else may get past the decoder.
+static bool IsBmi2(int map, int opcode, int prefix, int vexdest) {
+  switch (map << 8 | opcode) {
+    case 0x2F5:  // bzhi, pext, pdep
+      return prefix != 1;
+    case 0x2F6:  // mulx
+      return prefix == 3;
+    case 0x2F7:  // shlx, sarx, shrx; without a prefix it is bextr of BMI1
+      return prefix != 0;
+    case 0x3F0:  // rorx, which has no second source
+      return prefix == 3 && !vexdest;
+    default:
+      return false;
   }
 }
 
 static int xed_vex_scanner(struct XedDecodedInst *x, int *imm_width,
                            int *vexvalid) {
-  if (Mode(x->op.rde) != XED_MODE_LONG) return 0;
-  switch (x->bytes[x->length]) {
-    case 0xC5:
-      return xed_vex_c5_scanner(x, vexvalid);
-    case 0xC4:
-      return xed_vex_c4_scanner(x, imm_width, vexvalid);
-    default:
-      return 0;
+  unsigned length, b1, b2, opcode;
+  int map, rexr, rexx, rexb, rexw, vexdest, islong;
+  length = x->length;
+  if (x->bytes[length] != 0xC4 && x->bytes[length] != 0xC5) return 0;
+  islong = Mode(x->op.rde) == XED_MODE_LONG;
+  // outside of 64-bit mode these are LES and LDS, unless the next byte would be
+  // a ModRM that names a register
+  if (!islong && (length + 1 >= x->op.max_bytes || xed_is_bound_instruction(x)))
+    return 0;
+  if (x->bytes[length] == 0xC5 || Mode(x->op.rde) == XED_MODE_REAL ||
+      Rex(x->op.rde) || Osz(x->op.rde) || Rep(x->op.rde) ||
+      (x->op.rde & 020000000000)) {  // LOCK, even without HAVE_THREADS
+    return XED_ERROR_GENERAL_ERROR;
   }
+  if (length + 3 >= x->op.max_bytes) {
+    x->length = x->op.max_bytes;
+    return xed_too_short(x);
+  }
+  // map:   5-bit
+  // rex.b: 1-bit (expands r/m or srm register operand)
+  // rex.x: 1-bit (expands sib register operands)
+  // rex.r: 1-bit (expands reg register operand)
+  b1 = x->bytes[length + 1];
+  map = b1 & 31;
+  rexr = !(b1 & 128);
+  rexx = !(b1 & 64);
+  rexb = islong && !(b1 & 32);
+  // prefix:        2-bit → {none, osz, rep3, rep2}
+  // vector_length: 1-bit → {xmm, ymm} aka VEX.L
+  // vexdest:       4-bit (second reg operand, inverted)
+  // rex.w:         1-bit (for 64-bit registers) aka VEX.W1
+  b2 = x->bytes[length + 2];
+  vexdest = ~b2 >> 3 & 15;
+  rexw = islong && b2 & 128;
+  opcode = x->bytes[length + 3];
+  if (b2 & 4 || !IsBmi2(map, opcode, b2 & 3, vexdest)) {
+    return XED_ERROR_GENERAL_ERROR;
+  }
+  if (!islong) vexdest &= 7;
+  xed_set_vex_prefix(x, b2 & 3);
+  if (map == XED_ILD_MAP3) *imm_width = xed_bytes2bits(1);
+  x->op.rde |= (u64)vexdest << 60 | rexx << 17 | rexb << 15 | rexb << 10 |
+               rexw << 6 | rexr << 3;
+  xed_set_mopcode(x, map << 8 | opcode);
+  x->op.pos_opcode = length + 3;
+  x->length = length + 4;
+  *vexvalid = 1;
+  return XED_ERROR_NONE;
+}
+
+// Forms of the maps 0F38 and 0F3A that are #UD without VEX and that a handler
+// would run all the same.
+static bool IsInvalidThreeByteOpcode(u64 rde) {
+  if (Opmap(rde) != XED_ILD_MAP2 && Opmap(rde) != XED_ILD_MAP3) return false;
+  switch (Mopcode(rde)) {
+    case 0x2F0:
+    case 0x2F1:  // crc32 has F2, movbe nothing or 66
+      return Rep(rde) == 3;
+    case 0x2F6:  // adcx has 66, adox F3; mulx has F2 and needs VEX
+      return Rep(rde) == 2;
+    case 0x2F5:
+    case 0x2F7:
+    case 0x3F0:  // BMI2: only with VEX
+      return true;
+    case 0x22A:  // movntdqa
+    case 0x240:  // pmulld: there is no MMX form
+      if (!Osz(rde)) return true;
+      break;
+    default:
+      break;
+  }
+  return Rep(rde);  // what is left has 66 or nothing
 }
 
 static int xed_get_next_as_opcode(struct XedDecodedInst *x, int map) {
@@ -762,17 +755,18 @@ static bool IsLockable(u64 rde) {
 
 /* firebox#H7S: the one-byte opcodes Intel SDM vol. 2D Table A-1 marks i64,
    invalid in 64-bit mode: PUSH/POP ES CS SS DS, DAA DAS AAA AAS, PUSHA POPA,
-   BOUND (62 is EVEX there, which Blink does not decode), the 82 alias of the
-   80 group, CALLF and JMPF ptr16:32, INTO, AAM AAD, SALC. Each raises #UD.
-   Some handlers checked the mode and some did not (DAA, AAM and LOCK 82 ran),
-   so it is decided once here. 32-bit and real mode keep them. */
+   BOUND (62 is EVEX there, which Blink does not decode), LES and LDS (C4 and
+   C5, the VEX prefixes), the 82 alias of the 80 group, CALLF and JMPF
+   ptr16:32, INTO, AAM AAD, SALC. Each raises #UD. Some handlers checked the
+   mode and some did not (DAA, AAM and LOCK 82 ran), so it is decided once here.
+   32-bit and real mode keep them. */
 static bool IsInvalidIn64BitMode(u32 mopcode) {
   switch (mopcode) {
     case 0x006: case 0x007: case 0x00E: case 0x016: case 0x017:
     case 0x01E: case 0x01F: case 0x027: case 0x02F: case 0x037:
     case 0x03F: case 0x060: case 0x061: case 0x062: case 0x082:
-    case 0x09A: case 0x0CE: case 0x0D4: case 0x0D5: case 0x0D6:
-    case 0x0EA:
+    case 0x09A: case 0x0C4: case 0x0C5: case 0x0CE: case 0x0D4:
+    case 0x0D5: case 0x0D6: case 0x0EA:
       return true;
     default:
       return false;
@@ -790,8 +784,10 @@ static int xed_decode_instruction_length(struct XedDecodedInst *x) {
   if ((e = xed_vex_scanner(x, &imm_width, &vexvalid))) return e;
 #endif
   if (!vexvalid && (e = xed_opcode_scanner(x, &imm_width))) return e;
-  // The VEX decoder also handles scalar BMI2. Reject the vector encodings
-  // of AES and PCLMUL here, before they can reach their legacy SSE handlers.
+  if (!vexvalid && IsInvalidThreeByteOpcode(x->op.rde)) {
+    return XED_ERROR_GENERAL_ERROR;
+  }
+  // AES and PCLMUL exist with 66 alone.
   switch (Mopcode(x->op.rde)) {
     case 0x2db:  // aesimc
     case 0x2dc:  // aesenc
@@ -800,7 +796,7 @@ static int xed_decode_instruction_length(struct XedDecodedInst *x) {
     case 0x2df:  // aesdeclast
     case 0x344:  // pclmulqdq
     case 0x3df:  // aeskeygenassist
-      if (vexvalid || !Osz(x->op.rde) || Rep(x->op.rde) ||
+      if (!Osz(x->op.rde) || Rep(x->op.rde) ||
           (x->op.rde & 020000000000)) {  // LOCK, even without HAVE_THREADS
         return XED_ERROR_GENERAL_ERROR;
       }
@@ -813,6 +809,9 @@ static int xed_decode_instruction_length(struct XedDecodedInst *x) {
   if ((e = xed_modrm_scanner(x, &disp_width, &has_sib))) return e;
   if ((x->op.rde & 020000000000) && (vexvalid || !IsLockable(x->op.rde))) {
     return XED_ERROR_GENERAL_ERROR;  // LOCK on a form that raises #UD
+  }
+  if (Mopcode(x->op.rde) == 0x22A && IsModrmRegister(x->op.rde)) {
+    return XED_ERROR_GENERAL_ERROR;  // movntdqa only loads from memory
   }
   if (has_sib && (e = xed_sib_scanner(x, &disp_width))) return e;
   if ((e = xed_disp_scanner(x, disp_width))) return e;

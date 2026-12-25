@@ -1124,4 +1124,48 @@ TEST(ild, shlx) {
   EXPECT_TRUE(Osz(xedd.op.rde));        //
 }
 
+// every VEX encoding there is: the eight of BMI2 decode, the rest is #UD
+TEST(ild, vex) {
+  long n = 0;
+  for (int c4 = 0; c4 < 2; ++c4) {
+    for (long i = 0; i < 1L << 24; ++i) {
+      u8 code[15] = {0xC5 - c4, i, i >> 8, i >> 16, 0xC1, 1};
+      int map = i & 31, l = i >> 10 & 1, pp = i >> 8 & 3, op = i >> 16;
+      bool none = (i >> 11 & 15) == 15;
+      bool bmi2 = c4 && !l &&
+                  ((map == 2 && ((op == 0xF5 && pp != 1) ||
+                                 (op == 0xF6 && pp == 3) ||
+                                 (op == 0xF7 && pp))) ||
+                   (map == 3 && op == 0xF0 && pp == 3 && none));
+      n += bmi2 != !DecodeInstruction(&xedd, code, 15, XED_MODE_LONG);
+    }
+  }
+  EXPECT_EQ(0, n);
+}
+
+TEST(ild, vexPrefixes) {
+  static const u8 kBad[] = {0x66, 0xF2, 0xF3, 0xF0, 0x40, 0x48};
+  u8 code[15] = {0, 0xC4, 0xE2, 0xEB, 0xF6, 0xCB};
+  for (int i = 0; i < 6; ++i) {
+    code[0] = kBad[i];
+    EXPECT_NE(0, DecodeInstruction(&xedd, code, 15, XED_MODE_LONG));
+  }
+  code[0] = 0x64;
+  EXPECT_EQ(0, DecodeInstruction(&xedd, code, 15, XED_MODE_LONG));
+  EXPECT_EQ(6, xedd.length);
+}
+
+TEST(ild, bmi2WithoutVex) {
+  EXPECT_NE(0, DecodeInstruction(&xedd, "\x0f\x38\xf5\xc1", 4, XED_MODE_LONG));
+  EXPECT_NE(0, DecodeInstruction(&xedd, "\xf2\x0f\x38\xf6\xc1", 5, XED_MODE_LONG));
+  EXPECT_NE(0, DecodeInstruction(&xedd, "\x66\x0f\x38\xf7\xc1", 5, XED_MODE_LONG));
+  EXPECT_EQ(0, DecodeInstruction(&xedd, "\x66\x0f\x38\xf6\xc1", 5, XED_MODE_LONG));
+}
+
+TEST(ild, lesInLegacyMode) {
+  EXPECT_EQ(0, DecodeInstruction(&xedd, "\xc4\x06", 2, XED_MODE_LEGACY));
+  EXPECT_EQ(0x0C4, Mopcode(xedd.op.rde));
+  EXPECT_NE(0, DecodeInstruction(&xedd, "\xc5\xf8\x58\xd1", 4, XED_MODE_LEGACY));
+}
+
 #endif /* DISABLE_BMI2 */

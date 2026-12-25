@@ -75,11 +75,15 @@ void HaltMachine(struct Machine *m, int code) {
       DeliverSignalToUser(m, SIGFPE_LINUX, FPE_FLTINV_LINUX);
       break;
     case kMachineHalt:
+      RestoreIp(m);
+      m->faultaddr = m->ip;
+      DeliverSignalToUser(m, SIGILL_LINUX, ILL_ILLOPC_LINUX);
+      break;
     case kMachineDecodeError:
     case kMachineUndefinedInstruction:
       RestoreIp(m);
       m->faultaddr = m->ip;
-      DeliverSignalToUser(m, SIGILL_LINUX, ILL_ILLOPC_LINUX);
+      DeliverSignalToUser(m, SIGILL_LINUX, ILL_ILLOPN_LINUX);  // as Linux: #UD
       break;
     case kMachineProtectionFault:
       RestoreIp(m);
