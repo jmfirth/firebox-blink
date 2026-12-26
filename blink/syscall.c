@@ -5966,6 +5966,15 @@ static int SaveFdSet(struct Machine *m, int nfds, const fd_set *fds, i64 addr) {
   return OsCopyOut(m, addr, p, FD_SETSIZE_LINUX / 8);
 }
 
+// Where the host's POLLPRI is another name for POLLIN, asking for urgent data
+// would report ordinary data as urgent. Such a host can't tell them apart, so
+// it isn't asked; it still reports errors and hang-ups.
+#if POLLPRI == POLLIN
+#define HOST_POLLPRI 0
+#else
+#define HOST_POLLPRI POLLPRI
+#endif
+
 static i32 Select(struct Machine *m,          //
                   i32 nfds,                   //
                   i64 readfds_addr,           //
@@ -6045,7 +6054,7 @@ static i32 Select(struct Machine *m,          //
         hfds[0].fd = fildes;
         hfds[0].events = ((FD_ISSET(fildes, &readfds) ? POLLIN : 0) |
                           (FD_ISSET(fildes, &writefds) ? POLLOUT : 0) |
-                          (FD_ISSET(fildes, &exceptfds) ? POLLPRI : 0));
+                          (FD_ISSET(fildes, &exceptfds) ? HOST_POLLPRI : 0));
         switch (poll_impl(hfds, 1, 0)) {
           case 0:
             break;
@@ -6060,7 +6069,8 @@ static i32 Select(struct Machine *m,          //
               FD_SET(fildes, &readywritefds);
               FD_CLR(fildes, &writefds);
             }
-            if (FD_ISSET(fildes, &exceptfds) && (hfds[0].revents & POLLPRI)) {
+            if (FD_ISSET(fildes, &exceptfds) &&
+                (hfds[0].revents & HOST_POLLPRI)) {
               ++rc;
               FD_SET(fildes, &readyexceptfds);
               FD_CLR(fildes, &exceptfds);
@@ -6254,7 +6264,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
             ev = Read16(gfds[i].events);
             hfds[0].events = (((ev & POLLIN_LINUX) ? POLLIN : 0) |
                               ((ev & POLLOUT_LINUX) ? POLLOUT : 0) |
-                              ((ev & POLLPRI_LINUX) ? POLLPRI : 0));
+                              ((ev & POLLPRI_LINUX) ? HOST_POLLPRI : 0));
             switch (poll_impl(hfds, 1, 0)) {
               case 0:
                 Write16(gfds[i].revents, 0);
@@ -6263,7 +6273,7 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
                 ++rc;
                 ev = 0;
                 if (hfds[0].revents & POLLIN) ev |= POLLIN_LINUX;
-                if (hfds[0].revents & POLLPRI) ev |= POLLPRI_LINUX;
+                if (hfds[0].revents & HOST_POLLPRI) ev |= POLLPRI_LINUX;
                 if (hfds[0].revents & POLLOUT) ev |= POLLOUT_LINUX;
                 if (hfds[0].revents & POLLERR) ev |= POLLERR_LINUX;
                 if (hfds[0].revents & POLLHUP) ev |= POLLHUP_LINUX;
