@@ -207,11 +207,16 @@ static void AfterFork(struct Machine *m) { a64_flush_pages(1); }
 static int Unsupported(struct Machine *m, int op, i64 arg) { return einval(); }
 
 static size_t Auxv(struct Machine *m, i64 *p) {
-  // Partial FP/SIMD coverage cannot justify either complete group. The core
-  // executes all eight CRC32 and CRC32C forms, so that group is declared.
+  // A bit may stand here only if the core executes everything behind it. It
+  // does for Armv8.0's FP and vector instructions, AES, the 64-bit PMULL,
+  // SHA-1, SHA-256, SHA-512 and the eight CRC32 and CRC32C forms. It has more
+  // (SHA-3, dot products), which stay undeclared until each is shown whole.
+  // /proc/cpuinfo says the same.
   if (p) {
     p[0] = 16;
-    p[1] = 1 << 7;  // HWCAP_CRC32
+    p[1] = 1 << 0 | 1 << 1 |                      // FP, ASIMD
+           1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 |  // AES, PMULL, SHA1, SHA2
+           1 << 7 | 1 << 21;                      // CRC32, SHA512
     p[2] = 26;
     p[3] = 0;
   }
