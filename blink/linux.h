@@ -183,6 +183,9 @@
 #define POLLERR_LINUX        0x08
 #define POLLHUP_LINUX        0x10
 #define POLLNVAL_LINUX       0x20
+#define POLLRDNORM_LINUX     0x40
+#define POLLWRNORM_LINUX     0x100
+#define POLLRDHUP_LINUX      0x2000
 #define TIMER_ABSTIME_LINUX  0x01
 
 #define MCL_CURRENT_LINUX   1

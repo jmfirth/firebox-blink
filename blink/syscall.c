@@ -5975,6 +5975,42 @@ static int SaveFdSet(struct Machine *m, int nfds, const fd_set *fds, i64 addr) {
 #define HOST_POLLPRI POLLPRI
 #endif
 
+static const struct {
+  int guest;
+  int host;
+} kPollEvents[] = {
+    {POLLIN_LINUX, POLLIN},          //
+    {POLLPRI_LINUX, HOST_POLLPRI},   //
+    {POLLOUT_LINUX, POLLOUT},        //
+    {POLLRDNORM_LINUX, POLLRDNORM},  //
+    {POLLWRNORM_LINUX, POLLWRNORM},  //
+#ifdef POLLRDHUP
+    {POLLRDHUP_LINUX, POLLRDHUP},  //
+#endif
+};
+
+static int XlatPollEvents(int asked) {
+  int i, ev = 0;
+  for (i = 0; i < ARRAYLEN(kPollEvents); ++i) {
+    if (asked & kPollEvents[i].guest) ev |= kPollEvents[i].host;
+  }
+  return ev;
+}
+
+// Two of the guest's bits can be one at the host, so only what was asked for
+// is reported, besides errors and hang-ups, which always are.
+static int UnxlatPollEvents(int asked, int revents) {
+  int i, ev = 0;
+  for (i = 0; i < ARRAYLEN(kPollEvents); ++i) {
+    if ((asked & kPollEvents[i].guest) && (revents & kPollEvents[i].host)) {
+      ev |= kPollEvents[i].guest;
+    }
+  }
+  if (revents & (POLLERR | POLLNVAL)) ev |= POLLERR_LINUX;
+  if (revents & POLLHUP) ev |= POLLHUP_LINUX;
+  return ev;
+}
+
 static i32 Select(struct Machine *m,          //
                   i32 nfds,                   //
                   i64 readfds_addr,           //
@@ -6059,12 +6095,16 @@ static i32 Select(struct Machine *m,          //
           case 0:
             break;
           case 1:
-            if (FD_ISSET(fildes, &readfds) && (hfds[0].revents & POLLIN)) {
+            // as in Linux's select, an error or a hang-up is readable, and an
+            // error is writable: the call it announces doesn't block
+            if (FD_ISSET(fildes, &readfds) &&
+                (hfds[0].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) {
               ++rc;
               FD_SET(fildes, &readyreadfds);
               FD_CLR(fildes, &readfds);
             }
-            if (FD_ISSET(fildes, &writefds) && (hfds[0].revents & POLLOUT)) {
+            if (FD_ISSET(fildes, &writefds) &&
+                (hfds[0].revents & (POLLOUT | POLLERR | POLLNVAL))) {
               ++rc;
               FD_SET(fildes, &readywritefds);
               FD_CLR(fildes, &writefds);
@@ -6262,22 +6302,14 @@ static int Poll(struct Machine *m, i64 fdsaddr, u64 nfds,
           if (fd) {
             hfds[0].fd = fildes;
             ev = Read16(gfds[i].events);
-            hfds[0].events = (((ev & POLLIN_LINUX) ? POLLIN : 0) |
-                              ((ev & POLLOUT_LINUX) ? POLLOUT : 0) |
-                              ((ev & POLLPRI_LINUX) ? HOST_POLLPRI : 0));
+            hfds[0].events = XlatPollEvents(ev);
             switch (poll_impl(hfds, 1, 0)) {
               case 0:
                 Write16(gfds[i].revents, 0);
                 break;
               case 1:
                 ++rc;
-                ev = 0;
-                if (hfds[0].revents & POLLIN) ev |= POLLIN_LINUX;
-                if (hfds[0].revents & HOST_POLLPRI) ev |= POLLPRI_LINUX;
-                if (hfds[0].revents & POLLOUT) ev |= POLLOUT_LINUX;
-                if (hfds[0].revents & POLLERR) ev |= POLLERR_LINUX;
-                if (hfds[0].revents & POLLHUP) ev |= POLLHUP_LINUX;
-                if (hfds[0].revents & POLLNVAL) ev |= POLLERR_LINUX;
+                ev = UnxlatPollEvents(ev, hfds[0].revents);
                 if (!ev) ev |= POLLERR_LINUX;
                 Write16(gfds[i].revents, ev);
                 break;
