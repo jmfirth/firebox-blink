@@ -2446,6 +2446,8 @@ static int StoreSockaddr(struct Machine *m, i64 sockaddr_addr,
   struct sockaddr_storage_linux ss;
   if (!sockaddr_addr) return 0;
   if (!sockaddr_size_addr) return 0;
+  // the peer has no name, e.g. on a connected stream
+  if (!salen) return StoreAddrSize(m, sockaddr_size_addr, 0);
   avail = LoadAddrSize(m, sockaddr_size_addr);
   if ((got = XlatSockaddrToLinux(&ss, sa, salen)) == -1) return -1;
   if (StoreAddrSize(m, sockaddr_size_addr, got) == -1) return -1;
@@ -2842,6 +2844,42 @@ static i64 SysRecvfrom(struct Machine *m,  //
   return rc;
 }
 
+#ifdef DISABLE_ANCILLARY
+// Dropping control data without a word would tell the sender that its
+// descriptor arrived, so sending any fails: descriptors and credentials with
+// EOPNOTSUPP, all else (also IP_PKTINFO and the like, which linux takes) with
+// EINVAL. An SCM_RIGHTS without a descriptor in it asks for nothing.
+static int RefuseAncillary(struct Machine *m, const struct msghdr_linux *gm) {
+  u64 i, len, size;
+  bool refuse = false;
+  struct cmsghdr_linux gcmsg;
+  size = Read64(gm->controllen);
+  if (size > INT_MAX) {
+    errno = ENOBUFS;
+    return -1;
+  }
+  for (i = 0; i + sizeof(gcmsg) <= size; i += ROUNDUP(len, 8)) {
+    if (OsCopyIn(m, &gcmsg, Read64(gm->control) + i, sizeof(gcmsg)) == -1) {
+      return -1;
+    }
+    len = Read64(gcmsg.len);
+    if (len < sizeof(gcmsg) || len > size - i ||
+        Read32(gcmsg.level) != SOL_SOCKET_LINUX ||
+        (Read32(gcmsg.type) != SCM_RIGHTS_LINUX &&
+         Read32(gcmsg.type) != SCM_CREDENTIALS_LINUX)) {
+      return einval();
+    }
+    if (Read32(gcmsg.type) != SCM_RIGHTS_LINUX || len >= sizeof(gcmsg) + 4) {
+      refuse = true;
+    }
+  }
+  if (!refuse) return 0;
+  LOGF("sending control data isn't supported");
+  errno = EOPNOTSUPP;
+  return -1;
+}
+#endif
+
 static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   i32 len;
   int guestflags = flags;  // MSG_NOSIGNAL decides SIGPIPE (firebox#NA6)
@@ -2880,10 +2918,7 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     return -1;
   }
 #else
-  if (Read64(gm->controllen)) {
-    LOGF("ancillary support disabled");
-    return einval();
-  }
+  if (RefuseAncillary(m, gm) == -1) return -1;
 #endif
   iovaddr = Read64(gm->iov);
   iovlen = Read64(gm->iovlen);
@@ -2903,14 +2938,14 @@ static i64 SysSendmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
 
 static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
   ssize_t rc;
-  int ancillary = 0;
+  int hostflags;
   u64 iovlen;
   i64 iovaddr;
   struct Iovs iv;
   struct msghdr msg;
   struct msghdr_linux gm;
   struct sockaddr_storage addr;
-  if ((flags = XlatRecvFlags(flags)) == -1) return -1;
+  if ((hostflags = XlatRecvFlags(flags)) == -1) return -1;
   if (CheckFd(m, fildes) == -1) return -1;
   if (OsCopyIn(m, &gm, msgaddr, sizeof(gm)) == -1) return -1;
   memset(&msg, 0, sizeof(msg));
@@ -2920,15 +2955,12 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
     errno = EMSGSIZE;
     return -1;
   }
-  if (Read64(gm.controllen)) {
 #ifndef DISABLE_ANCILLARY
+  if (Read64(gm.controllen)) {
     msg.msg_control = AddToFreeList(m, calloc(1, kMaxAncillary));
     msg.msg_controllen = kMaxAncillary;
-#else
-    LOGF("ancillary support disabled");
-    return einval();
-#endif
   }
+#endif
   InitIovs(&iv);
   if ((rc = AppendIovsGuest(m, &iv, iovaddr, iovlen, PROT_WRITE)) != -1) {
     msg.msg_iov = iv.p;
@@ -2939,17 +2971,22 @@ static i64 SysRecvmsg(struct Machine *m, i32 fildes, i64 msgaddr, i32 flags) {
       msg.msg_namelen = sizeof(addr);
     }
     if (msg.msg_control) atomic_fetch_add(&m->system->fds.receiving, 1);
-    SOCKETCALL(false, rc = VfsRecvmsg(fildes, &msg, flags));
+    SOCKETCALL(false, rc = VfsRecvmsg(fildes, &msg, hostflags));
     if (rc != -1) {
-      Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags));
-      unassert(OsCopyOut(m, msgaddr, &gm, sizeof(gm)) != -1);
-    }
+      // linux gives this flag back along with those of the message
+      Write32(gm.flags, UnXlatMsgFlags(msg.msg_flags) |
+                            (flags & MSG_CMSG_CLOEXEC_LINUX));
 #ifndef DISABLE_ANCILLARY
-    ancillary = rc == -1 ? 0 : ReceiveAncillary(m, &gm, &msg, flags);
+      if (ReceiveAncillary(m, &gm, &msg, flags) == -1) rc = -1;
+#else
+      // room for control data is only an offer. the host wasn't given any,
+      // so it says MSG_CTRUNC if it had to drop something
+      Write64(gm.controllen, 0);
 #endif
+    }
     if (msg.msg_control) atomic_fetch_sub(&m->system->fds.receiving, 1);
     if (rc != -1) {
-      if (ancillary == -1) return -1;
+      unassert(OsCopyOut(m, msgaddr, &gm, sizeof(gm)) != -1);
       if (Read64(gm.name)) {
         StoreSockaddr(m, Read64(gm.name),
                       msgaddr + offsetof(struct msghdr_linux, namelen),
