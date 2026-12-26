@@ -23,7 +23,7 @@
 // touch it (its queue, plus a requeued sleeper that has not yet moved off its
 // condition variable); it is freed when that reaches zero.
 struct Futex {
-  i64 addr;
+  i64 key;
   int waiters;
   struct Dll elem;
   struct Dll *queue;  // FutexWaiter records, oldest first
@@ -68,8 +68,10 @@ struct Bus {
 };
 
 extern struct Bus *g_bus;
+extern struct Futexes g_futexes;  // of this process alone
 
 void InitBus(void);
+void InitFutexes(struct Futexes *, bool);
 void LockBus(const u8 *);
 void UnlockBus(const u8 *);
 

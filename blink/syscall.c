@@ -284,11 +284,29 @@ bool CheckInterrupt(struct Machine *m, bool restartable) {
   return true;
 }
 
-static struct Futex *FindFutex(struct Machine *m, i64 addr) {
+// The table an operation looks in. A private futex belongs to one process:
+// a forked child has its own memory at the same addresses, and one table for
+// both let a wake in one take a sleeper in the other for its own. Futexes in
+// memory that processes share meet in the bus. (On wasm those never get here,
+// see GetSharedFutex.)
+static struct Futexes *GetFutexes(i32 op) {
+#ifndef __wasm__
+  if (!(op & FUTEX_PRIVATE_FLAG_LINUX)) return &g_bus->futexes;
+#endif
+  return &g_futexes;
+}
+
+// What a word is called in its table. On Linux a private operation and one on
+// the same word that isn't private don't meet; words are aligned, so the low
+// bit is free to tell them apart.
+static i64 GetFutexKey(i64 uaddr, i32 op) {
+  return uaddr | !!(op & FUTEX_PRIVATE_FLAG_LINUX);
+}
+
+static struct Futex *FindFutex(struct Futexes *t, i64 key) {
   struct Dll *e;
-  for (e = dll_first(g_bus->futexes.active); e;
-       e = dll_next(g_bus->futexes.active, e)) {
-    if (FUTEX_CONTAINER(e)->addr == addr) {
+  for (e = dll_first(t->active); e; e = dll_next(t->active, e)) {
+    if (FUTEX_CONTAINER(e)->key == key) {
       return FUTEX_CONTAINER(e);
     }
   }
@@ -387,6 +405,7 @@ static int SysFutexWake(struct Machine *m, i64 uaddr, i32 op, u32 count,
                         u32 bitset) {
   int rc = 0;
   struct Futex *f;
+  struct Futexes *t = GetFutexes(op);
   if (!count) return 0;
 #ifdef __wasm__
   u8 *mem;
@@ -394,11 +413,11 @@ static int SysFutexWake(struct Machine *m, i64 uaddr, i32 op, u32 count,
     return WakeSharedFutex(mem, count, bitset);
   }
 #endif
-  LOCK(&g_bus->futexes.lock);
-  if ((f = FindFutex(m, uaddr))) {
+  LOCK(&t->lock);
+  if ((f = FindFutex(t, GetFutexKey(uaddr, op)))) {
     LOCK(&f->lock);
   }
-  UNLOCK(&g_bus->futexes.lock);
+  UNLOCK(&t->lock);
   if (f) {
     rc = FutexWakeLocked(f, MIN(count, INT_MAX), bitset);
     UNLOCK(&f->lock);
@@ -499,6 +518,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     LOCK(&m->system->pagelocks_lock);
     LOCK(&m->system->fds.lock);
     LOCK(&m->system->machines_lock);
+    LOCK(&g_futexes.lock);
 #ifndef HAVE_PTHREAD_PROCESS_SHARED
     LOCK(&g_bus->futexes.lock);
 #endif
@@ -543,6 +563,7 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
 #ifndef HAVE_PTHREAD_PROCESS_SHARED
     UNLOCK(&g_bus->futexes.lock);
 #endif
+    UNLOCK(&g_futexes.lock);
     UNLOCK(&m->system->machines_lock);
     UNLOCK(&m->system->fds.lock);
     UNLOCK(&m->system->pagelocks_lock);
@@ -563,6 +584,9 @@ static int Fork(struct Machine *m, u64 flags, u64 stack, u64 ctid) {
     }
 #ifndef HAVE_PTHREAD_PROCESS_SHARED
     InitBus();
+#else
+    // its sleepers are the parent's; without threads it had none
+    if (m->threaded) InitFutexes(&g_futexes, false);
 #endif
     THR_LOGF("pid=%d tid=%d SysFork -> pid=%d tid=%d",  //
              m->system->pid, m->tid, newpid, newpid);
@@ -737,31 +761,31 @@ static int SysClone(struct Machine *m, u64 flags, u64 stack, u64 ptid, u64 ctid,
 #endif
 }
 
-// The futex at addr, made if need be; the futexes lock is held. A futex lives
-// while `waiters` (changed only under the futexes lock) is nonzero.
-static struct Futex *GetFutexLocked(struct Machine *m, i64 addr) {
+// The futex called key, made if need be; the futexes lock is held. A futex
+// lives while `waiters` (changed only under the futexes lock) is nonzero.
+static struct Futex *GetFutexLocked(struct Futexes *t, i64 key) {
   struct Dll *e;
   struct Futex *f;
-  if ((f = FindFutex(m, addr))) return f;
-  if (!(e = dll_first(g_bus->futexes.free))) {
+  if ((f = FindFutex(t, key))) return f;
+  if (!(e = dll_first(t->free))) {
     LOG_ONCE(LOGF("ran out of futexes"));
     enomem();
     return 0;
   }
-  dll_remove(&g_bus->futexes.free, e);
+  dll_remove(&t->free, e);
   f = FUTEX_CONTAINER(e);
   f->waiters = 0;
-  f->addr = addr;
+  f->key = key;
   f->queue = 0;
-  dll_make_first(&g_bus->futexes.active, &f->elem);
+  dll_make_first(&t->active, &f->elem);
   return f;
 }
 
-static void PutFutexLocked(struct Futex *f) {
+static void PutFutexLocked(struct Futexes *t, struct Futex *f) {
   if (!--f->waiters) {
     unassert(!f->queue);
-    dll_remove(&g_bus->futexes.active, &f->elem);
-    dll_make_first(&g_bus->futexes.free, &f->elem);
+    dll_remove(&t->active, &f->elem);
+    dll_make_first(&t->free, &f->elem);
   }
 }
 
@@ -796,10 +820,11 @@ static int SysFutexWait(struct Machine *m,  //
                         u32 expect,         //
                         i64 timeout_addr,   //
                         u32 bitset) {
-  int rc;
+  int rc, err = 0;
   u8 *mem;
   struct Dll *e;
   struct Futex *f;
+  struct Futexes *t = GetFutexes(op);
   struct FutexWaiter *w;
   const struct timespec_linux *gtimeout;
   struct timespec now, tick, timeout, deadline;
@@ -843,21 +868,21 @@ static int SysFutexWait(struct Machine *m,  //
     return WaitSharedFutex(m, mem, expect, deadline, !timeout_addr);
   }
 #endif
-  LOCK(&g_bus->futexes.lock);
+  LOCK(&t->lock);
   if (Load32(mem) != expect) {
-    UNLOCK(&g_bus->futexes.lock);
+    UNLOCK(&t->lock);
     return eagain();
   }
-  if (!(e = dll_first(g_bus->futexes.freewaiters))) {
-    UNLOCK(&g_bus->futexes.lock);
+  if (!(e = dll_first(t->freewaiters))) {
+    UNLOCK(&t->lock);
     LOG_ONCE(LOGF("ran out of futex waiters"));
     return enomem();
   }
-  if (!(f = GetFutexLocked(m, uaddr))) {
-    UNLOCK(&g_bus->futexes.lock);
+  if (!(f = GetFutexLocked(t, GetFutexKey(uaddr, op)))) {
+    UNLOCK(&t->lock);
     return -1;
   }
-  dll_remove(&g_bus->futexes.freewaiters, e);
+  dll_remove(&t->freewaiters, e);
   w = FUTEX_WAITER_CONTAINER(e);
   w->futex = f;
   w->left = 0;
@@ -868,7 +893,7 @@ static int SysFutexWait(struct Machine *m,  //
   LOCK(&f->lock);
   dll_make_last(&f->queue, &w->elem);
   UNLOCK(&f->lock);
-  UNLOCK(&g_bus->futexes.lock);
+  UNLOCK(&t->lock);
   THR_LOGF("pid=%d tid=%d is waiting at address %#" PRIx64, m->system->pid,
            m->tid, uaddr);
   for (;;) {
@@ -882,25 +907,31 @@ static int SysFutexWait(struct Machine *m,  //
       rc = EINTR;
       break;
     }
+    // Not under the locks below: this may load a page of a file, which takes
+    // locks that a fork takes before ours.
+    if (!(op & FUTEX_PRIVATE_FLAG_LINUX)) {
+      mem = OsWord(m, uaddr);
+      err = mem ? 0 : errno;
+    }
     // where it sleeps now: a requeue may have moved it, and the futex it
     // left is let go once it is off that futex's condition variable
-    LOCK(&g_bus->futexes.lock);
+    LOCK(&t->lock);
     if (w->left) {
-      PutFutexLocked(w->left);
+      PutFutexLocked(t, w->left);
       w->left = 0;
     }
     f = w->futex;
     LOCK(&f->lock);
-    UNLOCK(&g_bus->futexes.lock);
+    UNLOCK(&t->lock);
     if (w->woken) {
       rc = 0;
     } else if (!w->requeued && !(op & FUTEX_PRIVATE_FLAG_LINUX) &&
-               (!(mem = OsWord(m, uaddr)) || Load32(mem) != expect)) {
+               (!mem || Load32(mem) != expect)) {
       // A shared wait also ends when the word changes, which covers a waker
       // Blink cannot see (another process mapping the word elsewhere). A
       // private wait has no such waker and ends only on a wake, as on Linux,
       // and a requeued sleeper no longer watches its first word.
-      rc = mem ? 0 : errno;
+      rc = err;
     } else if (CompareTime(tick, deadline) >= 0) {
       rc = ETIMEDOUT;
     } else {
@@ -912,16 +943,16 @@ static int SysFutexWait(struct Machine *m,  //
     UNLOCK(&f->lock);
     if (rc != -1) break;
   }
-  LOCK(&g_bus->futexes.lock);
-  if (w->left) PutFutexLocked(w->left);
+  LOCK(&t->lock);
+  if (w->left) PutFutexLocked(t, w->left);
   f = w->futex;
   LOCK(&f->lock);
   if (w->woken) rc = 0;  // a wake that raced a timeout or signal counts
   dll_remove(&f->queue, &w->elem);
   UNLOCK(&f->lock);
-  PutFutexLocked(f);
-  dll_make_first(&g_bus->futexes.freewaiters, &w->elem);
-  UNLOCK(&g_bus->futexes.lock);
+  PutFutexLocked(t, f);
+  dll_make_first(&t->freewaiters, &w->elem);
+  UNLOCK(&t->lock);
   if (rc) {
     errno = rc;
     rc = -1;
@@ -938,6 +969,7 @@ static int SysFutexRequeue(struct Machine *m, i64 uaddr, i32 op, int nwake,
   int n = 0;
   struct Dll *e, *next;
   struct Futex *f, *f2;
+  struct Futexes *t = GetFutexes(op);
   struct FutexWaiter *w;
   if (nwake < 0 || nmove < 0) return einval();
   if (uaddr2 & 3) return einval();
@@ -949,13 +981,13 @@ static int SysFutexRequeue(struct Machine *m, i64 uaddr, i32 op, int nwake,
     return WakeSharedFutex(word, MIN((u32)nwake + (u32)nmove, INT_MAX), -1);
   }
 #endif
-  LOCK(&g_bus->futexes.lock);
+  LOCK(&t->lock);
   if (cmp && Load32(mem) != val3) {
-    UNLOCK(&g_bus->futexes.lock);
+    UNLOCK(&t->lock);
     return eagain();
   }
-  if (!(f = FindFutex(m, uaddr))) {
-    UNLOCK(&g_bus->futexes.lock);
+  if (!(f = FindFutex(t, GetFutexKey(uaddr, op)))) {
+    UNLOCK(&t->lock);
     return 0;
   }
   LOCK(&f->lock);
@@ -964,7 +996,7 @@ static int SysFutexRequeue(struct Machine *m, i64 uaddr, i32 op, int nwake,
     for (e = dll_first(f->queue); e; e = dll_next(f->queue, e)) {
       if (!FUTEX_WAITER_CONTAINER(e)->woken) break;
     }
-    if (e && (f2 = GetFutexLocked(m, uaddr2))) {
+    if (e && (f2 = GetFutexLocked(t, GetFutexKey(uaddr2, op)))) {
       LOCK(&f2->lock);
       for (e = dll_first(f->queue); e && nmove; e = next) {
         next = dll_next(f->queue, e);
@@ -1004,9 +1036,9 @@ static int SysFutexRequeue(struct Machine *m, i64 uaddr, i32 op, int nwake,
   UNLOCK(&f->lock);
   if (!f->waiters) {  // every sleeper moved on from it
     ++f->waiters;
-    PutFutexLocked(f);
+    PutFutexLocked(t, f);
   }
-  UNLOCK(&g_bus->futexes.lock);
+  UNLOCK(&t->lock);
   return n;
 }
 
@@ -1019,6 +1051,7 @@ static int SysFutexWakeOp(struct Machine *m, i64 uaddr, i32 fop, int nwake,
                           int nwake2, i64 uaddr2, u32 encoded) {
   u8 *mem;
   int n, op, cmp, oparg, cmparg, old, neu, hit;
+  struct Futexes *t = GetFutexes(fop);
   if (uaddr2 & 3) return einval();
   op = (encoded >> 28) & 7;
   cmp = (encoded >> 24) & 15;
@@ -1031,7 +1064,7 @@ static int SysFutexWakeOp(struct Machine *m, i64 uaddr, i32 fop, int nwake,
     return -1;
   }
   if (op > 4) return enosys();
-  LOCK(&g_bus->futexes.lock);
+  LOCK(&t->lock);
   // one compare-and-swap inside the word's bus stripe: atomic against the
   // guest's locked operations and its plain stores alike (firebox#GHC)
   LockBus(mem);
@@ -1081,10 +1114,10 @@ static int SysFutexWakeOp(struct Machine *m, i64 uaddr, i32 fop, int nwake,
       hit = old >= cmparg;
       break;
     default:
-      UNLOCK(&g_bus->futexes.lock);
+      UNLOCK(&t->lock);
       return enosys();
   }
-  UNLOCK(&g_bus->futexes.lock);
+  UNLOCK(&t->lock);
   n = nwake > 0 ? SysFutexWake(m, uaddr, fop, nwake, -1) : 0;
   if (hit && nwake2 > 0) n += SysFutexWake(m, uaddr2, fop, nwake2, -1);
   return n;

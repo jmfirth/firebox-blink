@@ -19,6 +19,7 @@
 #include "blink/bus.h"
 
 #include <limits.h>
+#include <string.h>
 
 #include "blink/assert.h"
 #include "blink/atomic.h"
@@ -40,36 +41,45 @@
 #endif
 
 struct Bus *g_bus;
+struct Futexes g_futexes;
 
-void InitBus(void) {
+void InitFutexes(struct Futexes *t, bool shared) {
   unsigned i;
   pthread_condattr_t_ cattr;
   pthread_mutexattr_t_ mattr;
+  memset(t, 0, sizeof(*t));
+  unassert(!pthread_condattr_init(&cattr));
+  unassert(!pthread_mutexattr_init(&mattr));
+#ifdef HAVE_PTHREAD_PROCESS_SHARED
+  if (shared) {
+    unassert(!pthread_condattr_setpshared(&cattr, PTHREAD_PROCESS_SHARED));
+    unassert(!pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED));
+  }
+#endif
+  unassert(!pthread_mutex_init(&t->lock, &mattr));
+  for (i = 0; i < kFutexMax; ++i) {
+    unassert(!pthread_cond_init(&t->mem[i].cond, &cattr));
+    unassert(!pthread_mutex_init(&t->mem[i].lock, &mattr));
+    dll_init(&t->mem[i].elem);
+    dll_make_last(&t->free, &t->mem[i].elem);
+  }
+  for (i = 0; i < kFutexWaiterMax; ++i) {
+    dll_init(&t->waiters[i].elem);
+    dll_make_last(&t->freewaiters, &t->waiters[i].elem);
+  }
+  unassert(!pthread_mutexattr_destroy(&mattr));
+  unassert(!pthread_condattr_destroy(&cattr));
+}
+
+void InitBus(void) {
 #ifndef HAVE_PTHREAD_PROCESS_SHARED
   if (g_bus) FreeBig(g_bus, sizeof(*g_bus));
 #endif
   unassert(g_bus =
                (struct Bus *)AllocateBig(sizeof(*g_bus), PROT_READ | PROT_WRITE,
                                          BUS_MEMORY | MAP_ANONYMOUS_, -1, 0));
-  unassert(!pthread_condattr_init(&cattr));
-  unassert(!pthread_mutexattr_init(&mattr));
-#ifdef HAVE_PTHREAD_PROCESS_SHARED
-  unassert(!pthread_condattr_setpshared(&cattr, PTHREAD_PROCESS_SHARED));
-  unassert(!pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED));
-#endif
-  unassert(!pthread_mutex_init(&g_bus->futexes.lock, &mattr));
-  for (i = 0; i < kFutexMax; ++i) {
-    unassert(!pthread_cond_init(&g_bus->futexes.mem[i].cond, &cattr));
-    unassert(!pthread_mutex_init(&g_bus->futexes.mem[i].lock, &mattr));
-    dll_init(&g_bus->futexes.mem[i].elem);
-    dll_make_last(&g_bus->futexes.free, &g_bus->futexes.mem[i].elem);
-  }
-  for (i = 0; i < kFutexWaiterMax; ++i) {
-    dll_init(&g_bus->futexes.waiters[i].elem);
-    dll_make_last(&g_bus->futexes.freewaiters, &g_bus->futexes.waiters[i].elem);
-  }
-  unassert(!pthread_mutexattr_destroy(&mattr));
-  unassert(!pthread_condattr_destroy(&cattr));
+  InitFutexes(&g_bus->futexes, true);
+  InitFutexes(&g_futexes, false);
 }
 
 void LockBus(const u8 *locality) {
